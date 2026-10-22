@@ -1,0 +1,25 @@
+# Normalise line endings on check-in; check out with CRLF on Windows.
+* text=auto eol=crlf
+
+# Shell scripts must stay LF even on Windows. Git Bash tolerates CRLF, but
+# WSL / Cygwin / Linux / CI do not (a CRLF shebang breaks). .cmd/.bat keep the
+# CRLF default above, which is what cmd.exe wants.
+*.sh text eol=lf
+*.bash text eol=lf
+
+# SQL migrations are read by Postgres, and a migration file whose bytes change
+# between check-out and check-in breaks the checksum the runner stores.
+*.sql text eol=lf
+
+# Binary files — never normalise, never diff.
+*.db binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.xlsx binary
+*.xls binary
+*.zip binary
+*.ico binary
+*.woff binary
+*.woff2 binary

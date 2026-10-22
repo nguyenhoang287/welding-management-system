@@ -1,0 +1,73 @@
+name: ci
+
+# The pipeline has two jobs, and the second one is the point of this file.
+#
+# The domain suite runs anywhere. The schema job runs the REAL migration runner
+# against a REAL PostgreSQL — because the schema was written on a machine with
+# no PostgreSQL on it, and a schema that has never been executed is a drawing,
+# not a schema. Every push proves the DDL still applies.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+
+jobs:
+  build-and-test:
+    name: build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: build
+        run: dotnet build WMS.sln -c Release --nologo
+      - name: test
+        run: dotnet test WMS.sln -c Release --no-build --nologo
+
+  schema:
+    name: schema applies to a real postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: wms
+          POSTGRES_DB: wms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: build
+        run: dotnet build WMS.sln -c Release --nologo
+      - name: apply the migrations
+        env:
+          ConnectionStrings__wms: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
+        run: dotnet run --project src/WMS.Server -c Release --no-build -- --migrate
+      - name: the schema is idempotent
+        # A second run must be a no-op. If it is not, the ledger is not doing its
+        # job and a re-deploy could half-apply something.
+        env:
+          ConnectionStrings__wms: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
+        run: |
+          out=$(dotnet run --project src/WMS.Server -c Release --no-build -- --migrate)
+          echo "$out"
+          echo "$out" | grep -q "already up to date"
+      - name: the tables are there
+        run: |
+          PGPASSWORD=wms psql -h localhost -U postgres -d wms -tAc \
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" \
+            | grep -qx '43'

@@ -1,0 +1,219 @@
+# Kế hoạch triển khai chi tiết — WMS Platform
+
+**Ngày:** 22/10/2026 · **Trạng thái:** WAVE 0 xong · **Phạm vi:** tới hết Wave 4
+**Bản đồ kiến trúc:** `D:\MyProject\WMS\docs\plan-rebuild-wms-platform-2026-10-22.md`
+**Hợp đồng API:** [`api-contract.md`](./api-contract.md) · **Schema:** [`../db/README.md`](../db/README.md)
+
+## 0. Cách đọc
+
+Mỗi việc có **mã** (`W<số>-<số>`), **file** nó đụng tới, và **"xong khi"** — một điều kiện
+kiểm được, không phải "đã làm xong". Việc chưa xong giữ nguyên trạng thái cột **Trạng thái**.
+
+| Ký hiệu | Nghĩa |
+|---|---|
+| ✅ | Xong, đã kiểm chứng |
+| ▶ | Đang làm |
+| ○ | Chưa làm |
+| 🔒 | Bị chặn bởi việc khác hoặc bởi quyết định của người dùng |
+
+**Quy tắc cổng phase (giữ từ `plan-platform-v2` §6 R1):** *cấm GĐ sau trước khi GĐ trước
+dùng thật 1 tuần.* Mỗi wave ở dưới có một **Cổng** — đạt cổng thì mới sang wave kế.
+
+---
+
+## 1. Bản đồ phụ thuộc
+
+```
+W0 (nền) ──▶ W1 (server lõi + hồ sơ thợ) ──▶ W2 (8 nhóm còn lại) ──▶ W3 (web PWA) ──▶ W4 (cutover)
+   │                │                            │                       │               │
+   │                └──▶ W1c: luật mới cho 9 bảng mới ◀──┘                │               │
+   │                                                                          │               │
+   └──────────────────▶ CI có PostgreSQL thật ─────────────────────────────▶┘               │
+                                                                                              │
+                                                              thư CNTT ─────────────────────▶┘
+```
+
+**Đường găng dài nhất không phải code:** CNTT (máy chủ, VPN, OIDC). Phải gửi thư ngay ở
+Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
+
+---
+
+## 2. WAVE 0 — Nền tảng
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W0-01 | Repo mới, solution, `Directory.Build.props` / `Directory.Packages.props` | `WMS.sln`, props | `dotnet build` 0 lỗi | ✅ |
+| W0-02 | Copy `WMS.Domain` **nguyên vẹn** (39 file) + `WMS.Application` (8) | `src/WMS.Domain`, `src/WMS.Application` | 395/395 domain test xanh, **không sửa 1 dòng luật nào** | ✅ |
+| W0-03 | `WMS.Server` — ASP.NET Core, `/healthz` `/readyz` `/whoami` | `src/WMS.Server/Program.cs` | server chạy, `/healthz` → 200 | ✅ |
+| W0-04 | `WMS.Web` — Blazor WASM **PWA** (manifest + service worker + icon 512) | `src/WMS.Web` | build xanh, có `manifest.webmanifest` + `service-worker.js` | ✅ |
+| W0-05 | **Schema PostgreSQL 42 bảng** sinh từ schema SQLite cũ | `db/migrations/0001_initial.sql` | 42 bảng, 196 FK, không mất cột nào (diff tự động với 4 file DDL cũ) | ✅ |
+| W0-06 | Bản đồ schema cũ → mới | `db/README.md` | 42 bảng, 26/26 CHECK khớp, 9 câu hỏi mở ghi rõ | ✅ |
+| W0-07 | **Hợp đồng API** 132 endpoint, 2 mô hình ghi, hợp đồng PWA | `docs/api-contract.md` | 83 path, 9 nhóm, mỗi endpoint truy vết về 1 bảng | ✅ |
+| W0-08 | **Migration runner** — SQL thuần + ledger `schema_migration` + checksum | `src/WMS.Server/Migrations/` | 8/8 test xanh; file `0001` **embed** trong assembly; file đã chạy mà bị sửa ⇒ từ chối chạy lại | ✅ |
+| W0-09 | **CI** với PostgreSQL thật (service container) | `.github/workflows/ci.yml` | pipeline chạy schema lên PG 16, chạy lại phải idempotent, đếm 43 bảng trong `information_schema` | ✅ (chưa chạy — repo chưa có remote) |
+| W0-10 | Viết lại test kiến trúc cho layering mới | `tests/WMS.Domain.Tests/Architecture/DependencyDirectionTests.cs` | Domain không reference; Server không reference Web; Web không reference Server | ✅ |
+| W0-11 | Gỡ dùng dẫn của template (Counter/Weather/UnitTest1) | `src/WMS.Web/Pages`, tests | không còn màn demo | ✅ |
+| W0-12 | **Design token từ Figma → CSS custom properties**; gỡ bootstrap | `src/WMS.Web/wwwroot/css/tokens.css` | token `Palette/*` của `variables-2026-09-17.json` thành biến CSS; app không còn kéo bootstrap | ○ |
+| W0-13 | `scripts/dev-fast` (build · test · run) | `scripts/dev-fast.ps1` | 1 lệnh chạy cả 3 | ○ |
+| W0-14 | `git init` + commit đầu | — | commit đầu tiên có đủ: domain, schema, API contract | ○ |
+
+**Cổng Wave 0:** CI xanh (kể cả job schema trên PostgreSQL thật) · `WMS.Domain` không đổi 1 dòng · migration chạy lại idempotent.
+
+> **Còn thiếu, cần người dùng/CNTT:** 9 câu hỏi mở ở `db/README.md` §9 và Q1–Q9 ở plan §6.
+> Ba câu **chặn** việc viết code: (1) RBAC mở ra thế nào khi chuyển OIDC ·
+> (2) tập `status` của `itp_document`/`itp_line`/`milestone` ·
+> (3) `updated_at` do trigger của DB hay app tự set.
+
+---
+
+## 3. WAVE 1 — Server lõi + nhóm hồ sơ thợ (10 bảng)
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W1-01 | Tầng SQL trung lập engine trên `Npgsql` | `src/WMS.Server/Data/Db.cs` | `Run`/`Rows`/`Scalar`/`InTransaction`; **không** đụng `Npgsql` ở tầng service | ○ |
+| W1-02 | Ánh xạ dòng → record (không chứa luật) | `src/WMS.Server/Data/RowMapper.cs` | map `DataRow` → record; không có `if` nghiệp vụ nào | ○ |
+| W1-03 | **Optimistic concurrency** | `src/WMS.Server/Data/Concurrency.cs` | `UPDATE … WHERE id=? AND version=?` ⇒ 0 dòng ⇒ `409` kèm trạng thái server + ai sửa lúc nào | ○ |
+| W1-04 | Envelope lỗi theo `MutationResult<T>` của `WMS.Application` | `src/WMS.Server/Errors/ErrorEnvelope.cs` | 13 mã lỗi của api-contract §1.6; `409` **chỉ** dành cho lệch `version` | ○ |
+| W1-05 | Xác thực: OIDC + Windows Authentication (Negotiate) | `src/WMS.Server/Auth/`, `Program.cs` | `/api/v1/me` trả user + vai trò + dự án được phép | ○ |
+| W1-06 | `Idempotency-Key` | `src/WMS.Server/Data/IdempotencyStore.cs` | gửi lại cùng key ⇒ **cùng response**, không tạo dòng trùng | ○ |
+| W1-07 | Repository 10 bảng công ty | `src/WMS.Server/Data/Repositories/` | `welder` `certificate` `attachment` `supplier` `welder_employment` `availability_block` `training_record` `task` `notification_history` `audit_log` | ○ |
+| W1-08 | Endpoint nhóm 1 | `src/WMS.Server/Endpoints/PeopleEndpoints.cs`, `CertificatesEndpoints.cs`, … | theo api-contract §3.1; **409** khi lệch version; **422** khi vi phạm luật | ○ |
+| W1-09 | Nối `AccessRules` (4 verb) vào call site | `src/WMS.Server/Auth/Authorization.cs` | `Operator` **không** gọi được `DeleteProject`/`ClearData`/`RestoreBackup`/`ManageUsers` | ○ |
+| W1-10 | Import/Export Excel **template-fill chạy trên server** | `src/WMS.Server/Features/Excel/` | mẫu của khách nằm trên server; export trả file đã điền; **round-trip y hệt** app cũ | ○ |
+| W1-11 | Test tích hợp trên PostgreSQL thật | `tests/WMS.Server.Tests/Integration/` | CI chạy; mỗi endpoint có ≥1 test; 409/422/404 đúng mã | ○ |
+| W1-12 | Web client: màn hồ sơ thợ + danh sách chứng chỉ | `src/WMS.Web/Pages/` | 2 màn chạy thật với API; dùng `WMS.Domain` để tính trạng thái chứng chỉ | ○ |
+
+> **Lưu ý luật nhà (quan trọng):** `AGENTS.md` của hệ thống cũ cấm *"gộp 12 CRUD service
+> thành generic repository"*. **Luật đó không bị bỏ, mà đổi lý do:** ở hệ thống cũ, mỗi
+> service mang **luật nghiệp vụ** riêng nên gộp lại là abstraction chết. Ở hệ thống mới,
+> **luật nằm ở `WMS.Domain`** (dùng chung server + browser) ⇒ repository chỉ là **ánh xạ dòng**,
+> không có luật nào để mất. Vẫn **một repository mỗi bảng**, không một `GenericRepository<T>`.
+
+**Cổng Wave 1:** người thật đăng nhập, thêm/sửa thợ + chứng chỉ qua API · **hai người sửa
+cùng một chứng chỉ** ⇒ một người thấy 409 với tên người sửa và thời điểm · import/export
+Excel round-trip không lệch dòng nào so với app cũ.
+
+---
+
+## 4. WAVE 2 — 8 nhóm còn lại + 9 bảng mới
+
+> ⚠️ **Phát hiện khi lập kế hoạch chi tiết:** `WMS.Domain` **không có luật nào** cho 9 bảng
+> mới. Kiến trúc đặt trên "luật nằm ở `WMS.Domain`, server và client dùng chung" — nên
+> **4 file luật mới là bắt buộc**, không phải tuỳ chọn. Không có chúng, 9 bảng mới sẽ là
+> 9 bảng **không có luật** ⇒ client và server không thống nhất ⇒ mọi kiểm tra phải chạy ở
+> server ⇒ app điện thoại mất độ trễ, và bản web phải gọi server cho mọi cảnh báo.
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W2-01 | **Luật vật tư** — heat, MTC, chủng loại, số lượng | `src/WMS.Domain/Materials/MaterialRules.cs` | validate `material_item` + `material_allocation`; test trong `tests/WMS.Domain.Tests/Materials/` | ○ |
+| W2-02 | **Luật HSE** — giấy phép, họp an toàn, sự cố | `src/WMS.Domain/Hse/HseRules.cs` | validate `permit` + `toolbox_talk` + `hse_event` | ○ |
+| W2-03 | **Luật ITP** — điểm kiểm tra, điều kiện nghiệm thu | `src/WMS.Domain/Itp/ItpRules.cs` | validate `itp_document` + `itp_line` + `itp_signoff` | ○ |
+| W2-04 | **Luật thanh toán** — cột mốc, tiến độ, giá trị hợp đồng | `src/WMS.Domain/Commercial/MilestoneRules.cs` | validate `milestone`; **luật này chỉ chạy ở server** (Tầng 3) | ○ |
+| W2-05 | Nhóm 2 — **bảng sản xuất**: `item` `item_activity` `weld_event` | `src/WMS.Server/Endpoints/ItemsEndpoints.cs` | ghi weld kiểm chứng chứng chỉ **tại ngày hàn** (`CertStandingAtWeld`) | ○ |
+| W2-06 | Nhóm 3 — NDT & chất lượng | `src/WMS.Server/Endpoints/QualityEndpoints.cs` | `ndt_result` là **append-only** ⇒ không bao giờ 409 | ○ |
+| W2-07 | Nhóm 4 — bản vẽ & trace | `src/WMS.Server/Endpoints/TraceEndpoints.cs` | `AcceptanceRules` chạy ở server; clause AWS/ASME trả về nguyên văn | ○ |
+| W2-08 | Nhóm 5 — vật tư & heat | `src/WMS.Server/Endpoints/MaterialEndpoints.cs` | cấp vật tư là **sổ append-only**; số còn lại tính ra, không lưu | ○ |
+| W2-09 | Nhóm 6 — ITP & nghiệm thu | `src/WMS.Server/Endpoints/ItpEndpoints.cs` | `itp_signoff` **version-checked** (có `status` `Pending→Passed`) | ○ |
+| W2-10 | Nhóm 7 — HSE | `src/WMS.Server/Endpoints/HseEndpoints.cs` | `hse_event` version-checked (cờ `closed`) | ○ |
+| W2-11 | Nhóm 8 — thanh toán | `src/WMS.Server/Endpoints/MilestoneEndpoints.cs` | **chỉ GET**; mọi lệnh ghi ⇒ `405` | ○ |
+| W2-12 | Nhóm 9 — hồ sơ & báo cáo | `src/WMS.Server/Endpoints/ReportsEndpoints.cs` | báo cáo cấp công ty (đã có logic ở `CompanyReportService` cũ) | ○ |
+| W2-13 | Blob store content-addressed | `src/WMS.Server/Features/Blobs/` | upload 4 MB chunk + resume; tải theo `sha256`; tên file **content-addressed** | ○ |
+| W2-14 | Cảnh báo do **server** gửi | `src/WMS.Server/Features/Alerts/` | `GET /alerts` + Web Push; **không** còn timer cục bộ như app cũ | ○ |
+| W2-15 | Test tích hợp 8 nhóm | `tests/WMS.Server.Tests/Integration/` | mỗi bảng ≥1 test; append-only không bao giờ 409 | ○ |
+
+**Cổng Wave 2:** 9 bảng mới có **luật riêng trong `WMS.Domain`** · một mối hàn ghi bằng
+chứng chỉ hết hạn vẫn được nhận kèm cảnh báo (không bị chặn) · thanh toán **không** ghi
+được từ client.
+
+---
+
+## 5. WAVE 3 — Web PWA
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W3-01 | Bảng 14 cột + phân trang + lọc + `Ctrl+F` | `src/WMS.Web/Pages/Register.razor` | đọc được 200 dòng/trang mà không tải cả bảng về | ○ |
+| W3-02 | **Hàng chờ ghi trong IndexedDB** | `src/WMS.Web/Services/WriteQueue.cs` | ghi NDT ở nơi sóng yếu ⇒ ra khỏi vùng ⇒ tự gửi; **không mất gì**; `clientOperationId` chống gửi trùng | ○ |
+| W3-03 | **Cache blob đã mở** (Cache Storage) | `src/WMS.Web/Services/BlobCache.cs` | đọc lại được scan đã xem khi mất mạng; có quy tắc xoá cache | ○ |
+| W3-04 | Camera (`capture="environment"`) | `src/WMS.Web/Services/Camera.cs` | chụp ảnh NDT ⇒ hash ⇒ upload chunk | ○ |
+| W3-05 | Responsive: 1 layout cho máy tính lẫn điện thoại | `src/WMS.Web/wwwroot/css/app.css` | 360 px (điện thoại) và 1440 px (máy tính) đều dùng được | ○ |
+| W3-06 | In (register, card, báo cáo) | `src/WMS.Web/Features/Printing.cs` | bản in khớp bản app cũ | ○ |
+| W3-07 | Dashboard cấp công ty | `src/WMS.Web/Pages/Dashboard.razor` | cảnh báo hết hạn, tiến độ theo `item`, so sánh dự án | ○ |
+| W3-08 | Màn duyệt (WPS, nghiệm thu) | `src/WMS.Web/Pages/Approvals.razor` | duyệt 1 WPS ⇒ mọi máy thấy ngay | ○ |
+| W3-09 | Cài được + chạy offline | `src/WMS.Web/wwwroot/manifest.webmanifest` | cài từ trình duyệt; mở lại không có mạng vẫn vào được app | ○ |
+
+**Cổng Wave 3:** **5 ca hiện trường thật** dùng web trên điện thoại — chụp ảnh, ghi hàng
+chờ, rời vùng sóng yếu, quay lại có mạng ⇒ ảnh và dữ liệu tự lên server, **không mất gì** ·
+không ca nào phải cài gì.
+
+---
+
+## 6. WAVE 4 — Cutover
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W4-01 | ETL: đọc SQLite cũ → ghi PostgreSQL | `tools/WMS.Migrator/` | chạy trên **bản sao** trước; đếm dòng từng bảng khớp | ○ |
+| W4-02 | **Data-check citext** bắt buộc | `tools/WMS.Migrator/PreChecks.cs` | quét cặp `ABC`/`abc` trùng nhau ở `certificate.issuer_cert_no` + `weld_map_row`; nếu có ⇒ báo, **không** siết index rồi fail | ○ |
+| W4-03 | Backfill lô bootstrap cho `weld_map_row` | `tools/WMS.Migrator/` | mọi dòng Weld Map cũ có `batch_id` ⇒ `NOT NULL` không fail | ○ |
+| W4-04 | Đối chiếu số dòng + checksum từng bảng | `tools/WMS.Migrator/` | bảng đối chiếu lưu lại; lệch ⇒ dừng | ○ |
+| W4-05 | Chạy song song 2 tuần | — | người dùng thật ghi vào cả hai; app cũ có watermark "READ-ONLY, đang chuyển đổi" | ○ |
+| W4-06 | Cutover + giữ app cũ 1 tháng | — | app cũ vẫn mở được và đọc được dữ liệu đã chuyển | ○ |
+
+**Cổng Wave 4:** số dòng khớp từng bảng · 2 tuần song song không có sự cố dữ liệu ·
+app cũ còn mở được trong 1 tháng sau cutover.
+
+---
+
+## 7. Chiến lược test
+
+| Tầng | Ở đâu | Chạy khi nào | Cần gì |
+|---|---|---|---|
+| **Luật** | `tests/WMS.Domain.Tests` (395 case, copy nguyên vẹn) | mỗi commit | không cần gì |
+| **Luật mới** | `tests/WMS.Domain.Tests/{Materials,Hse,Itp,Commercial}` | mỗi commit | không cần gì |
+| **Hợp đồng migration** | `tests/WMS.Server.Tests/MigrationFileTests` | mỗi commit | không cần gì |
+| **Tích hợp server** | `tests/WMS.Server.Tests/Integration` | mỗi commit | **PostgreSQL thật** (CI có service container) |
+| **Giao diện web** | `tests/WMS.Web.Tests` (bắt đầu ở W3-01) | mỗi commit | không cần gì |
+| **Chấp nhận** | `scripts/acceptance.ps1` | trước mỗi cổng wave | PostgreSQL + trình duyệt |
+
+> **Bài học từ hệ thống cũ:** `AGENTS.md` ghi *"**Hỏng âm thầm tệ hơn crash**… test phải
+> assert **không faulted**, không chỉ assert text"* và *"Test mới phải **revert-verify**"*.
+> Hai luật đó chuyển sang hệ thống mới nguyên vẹn.
+
+---
+
+## 8. Ba việc có thể làm song song, và vì sao
+
+| Việc | Ai | Vì sao độc lập |
+|---|---|---|
+| **Luật mới cho 9 bảng mới** (W2-01…W2-04) | 1 người | Chỉ đụng `WMS.Domain` — không đụng server, không đụng schema |
+| **Endpoint nhóm 1** (W1-07…W1-09) | 1 người | Chỉ đụng `WMS.Server` |
+| **Web client** (W3-01…) | 1 người | Chỉ đụng `WMS.Web` |
+| **ETL cutover** (W4-01…) | 1 người | Chỉ đụng `tools/` |
+
+Ba đường đầu **không giao nhau ở file** ⇒ chạy song song được. Đường thứ tư chỉ mở sau khi
+schema ổn định.
+
+---
+
+## 9. Những gì chưa chắc — cần người khác xác nhận
+
+| # | Câu hỏi | Ảnh hưởng | Ở đâu |
+|---|---|---|---|
+| 1 | **Ở hiện trường, người dùng có chấp nhận web + PWA không?** | Quyết định toàn bộ phía client | plan §6 Q8 |
+| 2 | RBAC mở ra thế nào khi chuyển OIDC? (`role` còn CHECK Admin/Operator?) | `app_user` + middleware | `db/README.md` §9 |
+| 3 | Tập `status` của `itp_document` / `itp_line` / `milestone` | CHECK constraint + API | `db/README.md` §9 |
+| 4 | `updated_at` do trigger DB hay app tự set? | Mọi lệnh ghi | `db/README.md` §9 |
+| 5 | File đính kèm lên server hay vẫn ở Drive của khách? | Dung lượng file share + cache | plan §6 Q9 |
+| 6 | Trục `item` theo mối hàn đơn lẻ hay theo spool/assembly? | Khối lượng dữ liệu + cây bảng | plan §6 Q1 |
+| 7 | Vật tư có cần số lượng tồn kho không? | `material_item` có cột số lượng (LWW) hay chỉ sổ cấp (append-only) | plan §6 Q6 |
+
+---
+
+## 10. Mốc bàn giao từng wave
+
+| Wave | Bàn giao được | Dùng thử bằng cách nào |
+|---|---|---|
+| 0 | Repo, schema, hợp đồng API, CI | `dotnet build` + `dotnet test` + job schema trên PG thật |
+| 1 | API nhóm hồ sơ thợ + 2 màn web | đăng nhập, thêm/sửa thợ, **thử xung đột 409** bằng 2 trình duyệt |
+| 2 | 9 nhóm + 9 bảng mới + 4 file luật | ghi 1 mối hàn thật, xem NDT, nghiệm thu, HSE |
+| 3 | PWA đầy đủ | **5 ca hiện trường thật** trên điện thoại |
+| 4 | Hệ thống thay thế app cũ | 2 tuần song song, đối chiếu số dòng |

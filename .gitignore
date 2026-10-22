@@ -1,0 +1,40 @@
+## Build output
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+*.suo
+.vs/
+.vscode/
+
+## Test output
+[Tt]est[Rr]esult*/
+*.trx
+coverage*.xml
+coverage*.json
+
+## Local data — never commit real project data
+data/
+*.db
+*.db-wal
+*.db-shm
+backups/
+attachments/
+photos/
+appsettings.Development.json
+appsettings.*.Local.json
+.env
+.env.*
+
+## Blazor WASM build artefacts
+src/WMS.Web/wwwroot/service-worker-assets.js
+src/WMS.Web/obj/
+src/WMS.Web/bin/
+
+## OS noise
+Thumbs.db
+.DS_Store
+desktop.ini

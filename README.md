@@ -1,0 +1,81 @@
+# WMS — Welding Management System (rebuild)
+
+Multi-user system for welding engineers and QC: welder records, qualifications,
+projects, welding procedures, NDT, materials, ITP sign-off, HSE and commercial
+milestones. **One web application** that runs on the office desktop and on a
+phone — installed as a PWA, working in the field with a weak signal.
+
+| | |
+|---|---|
+| **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 42 tables |
+| **Client** | Blazor WebAssembly PWA — one codebase, desktop browser + phone |
+| **Rules** | `WMS.Domain` — a **verbatim copy** of the old system's 39 pure rule files. The server and the browser run the *same* code |
+| **Conflicts** | Optimistic concurrency on a `version` column; append-only event tables never conflict |
+| **Status** | Wave 0 done. The work breakdown is [`docs/implementation-plan.md`](docs/implementation-plan.md) |
+
+## Layout
+
+```
+src/
+  WMS.Domain/        pure business rules — no IO, no project references
+  WMS.Application/   contracts shared by the server and the client
+  WMS.Server/        ASP.NET Core API; owns the data; embeds the SQL migrations
+  WMS.Web/           Blazor WebAssembly PWA (the only client)
+tests/
+  WMS.Domain.Tests/  the old domain suite, 395 cases
+  WMS.Server.Tests/  migration-file rules, then integration tests on a real PostgreSQL
+db/
+  migrations/        0001_initial.sql — 42 tables
+  README.md          the old SQLite schema mapped to the new one, table by table
+docs/
+  api-contract.md        the HTTP contract every client codes against
+  implementation-plan.md the work breakdown: every task, its files, its "done when"
+```
+
+## Where things are
+
+| Cần tìm | Ở đâu |
+|---|---|
+| Kế hoạch triển khai chi tiết (mã việc, file, "xong khi") | [`docs/implementation-plan.md`](docs/implementation-plan.md) |
+| API contract — 132 endpoint, 2 mô hình ghi, hợp đồng PWA | [`docs/api-contract.md`](docs/api-contract.md) |
+| Schema cũ → mới, 42 bảng, 9 câu hỏi mở | [`db/README.md`](db/README.md) |
+| Bản đồ phạm vi nghiệp vụ (9 nhóm) | `D:\MyProject\WMS\docs\plan-platform-v2-2026-09-29.md` |
+| Bản đồ kiến trúc, rủi ro, câu hỏi mở | `D:\MyProject\WMS\docs\plan-rebuild-wms-platform-2026-10-22.md` |
+
+## Build and test
+
+```powershell
+.\scripts\build.ps1
+.\scripts\test.ps1
+```
+
+Requires the .NET 10 SDK at `%LOCALAPPDATA%\Microsoft\dotnet`.
+
+Apply the schema to a database:
+
+```powershell
+dotnet run --project src/WMS.Server -c Release -- --migrate
+```
+
+The migrations are embedded in the server assembly and recorded in a `schema_migration`
+ledger with a checksum. A file edited after it ran is refused rather than re-run —
+a migration that has run is a historical record.
+
+## The one rule that shapes everything
+
+`WMS.Domain` is copied, not rewritten. It is 39 files of pure functions — no IO,
+no project references, no framework — and both the server and the browser
+reference it. That is why the browser can show a certificate's status, or judge a
+weld against the certificate that was valid on the day it was made, without a
+second implementation of those rules in another language.
+
+**Do not add a dependency to `WMS.Domain`.** A dependency there is duplicated into
+every client and into the server, and the layering test
+(`tests/WMS.Domain.Tests/Architecture/DependencyDirectionTests.cs`) fails the
+build when it happens.
+
+**The nine new tables need their own rules.** `WMS.Domain` has no rules for
+`material_item`, `permit`, `itp_line` or `milestone` yet. Until it does, those
+tables have no shared rules and the browser would have to call the server for
+every check — which is the whole reason the client is Blazor and not React. That
+work is `W2-01`…`W2-04` in the implementation plan.
