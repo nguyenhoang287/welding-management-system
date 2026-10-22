@@ -25,6 +25,11 @@ PAGES = [
     ("/welders", "the welder roster"),
     ("/welders/1", "a welder's record"),
     ("/suppliers", "the suppliers"),
+    ("/certificates", "the qualifications"),
+    ("/tasks", "the tasks"),
+    ("/notifications", "the notifications"),
+    ("/audit", "the audit trail"),
+    ("/welders/1/workforce", "a welder's employment and availability"),
 ]
 
 
