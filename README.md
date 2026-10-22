@@ -7,7 +7,7 @@ phone — installed as a PWA, working in the field with a weak signal.
 
 | | |
 |---|---|
-| **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 42 tables |
+| **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 45 tables |
 | **Client** | Blazor WebAssembly PWA — one codebase, desktop browser + phone |
 | **Rules** | `WMS.Domain` — a **verbatim copy** of the old system's 39 pure rule files. The server and the browser run the *same* code |
 | **Conflicts** | Optimistic concurrency on a `version` column; append-only event tables never conflict |
@@ -25,7 +25,7 @@ tests/
   WMS.Domain.Tests/  the old domain suite, 395 cases
   WMS.Server.Tests/  migration-file rules, then integration tests on a real PostgreSQL
 db/
-  migrations/        0001_initial.sql — 42 tables
+  migrations/        0001_initial.sql — 42 tables; 0002_auth.sql — sessions and project access
   README.md          the old SQLite schema mapped to the new one, table by table
 docs/
   api-contract.md        the HTTP contract every client codes against

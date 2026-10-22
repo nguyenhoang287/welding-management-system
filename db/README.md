@@ -44,9 +44,12 @@ PostgreSQL 15+ (đã kiểm tra cú pháp cho 15/16). Dùng `IF NOT EXISTS` ở 
 | **Bảng nghiệp vụ** | **37** |
 | Bảng tra cứu: `app_user`, `org`, `project` | 3 |
 | Bảng hạ tầng (api-contract §7.3): `idempotency_record`, `push_subscription` | 2 |
-| **Tổng file `0001_initial.sql`** | **42** |
+| Bảng hạ tầng (migration `0002_auth.sql`): `auth_session`, `project_access` | 2 |
+| **Tổng schema** | **44** |
 
-**42 là con số đã được xác nhận.** Đối chiếu đầy đủ:
+**44 là con số hiện tại.** 42 bảng đầu là con số **đã được xác nhận** (đối chiếu tự động với 4
+file DDL cũ); 2 bảng hạ tầng của migration `0002_auth.sql` không thuộc đối chiếu đó vì chúng
+không dịch từ hệ cũ. Đối chiếu đầy đủ:
 
 | Bước | Bảng |
 |---|---|
@@ -56,13 +59,18 @@ PostgreSQL 15+ (đã kiểm tra cú pháp cho 15/16). Dùng `IF NOT EXISTS` ở 
 | − `app_user` (quy tắc 7: chuyển từ "bảng nghiệp vụ" sang "bảng tra cứu", vẫn tồn tại) | −1 → 28 |
 | + 9 bảng mới | +9 → **37 bảng nghiệp vụ** |
 | + `app_user`, `org`, `project` (bảng tra cứu) | +3 → 40 |
-| + `idempotency_record`, `push_subscription` (bảng hạ tầng) | +2 → **42 bảng** |
+| + `idempotency_record`, `push_subscription` (bảng hạ tầng) | +2 → 42 bảng |
+| + `auth_session`, `project_access` (bảng hạ tầng, migration `0002_auth.sql`) | +2 → **44 bảng** |
 
 **Số liệu đếm được trong `0001_initial.sql`:** 42 `CREATE TABLE` · 92 `CREATE INDEX` (28 `UNIQUE`) ·
 194 ràng buộc FK (192 khai báo trong `CREATE TABLE` + 2 gắn bằng `DO` block) · 34 `CHECK` ·
 41 khoá chính `GENERATED ALWAYS AS IDENTITY` (+ 1 khoá tự nhiên `idempotency_record`) ·
 27 cột `citext` · 11 cột `JSONB` · 750 cột · 25 cột `deleted_at` · 14 cột `org_id` ·
 1.403 dòng.
+
+**Số liệu đếm được trong `0002_auth.sql`:** 2 `CREATE TABLE` · 6 `CREATE INDEX` (2 `UNIQUE`) ·
+8 ràng buộc FK · 2 khoá chính (1 `GENERATED ALWAYS AS IDENTITY` + 1 khoá tự nhiên
+`(user_id, project_id)`) · 2 cột `org_id` · 0 cột `deleted_at`.
 
 ---
 
@@ -96,7 +104,7 @@ Hai ngoại lệ đã được api-contract §7.2 chốt và **được phản �
 `hse_event` (cờ `closed` + `action` điền sau) **không thể vừa append-only vừa giữ ràng buộc
 hiện có** ⇒ cả hai là mô hình B, có `version`.
 
-### Bảng tra cứu (3) và bảng hạ tầng (2)
+### Bảng tra cứu (3) và bảng hạ tầng (4)
 
 - `org` — gốc phân tầng tổ chức. **Không** mang `org_id` (nó là gốc), nhưng mang
   `created_by`/`updated_by` trỏ tới `app_user` (xem vòng lặp FK ở §7 #21).
@@ -105,10 +113,14 @@ hiện có** ⇒ cả hai là mô hình B, có `version`.
 - `idempotency_record`, `push_subscription` — **bảng hạ tầng**: có `org_id`, `created_at`,
   `created_by`; **không** có `version`, không có `updated_at`/`updated_by` (một bản ghi idempotency
   là bất biến; một subscription chỉ có `last_used_at`/`last_success_at`).
+- `auth_session`, `project_access` — **bảng hạ tầng** (migration `0002_auth.sql`): không thuộc mô
+  hình A/B của api-contract §1.2, **không xoá mềm**, **không sinh 409**. Cột `version` trên chúng
+  là bộ đếm sửa đổi của bản ghi, **không phải** cơ chế xung đột của mô hình B — không endpoint nào
+  trong api-contract mang nó.
 
 ### Thứ tự tạo bảng
 
-`org` → `app_user` → `project` → 2 bảng hạ tầng → 10 bảng cấp công ty → 27 bảng cấp dự án.
+`org` → `app_user` → `project` → 4 bảng hạ tầng → 10 bảng cấp công ty → 27 bảng cấp dự án.
 Mọi FK đều trỏ tới bảng đã tồn tại (kiểm tự động, §13).
 
 ---
@@ -170,7 +182,7 @@ Mọi FK đều trỏ tới bảng đã tồn tại (kiểm tự động, §13).
 | `itp_signoff` | B | `itp_line_id` → `itp_line`, `item_id` → `item`, + `evidence_blob_sha256` |
 | `milestone` | A | `target_date`, `weight_pct`/`amount`/`paid_amount` → `NUMERIC` |
 
-### 3.4. Bảng tra cứu (3) và bảng hạ tầng (2) — mới hoàn toàn
+### 3.4. Bảng tra cứu (3) và bảng hạ tầng (4) — mới hoàn toàn
 
 | Bảng | Vai trò |
 |---|---|
@@ -179,6 +191,8 @@ Mọi FK đều trỏ tới bảng đã tồn tại (kiểm tự động, §13).
 | `project` | gốc phân tầng dự án + 5 khối JSONB cấu hình; **thuộc 1 org** |
 | `idempotency_record` | làm cho header `Idempotency-Key` idempotent được (api-contract §1.7) |
 | `push_subscription` | endpoint Web Push (VAPID) của từng thiết bị (§4.4, D11) |
+| `auth_session` | phiên đăng nhập đang sống; **chỉ lưu hash token**, không lưu token gốc (migration `0002_auth.sql`) |
+| `project_access` | ai được thấy dự án nào; phạm vi **đọc**, khác 4 verb phá huỷ của `AccessRules` |
 
 ---
 
@@ -201,11 +215,11 @@ Mọi FK đều trỏ tới bảng đã tồn tại (kiểm tự động, §13).
 
 | Cột | Bảng nào | Vì sao |
 |---|---|---|
-| `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | tất cả 42 bảng | Mốc thời gian tạo, so sánh được giữa các máy (SQLite lưu UTC dạng chuỗi) |
-| `created_by BIGINT REFERENCES app_user(id)` | tất cả 42 bảng | Ai tạo — bắt buộc khi multi-user |
-| `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()` | 40 bảng (trừ 2 bảng hạ tầng) | ~10 bảng cốt lõi của hệ cũ **không có** cột này |
-| `updated_by BIGINT REFERENCES app_user(id)` | 40 bảng (trừ 2 bảng hạ tầng) | Ai sửa lần cuối |
-| `version INTEGER NOT NULL DEFAULT 1` | 25 bảng mô hình B + `app_user` + `org` | **Cơ chế xung đột duy nhất**: `UPDATE … WHERE id=? AND version=?` ⇒ 0 dòng ⇒ HTTP 409 |
+| `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` | tất cả 44 bảng | Mốc thời gian tạo, so sánh được giữa các máy (SQLite lưu UTC dạng chuỗi) |
+| `created_by BIGINT REFERENCES app_user(id)` | 43 bảng (trừ `auth_session`) | Ai tạo — bắt buộc khi multi-user. `auth_session` không có cột này vì người tạo phiên chính là `user_id` — không có ai khác để ghi |
+| `updated_at TIMESTAMPTZ NOT NULL DEFAULT now()` | 42 bảng (trừ `idempotency_record`, `push_subscription`) | ~10 bảng cốt lõi của hệ cũ **không có** cột này |
+| `updated_by BIGINT REFERENCES app_user(id)` | 42 bảng (trừ `idempotency_record`, `push_subscription`) | Ai sửa lần cuối |
+| `version INTEGER NOT NULL DEFAULT 1` | 25 bảng mô hình B + `app_user` + `org` (+ 2 bảng hạ tầng `auth_session`, `project_access`, **không sinh 409**) | **Cơ chế xung đột duy nhất**: `UPDATE … WHERE id=? AND version=?` ⇒ 0 dòng ⇒ HTTP 409 |
 | `deleted_at TIMESTAMPTZ` + `deleted_by BIGINT` | 25 bảng mô hình B | Xoá mềm (api-contract Q13) + bộ lọc `includeDeleted` (§1.5) |
 | `org_id BIGINT NOT NULL REFERENCES org(id)` | 14 bảng: 10 cấp công ty + `app_user` + `project` + 2 hạ tầng | **Ranh giới dữ liệu duy nhất.** Không có nó thì không truy vấn được "dữ liệu của tổ chức X" cho cả bảng công ty lẫn bảng dự án, và không phân quyền được. |
 | `project_id BIGINT NOT NULL REFERENCES project(id)` | 27 bảng cấp dự án | 2 tầng SQLite là hiện tượng phía desktop, không phải nhu cầu nghiệp vụ |
@@ -214,6 +228,9 @@ Mọi FK đều trỏ tới bảng đã tồn tại (kiểm tự động, §13).
 | `sent_by BIGINT REFERENCES app_user(id)` | `notification_history` | Hệ mới có server gửi thông báo ⇒ phải biết ai gửi |
 | `blob_sha256` (attachment), `file_blob_sha256` (drawing), `mtc_blob_sha256` (material_item), `evidence_blob_sha256` (itp_signoff) | 4 bảng | Blob content-addressed (api-contract §4.3, D10). `wps_file.sha256` đã có sẵn. Cột `*_rel` cũ **giữ nguyên** (file cũ vẫn nằm trong cây thư mục dự án). |
 | `windows_sid`, `upn`, `oidc_subject` | `app_user` | Map identity Windows/OIDC (api-contract §7.3) |
+| `access_token_hash`, `refresh_token_hash` | `auth_session` | **Chỉ lưu HASH, không lưu token gốc.** Token đi trong header `Authorization` và trong query string khi tải file ⇒ nó nằm trong log proxy, log web server. DB bị lấy thì chỉ có hash — mà hash không dùng để đăng nhập được. Luật: `SessionRules.HashToken` / `TokenMatches` |
+| `issued_at`, `access_expires_at`, `refresh_expires_at`, `last_used_at`, `revoked_at`, `revoked_reason`, `device_label` | `auth_session` | Vòng đời phiên: access 30 phút, refresh 30 ngày. `revoked_reason` là từ vựng của `SessionRules.RevocationReasons` — xoay token ghi `'Rotated'`, và một dòng đã xoay mà lại hiện ra ⇒ dấu hiệu dùng lại token ⇒ thu hồi toàn bộ phiên của user đó |
+| `project_id` (cùng `user_id` làm khoá chính) | `project_access` | PRIMARY KEY `(user_id, project_id)` — cấp một lần là một dòng, cấp lại là UPDATE chứ không phải dòng thứ hai |
 | `user_id`, `scope`, `method`, `path`, `request_hash`, `response_status`, `response_body`, `expires_at` | `idempotency_record` | api-contract §1.7 + D7 |
 | `user_id`, `device_id`, `endpoint`, `p256dh`, `auth`, `last_used_at`, `last_success_at` | `push_subscription` | api-contract §4.4, D11 |
 | `cert_no_prefix`, `cert_no_width`, `id_prefix`, `id_width`, `client`, `location`, `site` | `project` | Nội dung `project.json` cũ nay nằm trong DB thay vì file rời |
@@ -450,7 +467,8 @@ từ workbook khách, kể cả `"100%"` hay `"12,5"` — số ở đây là *d�
 
 > Những mục đã được giải quyết trong vòng review này không còn nằm ở đây: `org_id` cho
 > `app_user`/`project` (S1), `actor_id` của `item_activity` (S2), `password_hash` nullable (S3),
-> `weld_map_row.batch_id` NOT NULL (S4), và số bảng 42 (đã xác nhận).
+> `weld_map_row.batch_id` NOT NULL (S4), và số bảng 44 (42 bảng đầu đã được xác nhận; 2 bảng hạ
+> tầng của migration `0002_auth.sql` không thuộc đối chiếu với DDL cũ).
 
 1. **`app_user.role`** — giữ `CHECK (Admin, Operator)` hay mở rộng cho RBAC của server (OIDC)?
    → **danh sách chính #2 (chặn W1-05, W1-09)**

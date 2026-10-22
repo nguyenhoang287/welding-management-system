@@ -243,7 +243,32 @@ bảng `audit_log` (append-only), **không** mở endpoint ghi cho client.
 
 ## 2. Xác thực & phân quyền
 
-### 2.1 OIDC (mặc định)
+### 2.0 Ba phương thức, một bộ endpoint
+
+Hệ thống có **một** bộ endpoint đăng nhập, và **phương thức** quyết định token trả về:
+
+| Phương thức | Ai dùng | Token | Trạng thái |
+|---|---|---|---|
+| **`Password`** (tài khoản nội bộ) | Máy không thuộc domain, khi chưa có OIDC | **Opaque** — chuỗi ngẫu nhiên 32 byte, lưu **dạng hash SHA-256** trong `auth_session` | **Đã làm** |
+| **`Oidc`** | Sau khi CNTT cấp Keycloak/Entra | **JWT** do IdP cấp | Chờ CNTT |
+| **`Windows`** | Máy thuộc domain (Negotiate/Kerberos) | Không có token riêng; identity do Windows xác nhận | Chờ IIS/Windows Auth |
+
+> **Vì sao tài khoản nội bộ dùng token OPAQUE chứ không phải JWT.**
+> JWT không thu hồi được tức thì: để vô hiệu một token đã phát ra thì phải có denylist —
+> mà denylist chính là một bảng session, chỉ khác hình thức. Với token opaque, việc
+> thu hồi là **xoá một dòng**, và việc "token này còn sống không" là một câu hỏi
+> trả lời được, không phải một phán đoán.
+>
+> Ngoài ra, token opaque cho phép **xoay vòng refresh token** và **phát hiện dùng lại**
+> (xem `SessionRules.ShouldRevokeAllSessions`) — điều mà JWT không làm được mà không
+> cần denylist. Đổi lại: client phải gọi `/auth/refresh` thay vì tự kiểm chữ ký, và
+> client không tự đọc được vai trò trong token — nó hỏi `/api/v1/me`. Cả hai đều là
+> đánh đổi đã biết và đều được nói ra ở đây.
+>
+> **Điều này là khác biệt thật với bản hợp đồng đầu tiên**, ghi vào đây để không ai
+> phải tự tìm ra: bản đầu mô tả JWT cho mọi phương thức.
+
+### 2.1 OIDC (mặc định, chờ CNTT)
 
 - Issuer: Keycloak (nếu CNTT có) hoặc ASP.NET Core Identity + OpenIddict (plan §3.5).
 - Access token: **JWT**, `aud = wms-api`, thời hạn đề xuất 15–30 phút (PWA cần refresh token).
@@ -269,8 +294,38 @@ tắc *"không lưu mật khẩu trong ứng dụng"*. **Cùng một bộ endpoi
 Server map Windows identity → user `app_user` bằng claim `UPN`/`SID`; **người dùng chưa được map
 thì bị từ chối 403**, không tự tạo user — tránh mọi tài khoản domain thành người dùng WMS.
 
-> `GET /api/v1/me` trả `authentication.method` = `Windows` | `Oidc` để client biết đang ở
-> luồng nào (hữu ích cho UI: ẩn nút "đổi mật khẩu" khi đang dùng Windows).
+> `GET /api/v1/me` trả `authentication.method` = `Password` | `Windows` | `Oidc` để client biết
+> đang ở luồng nào (hữu ích cho UI: ẩn nút "đổi mật khẩu" khi đang dùng Windows).
+
+### 2.4 Tài khoản nội bộ (đã làm)
+
+Đường vào bằng **tài khoản nội bộ** — không cần CNTT, không cần IdP. Đây là phương thức
+đầu tiên có thể chạy thật, và là phương thức mà `app_user.password_hash` được sinh ra để phục vụ.
+
+| Endpoint | Việc | Ghi chú |
+|---|---|---|
+| `POST /api/v1/auth/login` | `{ username, password, deviceLabel? }` ⇒ token | Sai mật khẩu 5 lần ⇒ khoá 60 giây (`LoginPolicy`) |
+| `POST /api/v1/auth/refresh` | `{ refreshToken }` ⇒ token mới | **Xoay vòng**: token cũ hết hiệu lực ngay |
+| `POST /api/v1/auth/logout` | kết thúc phiên của token | Không cần body |
+| `GET /api/v1/me` | ai tôi là, được làm gì | Trả cả 4 verb đã đóng, để client render |
+| `GET /api/v1/users` | danh sách tài khoản | **Admin** |
+| `POST /api/v1/users` | tạo tài khoản | **Admin** |
+| `PATCH /api/v1/users/{id}` | sửa (tên, vai trò, khoá, dự án) | **Admin**; khoá ⇒ mọi phiên của tài khoản đó bị thu hồi |
+| `POST /api/v1/users/{id}/password` | đổi mật khẩu | Của chính mình thì không cần Admin; đổi xong mọi phiên bị thu hồi |
+| `GET /api/v1/users/{id}/sessions` | các phiên đang mở | Của chính mình thì không cần Admin |
+
+**Mật khẩu**: lưu bằng PBKDF2-HMAC-SHA256 600 000 vòng (`PasswordHasher`), **không bao giờ**
+ghi bản rõ. Đổi mật khẩu ⇒ **thu hồi mọi phiên**: một mật khẩu đổi mà token cũ vẫn sống
+không phải là đổi mật khẩu, mà là đổi tên.
+
+**Tài khoản đầu tiên** không tự tạo được: chạy `dotnet run --project src/WMS.Server --
+--create-admin --username <u> --password <p>` một lần, bằng tay, trên máy chủ. Lý do: nếu
+tài khoản đầu tiên tự sinh, thì ai tới trước cũng chiếm được quyền quản trị.
+
+**Phát hiện dùng lại token**: nếu một refresh token **đã được xoay** mà xuất hiện trở lại,
+đó là dấu hiệu token bị lấy trộm — mọi phiên của tài khoản đó bị thu hồi ngay
+(`SessionRules.ShouldRevokeAllSessions`). Một phiên bị thu hồi vì **đăng xuất** thì không
+dính — đó là client cũ, không phải trộm cắp.
 
 ### 2.3 Vai trò và phạm vi dự án
 
