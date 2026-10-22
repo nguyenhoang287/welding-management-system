@@ -17,14 +17,23 @@ coverage*.xml
 coverage*.json
 
 ## Local data — never commit real project data
-data/
+#
+# The leading slash matters: a bare "data/" matches a directory of that name at
+# ANY level, and on Windows "Data/" is the same folder as "data/" — so it was
+# quietly swallowing src/WMS.Server/Data/, which holds the SQL layer. Anchor it
+# to the repository root, where a local data folder actually lives.
+/data/
 *.db
 *.db-wal
 *.db-shm
 backups/
 attachments/
 photos/
-appsettings.Development.json
+
+# The server's development settings can hold a real connection string, so they
+# stay local. The WEB client's development settings are just a URL and are
+# shared — hence the path, not the bare name.
+/src/WMS.Server/appsettings.Development.json
 appsettings.*.Local.json
 .env
 .env.*
