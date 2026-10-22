@@ -9,10 +9,16 @@
   </ItemGroup>
 
   <!-- Server: PostgreSQL + the web host. Npgsql is the ADO provider; the rest of the
-       data access is plain SQL, matching the house law "SQL thường, không ORM". -->
+       data access is plain SQL, matching the house law "SQL thường, không ORM".
+
+       ClosedXML is the SAME library the old desktop app used, on purpose: the
+       register templates, the signature strips and the formulas in the customer's
+       spreadsheets were built against it, and a different writer would produce a
+       file that Excel opens and the customer does not recognise. -->
   <ItemGroup>
     <PackageVersion Include="Npgsql" Version="10.0.0" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.11" />
+    <PackageVersion Include="ClosedXML" Version="0.105.0" />
   </ItemGroup>
 
   <!-- Web: the PWA client. Blazor WebAssembly so the SAME WMS.Domain rules run in
