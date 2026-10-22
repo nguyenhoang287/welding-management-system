@@ -225,9 +225,17 @@ nói cùng một ngôn ngữ (tên field giữ nguyên: `Outcome` → `outcome`,
 |---|---|---|
 | `Committed` | 200/201 | Ghi thành công, không cảnh báo |
 | `Committed` + `warnings` | 200/201 | Ghi thành công **có cảnh báo** — vd. chứng chỉ không hợp lệ tại ngày hàn |
-| `Rejected` | 422 | Bị từ chối; `fieldErrors` có nội dung; **dùng envelope lỗi** (§1.6) |
+| `Rejected` | theo §1.6 | Bị từ chối; body là **envelope lỗi** của §1.6, `fieldErrors` có nội dung |
 | `SavedNeedsRegistration` | 200 | Master đã ghi nhưng phần dự án chưa ghi — chỉ dành cho thao tác 2 tầng (chưa dùng ở Wave 1–2 vì 1 database) |
 | `NeedsRecovery` | 202 | Thao tác đang dở; `recoveryAction` nói cách tiếp tục |
+
+> **Sửa (22/10/2026):** bản đầu của bảng này ghi `Rejected` → **422**. Điều đó
+> mâu thuẫn với §1.6, vốn gán `validation_failed` → **400** và dành **422** cho
+> `unique_violation` và `rejected_by_rule`. **§1.6 là danh mục quyết định** — nó phân biệt
+> ba loại từ chối khác nhau, và client cần phân biệt được: một lỗi nhập liệu (sửa ô
+> được) không giống một trùng khoá (sửa ô khác được) không giống một luật nghiệp vụ
+> (không sửa được, phải gọi người khác). Vì vậy **HTTP status của một lệnh ghi bị từ
+> chối lấy từ §1.6**, theo mã lỗi; `outcome` trong body vẫn là `Rejected`.
 
 > Cảnh báo là **cảnh báo, không phải lỗi**. Ví dụ kinh điển của hệ thống này: mối hàn đã thực
 > hiện bằng một chứng chỉ **không còn hiệu lực tại ngày hàn** — sự kiện đã xảy ra, không thể
@@ -381,7 +389,7 @@ Bảng: `welder` `certificate` `assignment` `register_entry` `welder_employment`
 | DELETE | `/api/v1/welders/{id}` | `{version}` | `204` | `conflict`; `rejected_by_rule` nếu còn `weld_event` tham chiếu |
 | GET | `/api/v1/welders/{id}/certificates` | `status=`, `page` | list certificate | — |
 | POST | `/api/v1/welders/{id}/certificates` | `{discipline, process, position, code, ranges, dateOfTest, validUntil, issuerCertNo, wqtRef, origin, …}` | `201` + certificate | `unique_violation` trùng `issuerCertNo` |
-| GET | `/api/v1/certificates` | `status=Active\|Expiring Soon\|Expired\|Superseded\|Demob/Inactive`, `expiringBefore=`, `process=`, `position=`, `welderId=`, `q=` | list certificate | — |
+| GET | `/api/v1/certificates` | `status=Active\|Expiring Soon\|Expired\|Superseded`, `expiringBefore=`, `process=`, `position=`, `welderId=`, `q=` | list certificate | — |
 | GET | `/api/v1/certificates/{id}` | — | certificate | — |
 | PATCH | `/api/v1/certificates/{id}` | `{version, …}` | certificate | `conflict` |
 | DELETE | `/api/v1/certificates/{id}` | `{version}` | `204` | `rejected_by_rule` nếu đã có `register_entry` |
@@ -409,6 +417,66 @@ Bảng: `welder` `certificate` `assignment` `register_entry` `welder_employment`
 | POST | `/api/v1/projects/{code}/register:export` | §4.2 | `201` + `blobSha256` | `rejected_by_rule` nếu dự án chưa có template |
 
 **Ghi chú nghiệp vụ quan trọng:**
+
+> **Sửa lần này (22/10/2026), khi xây nhóm 1.** Bản đầu của hợp đồng liệt kê
+> `Demob/Inactive` là một giá trị của bộ lọc `status` ở `GET /api/v1/certificates`.
+> **Điều đó không làm được**, và bản sửa này nói rõ vì sao:
+>
+> - Bảng `certificate` **không có** cột `status_override`. Cột đó nằm ở
+>   `register_entry` — tức là trạng thái demob là quyết định **trong từng dự án**
+>   của một chứng chỉ, không phải thuộc tính của chứng chỉ.
+> - Một chứng chỉ có thể là demob ở dự án A và vẫn dùng được ở dự án B. Trả
+>   "Demob/Inactive" ở endpoint **cấp công ty** sẽ phải trả lời "demob ở dự
+>   án nào?" — mà endpoint này không có tham số dự án.
+> - `certificate.origin` (`Pre-Qualified` / `New Qualified` / `Re-Qualified`) **không**
+> phải là nguồn của trạng thái demob: đó là *cách được cấp*, không phải *tình trạng
+> hiện tại*.
+>
+> ⇒ Endpoint cấp công ty lọc được **4** trạng thái: `Active`, `Expiring Soon`,
+> `Expired`, `Superseded`. Trạng thái `Demob/Inactive` thuộc về `register_entry` và
+> sẽ xuất hiện ở endpoint của dự án, khi nhóm `register_entry` được xây.
+>
+> Thứ tự ưu tiên (giống hệt `CertRules.ComputeStatus`):
+> `Superseded` ▸ `Expired` ▸ `Expiring Soon` ▸ `Active`.
+> `Expiring Soon` là **≤ 30 ngày** (`CertRules.ExpiringSoonDays`), tính theo **ngày
+> lịch địa phương** của máy chủ — không phải theo UTC.
+
+**Ghi chú port từ hệ thống cũ (đọc code app cũ, 22/10/2026):**
+
+Những điều dưới đây là **hành vi thật** của app cũ, đọc từ
+`native/src/WMS.Infrastructure/Features/People/PeopleService.cs` và
+`Features/Certificates/CertificateService.cs`. Chúng được giữ lại, và những chỗ
+hệ thống mới **khác** thì nói rõ.
+
+| # | Hệ thống cũ | Hệ thống mới |
+|---|---|---|
+| 1 | **Không có chức năng xoá thợ, cũng không có xoá chứng chỉ.** Không có method, không có nút; thợ bị vô hiệu bằng `status`, chứng chỉ bị vô hiệu bằng `superseded_by`. Cũng **không có** xoá mềm. | **Có** `DELETE`, theo §1.2 (mô hình B ⇒ xoá mềm + `version`). Đây là một **khả năng mới**, không phải port. Chặn bằng luật: thợ có mối hàn thì không xoá; chứng chỉ đã vào register dự án thì không xoá |
+| 2 | `valid_until` **không** do service tính — nó là input bắt buộc; **UI** điền `dateOfTest + 180 ngày`; service **kiểm** đúng 180 ngày, và **chỉ** khi origin ∈ {`New Qualified`, `Re-Qualified`} | **Server tính**: client gửi `validUntil` hoặc bỏ trống; bỏ trống thì server lấy `dateOfTest + 180 ngày` và ghi vào `warnings`. Gửi lệch ⇒ `422` với `validUntil` |
+| 3 | `Pre-Qualified` **không** chịu luật 180 ngày | Giữ nguyên. Chứng chỉ kiếm được ở nơi khác thì luật của hệ thống này không áp lên nó |
+| 4 | `IssuerValidityYears` (INY-CER → +3 năm, VTU → +2 năm) dùng cho **`expiry_date`** (ngày in trên giấy), **không** dùng cho `valid_until` | Giữ nguyên, và **chỉ gợi ý** khi người dùng không nhập `expiryDate` |
+| 5 | `valid_until` và `expiry_date` là **hai ngày tách biệt** | Giữ nguyên — rất dễ gộp nhầm khi port |
+| 6 | `certificate.qualified_position` và `certificate.note` **tồn tại trong DB, được export ra Excel, nhưng UI không sửa được** | **Có sửa được** trong form. Bảng register của khách có 2 cột này, nên để không sửa được thì phải sửa bằng tay rồi import lại |
+| 7 | `origin` **không** sửa được qua form; chỉ set qua workflow (Re-Qualify) | **Có sửa được**. `OriginText.Canonical` chuẩn hoá; ghi trương lạ thì rơi về `New Qualified` (một lỗi gõ không bao giờ lọt vào DB) |
+| 8 | `supplier.code` **thực tế KHÔNG unique** — hằng DDL tạo index nhưng không nơi nào chạy | Schema mới có unique thật ⇒ trùng code là `422 unique_violation` |
+| 9 | Tạo thợ từ trang Register **tự động** đưa thợ vào dự án đang mở | **Không tự động.** `POST /api/v1/welders` là thao tác **cấp công ty**; vào dự án là một thao tác riêng (`POST /api/v1/projects/{code}/assignments`). Một thao tác tạo hồ sơ không nên có kèm tác dụng phụ |
+| 10 | CCCD **chỉ để cảnh báo**, không chặn ghi | Giữ nguyên. Số CCCD sai cấu trúc trả về trong `warnings`, **không** chặn |
+| 11 | Không có `version`, không có `updated_at` trên `welder`/`certificate` | Có cả hai (§1.2) |
+
+**Thông báo lỗi — giữ nguyên văn**, vì người dùng đã đọc quen và key field quyết định ô nào
+được tô đỏ:
+
+| key | thông báo |
+|---|---|
+| `name` | `Name is required.` |
+| `dob` | `The date of birth cannot be in the future.` *(luật MỚI — app cũ không có, vì ngày đến dưới dạng text tự do)* |
+| `status` | `Status must be Active, Inactive or Blacklist.` |
+| `idNumber` | `This identity number already exists in the roster.` · `This identity number already belongs to welder #{id} ({name}).` |
+| `welder` | `The certificate holder does not exist in the roster.` |
+| `discipline` / `process` / `position` / `code` | `Discipline is required.` · `Process is required.` · `Position is required.` · `Code is required.` |
+| `dateOfTest` | `Date of test must be a valid date in YYYY-MM-DD format.` |
+| `validUntil` | `Valid until must be on or after the date of test.` · `Valid until must be 180 days after the date of test ({expected}).` |
+| `expiryDate` | `Printed expiry date must be a valid date in YYYY-MM-DD format.` |
+| `issuerCertNo` | `Certificate number '{n}' already exists — numbers are unique.` |
 
 - `certificate.status` là **tính lúc đọc** (theo `CertRules.TryComputeStatus`), không lưu cột:
   `Superseded` > `Demob/Inactive` > `Expired` > `Expiring Soon` (> 30 ngày) > `Active`.

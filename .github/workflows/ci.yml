@@ -20,6 +20,24 @@ jobs:
   build-and-test:
     name: build and test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: wms
+          POSTGRES_DB: wms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # The integration tests need a database. Without this they SKIP rather than
+      # fail — and a suite that skips quietly is a suite nobody notices is not
+      # running, so the connection string is set here on purpose.
+      WMS_TEST_CONNECTION: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
