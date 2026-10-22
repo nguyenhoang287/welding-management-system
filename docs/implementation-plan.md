@@ -54,7 +54,7 @@ Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
 | W0-10 | Viết lại test kiến trúc cho layering mới | `tests/WMS.Domain.Tests/Architecture/DependencyDirectionTests.cs` | Domain không reference; Server không reference Web; Web không reference Server | ✅ |
 | W0-11 | Gỡ dùng dẫn của template (Counter/Weather/UnitTest1) | `src/WMS.Web/Pages`, tests | không còn màn demo | ✅ |
 | W0-12 | **Design token từ Figma → CSS custom properties**; gỡ bootstrap | `src/WMS.Web/wwwroot/css/tokens.css` | token `Palette/*` của `variables-2026-09-17.json` thành biến CSS; app không còn kéo bootstrap | ✅ **8.28 MB** bootstrap đã gỡ. `tokens.css` có 50+ biến (mặt phẳng, thương hiệu, điều hướng, nguy hiểm, **6 trạng thái** mỗi cái 3 sắc độ, thang khoảng cách). `app.css` viết lại theo token. Sidebar đổi từ gradient tối của template sang nền sáng `#F5F7F9` — gradient tối trái với palette |
-| W0-13 | `scripts/dev-fast` (build · test · run) | `scripts/dev-fast.ps1` | 1 lệnh chạy cả 3 | ○ |
+| W0-13 | `scripts/dev-fast` (build · test · run) | `scripts/dev-fast.ps1` | 1 lệnh chạy cả 3 | ✅ script dựng server (chờ `/healthz` trả 200 rồi mới bật client), bật web client, mở trình duyệt; Ctrl+C dừng cả hai |
 | W0-14 | `git init` + commit đầu | — | commit đầu tiên có đủ: domain, schema, API contract | ○ |
 
 **Cổng Wave 0:** CI xanh (kể cả job schema trên PostgreSQL thật) · `WMS.Domain` không đổi 1 dòng · migration chạy lại idempotent.
