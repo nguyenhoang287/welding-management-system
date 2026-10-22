@@ -55,7 +55,7 @@ Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
 | W0-11 | Gỡ dùng dẫn của template (Counter/Weather/UnitTest1) | `src/WMS.Web/Pages`, tests | không còn màn demo | ✅ |
 | W0-12 | **Design token từ Figma → CSS custom properties**; gỡ bootstrap | `src/WMS.Web/wwwroot/css/tokens.css` | token `Palette/*` của `variables-2026-09-17.json` thành biến CSS; app không còn kéo bootstrap | ✅ **8.28 MB** bootstrap đã gỡ. `tokens.css` có 50+ biến (mặt phẳng, thương hiệu, điều hướng, nguy hiểm, **6 trạng thái** mỗi cái 3 sắc độ, thang khoảng cách). `app.css` viết lại theo token. Sidebar đổi từ gradient tối của template sang nền sáng `#F5F7F9` — gradient tối trái với palette |
 | W0-13 | `scripts/dev-fast` (build · test · run) | `scripts/dev-fast.ps1` | 1 lệnh chạy cả 3 | ✅ script dựng server (chờ `/healthz` trả 200 rồi mới bật client), bật web client, mở trình duyệt; Ctrl+C dừng cả hai |
-| W0-14 | `git init` + commit đầu | — | commit đầu tiên có đủ: domain, schema, API contract | ○ |
+| W0-14 | `git init` + commit đầu | — | commit đầu tiên có đủ: domain, schema, API contract | ✅ 178 file, 8 commit |
 
 **Cổng Wave 0:** CI xanh (kể cả job schema trên PostgreSQL thật) · `WMS.Domain` không đổi 1 dòng · migration chạy lại idempotent.
 
@@ -82,7 +82,7 @@ Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
 | W1-09 | Nối `AccessRules` (4 verb) vào call site | `src/WMS.Server/Auth/AccessGate.cs` | `Operator` **không** gọi được `DeleteProject`/`ClearData`/`RestoreBackup`/`ManageUsers` | ▶ **Một phần:** `AccessGate.Ensure(role, verb)` **gọi trong endpoint**; `ManageUsers` đã gắn vào `/api/v1/users` ⇒ `Operator` bị 403 (có test). `DeleteProject`/`ClearData`/`RestoreBackup` chưa có endpoint để gắn ⇒ **chưa kiểm được** |
 | W1-10 | Import/Export Excel **template-fill chạy trên server** | `src/WMS.Server/Features/Excel/` | mẫu của khách nằm trên server; export trả file đã điền; **round-trip y hệt** app cũ | ○ |
 | W1-11 | Test tích hợp trên PostgreSQL thật | `tests/WMS.Server.Tests/Integration/` | CI chạy; mỗi endpoint có ≥1 test; 409/422/404 đúng mã | ○ **CI đã có** PostgreSQL 16; phần test tích hợp còn thiếu |
-| W1-12 | Web client: màn hồ sơ thợ + danh sách chứng chỉ | `src/WMS.Web/Pages/` | 2 màn chạy thật với API; dùng `WMS.Domain` để tính trạng thái chứng chỉ | ▶ **Một phần:** server đã tính trạng thái (`CertificateRepository.StatusExpression`) và `WMS.Domain` có `CertRules` để **kiểm chứng lại**; màn web đang viết. **Còn lại:** màn `Welders` `WelderDetail` `Suppliers` + màn `Certificates` |
+| W1-12 | Web client: màn hồ sơ thợ + danh sách chứng chỉ | `src/WMS.Web/Pages/` | 2 màn chạy thật với API; dùng `WMS.Domain` để tính trạng thái chứng chỉ | ✅ **4 màn** — `Welders` (roster, lọc, tìm, phân trang, thêm/sửa) · `WelderDetail` (hồ sơ thợ + chứng chỉ + **tình trạng tại một ngày**) · `Suppliers` · `Certificates`. Roster là **thẻ xếp dọc** (không phải bảng) để dùng được ở 360px. 409 hiện **tên người sửa** và **bỏ edit, không merge**. **`validUntil` chỉ là hint**, server quyết định |
 | W1-13 | **Đăng nhập bằng token** — `POST /api/v1/auth/login` `/refresh` `/logout` | `src/WMS.Server/Endpoints/AuthEndpoints.cs`, `src/WMS.Server/Data/Repositories/SessionRepository.cs` | token do `SessionRules` sinh; DB **chỉ** lưu hash (`SessionRules.HashToken`); refresh **xoay** token — dòng cũ `revoked_reason='Rotated'`; trình bày lại token đã xoay ⇒ `SessionRules.ShouldRevokeAllSessions` ⇒ thu hồi **toàn bộ** phiên của user đó | ✅ `login` `refresh` `logout` `me`; token **opaque** chứ không phải JWT — lý do ở api-contract §2.0; có test cho cả 4 nhánh |
 | W1-14 | **Map identity** Windows/OIDC → `app_user` | `src/WMS.Server/Auth/IdentityMapper.cs` | map theo `windows_sid` / `upn` / `oidc_subject`; user chưa map ⇒ **403 `forbidden`** (không tự tạo user); `/api/v1/me` trả user + vai trò + danh sách dự án được phép (`SessionRules.CanAccessProject`) | ○ chờ CNTT (Keycloak/Entra) + IIS |
 | W1-15 | **Màn đăng nhập + trạng thái phiên** ở web client | `src/WMS.Web/Pages/Login.razor`, `src/WMS.Web/Services/AuthState.cs` | đăng nhập được; phiên sống qua lần mở lại app; đăng xuất thì **server cũng** thu hồi | ✅ `Login.razor` + `AuthState` + `ApiClient` (tự refresh khi 401, **đúng một lần**); token lưu trong `localStorage` — đánh đổi đã ghi trong comment |
@@ -95,6 +95,15 @@ Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
 > interface thì luật test được ở **mọi máy**, trong 1 giây. Fake của nhóm 1 nằm ở
 > `tests/WMS.Server.Tests/Features/FakePeopleStores.cs` (5 lớp, vì `FindById` và
 > `SoftDelete` xuất hiện ở nhiều interface với cùng tham số nhưng khác kiểu trả về).
+
+> **Vì sao có `scripts/verify-web.py`:** Blazor render ở **client**, nên "GET trả 200"
+> không chứng minh được gì — HTML server gửi là một vỏ có spinner, app chỉ tồn tại sau khi
+> WebAssembly chạy. Script này mở từng màn trong **trình duyệt thật** (Playwright),
+> chờ spinner biến mất, và báo lỗi console + **kiểm tra tràn ngang ở 360px**.
+> Ba lỗi nghiêm trọng của Wave 1 (client gọi chính nó, CORS chặn, server không khởi
+> động) **đều không lộ ra** nếu không có bước này.
+>
+> `scripts/verify-signin.py` đi tiếp: đăng nhập thật rồi kiểm tra roster có hiện dữ liệu.
 
 > **Lưu ý luật nhà (quan trọng):** `AGENTS.md` của hệ thống cũ cấm *"gộp 12 CRUD service
 > thành generic repository"*. **Luật đó không bị bỏ, mà đổi lý do:** ở hệ thống cũ, mỗi
