@@ -444,25 +444,33 @@ từ workbook khách, kể cả `"100%"` hay `"12,5"` — số ở đây là *d�
 
 ## 9. Câu hỏi mở — cần người khác xác nhận
 
+> ⚠️ **Danh sách CHÍNH THỨC nằm ở [`../docs/implementation-plan.md`](../docs/implementation-plan.md) §9** —
+> đó là bản **gộp** của mọi câu hỏi mở của dự án (18 mục, 3 mục chặn việc viết code). Mục
+> dưới đây chỉ nêu phần **riêng của schema**, và được đánh số theo đúng danh sách chính.
+
 > Những mục đã được giải quyết trong vòng review này không còn nằm ở đây: `org_id` cho
 > `app_user`/`project` (S1), `actor_id` của `item_activity` (S2), `password_hash` nullable (S3),
 > `weld_map_row.batch_id` NOT NULL (S4), và số bảng 42 (đã xác nhận).
 
 1. **`app_user.role`** — giữ `CHECK (Admin, Operator)` hay mở rộng cho RBAC của server (OIDC)?
-2. **`updated_at`** — trigger hay app tự set?
+   → **danh sách chính #2 (chặn W1-05, W1-09)**
+2. **`updated_at`** — trigger hay app tự set? → **danh sách chính #4**
 3. **`welder.id_number`** — unique phân biệt hoa/thường (giữ nguyên hệ cũ) hay không phân biệt?
+   → **danh sách chính #13**
 4. **Tập giá trị `status` mới** cho `itp_document` / `milestone` / `itp_line` — đây là **lựa chọn
    của tôi, không phải từ đặc tả** (§7 #23). Cần xác nhận hoặc thay tập giá trị.
+   → **danh sách chính #3 (chặn W2-09, W2-10, W2-11)**
 5. **`material_item.heat_no` unique theo dự án** — số heat của nhà máy có thể trùng giữa 2 dự án
    (cùng nhà máy, cùng lô) ⇒ đúng khi tách theo dự án, nhưng nếu cần tra cứu toàn hệ thống thì phải
-   bỏ unique hoặc thêm bảng `material_heat` cấp công ty.
+   bỏ unique hoặc thêm bảng `material_heat` cấp công ty. → **danh sách chính #12**
 6. **`push_subscription`**: api-contract §7.3 ghi `endpoint` là **unique**, còn đội yêu cầu unique
    `(device_id, endpoint)`. Schema theo yêu cầu của đội (composite) + thêm index thường trên
    `endpoint`. Nếu API cần "endpoint là duy nhất toàn hệ thống" thì đổi thành unique trên
-   `endpoint` — một dòng.
+   `endpoint` — một dòng. → **danh sách chính #14**
 7. **`idempotency_record`**: dùng khoá `(org_id, key)` thay vì `key` thuần (§7 #12) — cần xác nhận.
+   → **danh sách chính #15**
 8. **Xoá `org`** — gốc phân tầng: xoá tổ chức thì mọi bảng cấp công ty và dự án của nó mồ côi.
-   Cần quyết định "xoá org" là gì (chặn? cascade? chỉ vô hiệu hoá?).
+   Cần quyết định "xoá org" là gì (chặn? cascade? chỉ vô hiệu hoá?). → **danh sách chính #16**
 9. **`item_activity.actor_welder_id` xoá thợ thì sao?** — FK không có `ON DELETE`, nên xoá thợ sẽ
    bị chặn nếu còn activity. Cần xác nhận: cho phép (CASCADE) hay giữ chặn?
 

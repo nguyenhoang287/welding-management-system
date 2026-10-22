@@ -196,15 +196,35 @@ schema ổn định.
 
 ## 9. Những gì chưa chắc — cần người khác xác nhận
 
-| # | Câu hỏi | Ảnh hưởng | Ở đâu |
+> **Đây là danh sách DUY NHẤT của các câu hỏi mở.** Nó gộp ba danh sách trước đó
+> (`db/README.md` §9, `plan-rebuild-wms-platform-2026-10-22.md` §6, và bản nháp của chính tài
+> liệu này) — ba danh sách rời rạc là ba danh sách sẽ lệch nhau. Hai tài liệu kia giờ
+> **trỏ về đây** thay vì giữ danh sách riêng.
+
+| # | Câu hỏi | Chặn việc nào | Ảnh hưởng |
 |---|---|---|---|
-| 1 | **Ở hiện trường, người dùng có chấp nhận web + PWA không?** | Quyết định toàn bộ phía client | plan §6 Q8 |
-| 2 | RBAC mở ra thế nào khi chuyển OIDC? (`role` còn CHECK Admin/Operator?) | `app_user` + middleware | `db/README.md` §9 |
-| 3 | Tập `status` của `itp_document` / `itp_line` / `milestone` | CHECK constraint + API | `db/README.md` §9 |
-| 4 | `updated_at` do trigger DB hay app tự set? | Mọi lệnh ghi | `db/README.md` §9 |
-| 5 | File đính kèm lên server hay vẫn ở Drive của khách? | Dung lượng file share + cache | plan §6 Q9 |
-| 6 | Trục `item` theo mối hàn đơn lẻ hay theo spool/assembly? | Khối lượng dữ liệu + cây bảng | plan §6 Q1 |
-| 7 | Vật tư có cần số lượng tồn kho không? | `material_item` có cột số lượng (LWW) hay chỉ sổ cấp (append-only) | plan §6 Q6 |
+| 🔴 1 | **Ở hiện trường, người dùng có chấp nhận web + PWA không?** | **W3 toàn bộ** | Quyết định bản chất phía client: web-first hay phải có app native |
+| 🔴 2 | `app_user.role` giữ `CHECK (Admin, Operator)` hay mở rộng cho RBAC của OIDC? | **W1-05, W1-09** | `app_user` + middleware phân quyền |
+| 🔴 3 | Tập `status` của `itp_document` / `itp_line` / `milestone` | **W2-09, W2-10, W2-11** | CHECK constraint + API. *(Lựa chọn hiện tại là của tác giả schema, KHÔNG phải từ đặc tả)* |
+| 4 | `updated_at` do trigger DB hay app tự set? | W1-01, W1-03 | Mọi lệnh ghi |
+| 5 | File đính kèm lên server hay vẫn ở Drive của khách? | W2-13, W3-03 | Dung lượng file share + cache tài liệu |
+| 6 | Trục `item` theo mối hàn đơn lẻ hay theo spool/assembly? | W2-05 | Khối lượng dữ liệu + cây bảng |
+| 7 | Mã `item` lấy từ bản vẽ hay tự sinh? | W2-05 | Có cần import danh sách món từ BOM/mảng hàn |
+| 8 | Tiến độ tính theo số mối hàn hay giá trị hợp đồng? | W2-11 | `milestone` có cần trọng số không |
+| 9 | Thanh toán chỉ ghi nhận hay phải xuất hồ sơ quyết toán (BOQ)? | W2-11, W2-13 | Có thêm luồng file cho nhóm server-only |
+| 10 | HSE theo pháp luật VN (NĐ 84) hay chỉ checklist nội bộ? | W2-02, W2-10 | `hse_event` có cần trường bắt buộc theo luật |
+| 11 | Vật tư có cần số lượng tồn kho không? | W2-01, W2-08 | `material_item` có cột số lượng (LWW) hay chỉ sổ cấp (append-only) |
+| 12 | `material_item.heat_no` unique theo dự án hay toàn hệ thống? | W2-01, W2-08 | Số heat của cùng nhà máy có thể trùng giữa 2 dự án |
+| 13 | `welder.id_number` unique có phân biệt hoa/thường không? | W1-07 | Giữ nguyên hệ cũ (phân biệt) hay không |
+| 14 | `push_subscription`: `endpoint` unique toàn hệ thống hay `(device_id, endpoint)`? | W2-14 | Schema hiện dùng composite + index thường trên `endpoint` |
+| 15 | `idempotency_record` khoá `(org_id, key)` hay `key` thuần? | W1-06 | Schema hiện dùng `(org_id, key)` |
+| 16 | Xoá `org` thì xử lý thế nào? | W2-15 | Chặn · cascade · hay chỉ vô hiệu hoá |
+| 17 | Xoá thợ khi còn `item_activity.actor_welder_id` trỏ tới? | W2-05 | FK hiện **không** có `ON DELETE` ⇒ xoá sẽ bị chặn |
+| 18 | Bao nhiêu người dùng đồng thời? | — | Có cần tách `Standard` edition / HA không |
+
+> **Ba câu 🔴 chặn việc viết code** — cần trả lời trước khi vào Wave 1.
+> **Câu 1 chặn nhiều nhất:** nó quyết định có cần một app native hay không, mà app native là
+> thêm 6–8 pw.
 
 ---
 
