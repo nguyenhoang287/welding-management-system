@@ -45,10 +45,10 @@ PostgreSQL 15+ (đã kiểm tra cú pháp cho 15/16). Dùng `IF NOT EXISTS` ở 
 | Bảng tra cứu: `app_user`, `org`, `project` | 3 |
 | Bảng hạ tầng (api-contract §7.3): `idempotency_record`, `push_subscription` | 2 |
 | Bảng hạ tầng (migration `0002_auth.sql`): `auth_session`, `project_access` | 2 |
-| **Tổng schema** | **44** |
+| **Tổng schema** | **46** |
 
-**44 là con số hiện tại.** 42 bảng đầu là con số **đã được xác nhận** (đối chiếu tự động với 4
-file DDL cũ); 2 bảng hạ tầng của migration `0002_auth.sql` không thuộc đối chiếu đó vì chúng
+**46 là con số hiện tại.** 42 bảng đầu là con số **đã được xác nhận** (đối chiếu tự động với 4
+file DDL cũ); 4 bảng hạ tầng của các migration sau đó không thuộc đối chiếu đó vì chúng
 không dịch từ hệ cũ. Đối chiếu đầy đủ:
 
 | Bước | Bảng |
@@ -61,6 +61,7 @@ không dịch từ hệ cũ. Đối chiếu đầy đủ:
 | + `app_user`, `org`, `project` (bảng tra cứu) | +3 → 40 |
 | + `idempotency_record`, `push_subscription` (bảng hạ tầng) | +2 → 42 bảng |
 | + `auth_session`, `project_access` (bảng hạ tầng, migration `0002_auth.sql`) | +2 → **44 bảng** |
+| + `blob`, `blob_upload` (bảng hạ tầng, migration `0003_blob.sql`) | +2 → **46 bảng** |
 
 **Số liệu đếm được trong `0001_initial.sql`:** 42 `CREATE TABLE` · 92 `CREATE INDEX` (28 `UNIQUE`) ·
 194 ràng buộc FK (192 khai báo trong `CREATE TABLE` + 2 gắn bằng `DO` block) · 34 `CHECK` ·
