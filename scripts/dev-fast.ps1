@@ -43,8 +43,14 @@ if (-not $SkipTests) {
 # The server is started with --no-launch-profile so that the URL is the one
 # asked for here, not the one in launchSettings.json. The client is told where
 # the server is through its own appsettings.Development.json.
+#
+# The environment is set EXPLICITLY. Without it the server runs as Production,
+# reads no development settings, and answers every cross-origin call from the
+# browser with a refusal the console does not explain.
 $serverUrl = "http://127.0.0.1:$ServerPort"
 $webUrl = "http://127.0.0.1:$WebPort"
+
+$env:ASPNETCORE_ENVIRONMENT = 'Development'
 
 Write-Host "Starting the server on $serverUrl ..." -ForegroundColor Cyan
 $serverOut = Join-Path $env:TEMP 'wms-dev-server.out'

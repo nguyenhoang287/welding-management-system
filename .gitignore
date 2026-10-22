@@ -30,10 +30,11 @@ backups/
 attachments/
 photos/
 
-# The server's development settings can hold a real connection string, so they
-# stay local. The WEB client's development settings are just a URL and are
-# shared — hence the path, not the bare name.
-/src/WMS.Server/appsettings.Development.json
+# The server's development settings hold no secrets — they list the origins the
+# development setup is allowed to call from — so they are shared. The connection
+# string, which IS a secret, lives in appsettings.Production.json on the server
+# and never in the repository.
+/src/WMS.Server/appsettings.Production.json
 appsettings.*.Local.json
 .env
 .env.*
