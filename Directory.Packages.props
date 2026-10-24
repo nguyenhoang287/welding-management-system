@@ -32,4 +32,13 @@
          where a FrameworkReference has no runtime pack. -->
     <PackageVersion Include="Microsoft.AspNetCore.Components.Web" Version="10.0.11" />
   </ItemGroup>
+
+  <!-- Desktop: the Windows program (WMS.Desktop). WebView.Wpf renders the SAME UI
+       library the browser renders; Hosting reads appsettings.json beside the exe;
+       ProtectedData is DPAPI — the desktop's answer to the browser's localStorage. -->
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.AspNetCore.Components.WebView" Version="10.0.0" />
+    <PackageVersion Include="Microsoft.AspNetCore.Components.WebView.Wpf" Version="10.0.120" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.13" />
+  </ItemGroup>
 </Project>
