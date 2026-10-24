@@ -85,10 +85,10 @@ jobs:
           echo "$out"
           echo "$out" | grep -q "already up to date"
       - name: the tables are there
-        # 46 = 42 business tables + auth_session + project_access + blob + blob_upload
+        # 47 = 42 business tables + auth_session + project_access + blob + blob_upload
         #      (migrations 0002 and 0003) + the schema_migration ledger the runner
         #      creates for itself.
         run: |
           PGPASSWORD=wms psql -h localhost -U postgres -d wms -tAc \
             "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" \
-            | grep -qx '46'
+            | grep -qx '47'
