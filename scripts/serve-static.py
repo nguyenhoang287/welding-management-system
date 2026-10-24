@@ -11,7 +11,10 @@ import socketserver
 import sys
 from pathlib import Path
 
-ROOT = Path(sys.argv[1])
+# Resolve to ABSOLUTE: the script also chdirs into the root below, and a
+# relative directory would then be resolved a second time against the new
+# working directory — serving ROOT/ROOT and answering 404 to everything.
+ROOT = Path(sys.argv[1]).resolve()
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 5290
 
 

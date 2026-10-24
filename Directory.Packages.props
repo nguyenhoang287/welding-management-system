@@ -27,5 +27,9 @@
   <ItemGroup>
     <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.11" />
     <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="10.0.11" />
+    <!-- The shared UI library (WMS.Web.UI) references the components as a package
+         rather than a framework: the WebAssembly host compiles it for browser-wasm,
+         where a FrameworkReference has no runtime pack. -->
+    <PackageVersion Include="Microsoft.AspNetCore.Components.Web" Version="10.0.11" />
   </ItemGroup>
 </Project>

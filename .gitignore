@@ -48,3 +48,6 @@ src/WMS.Web/bin/
 Thumbs.db
 .DS_Store
 desktop.ini
+
+## Publish output (build-desktop.ps1, verify gates)
+dist/
