@@ -6,6 +6,10 @@ repo ngoài; tài liệu kiến trúc/phạm vi cũ đã ngừng dùng, nội du
 `api-contract.md` và `db/README.md`). Ưu tiên **desktop trước** — web trên máy trạm văn
 phòng là client chính; client Android để sau, gọi cùng server và cùng API contract.
 Quyết định này **hoãn Wave 3** và trả lời câu hỏi mở 🔴 1 (§9).
+**Kế hoạch desktop (24/10/2026):** "desktop" cụ thể hoá thành **chương trình Windows thật**
+— WPF + BlazorWebView, dùng lại toàn bộ UI web qua một RCL dùng chung. Là **Wave 2D**
+(§4b), chi tiết kỹ thuật ở [`desktop-plan.md`](./desktop-plan.md). Client WASM giữ nguyên,
+thành host thứ hai của cùng thư viện UI.
 **Hợp đồng API:** [`api-contract.md`](./api-contract.md) · **Schema:** [`../db/README.md`](../db/README.md)
 
 ## 0. Cách đọc
@@ -43,6 +47,11 @@ Wave 0 — nó quyết định khi nào Wave 1 có thể chạy thật.
 **W3 hoãn (24/10/2026):** desktop đi trước — W1 + W2 là phần việc desktop và giữ nguyên
 tất cả ưu tiên. Wave 3 (PWA/Android) chỉ mở lại khi desktop đã bàn giao cho người dùng thật.
 
+**Wave 2D (24/10/2026):** "desktop" nay là **app Windows Blazor Hybrid** — tách UI web vào
+RCL `WMS.Web.UI` dùng chung cho trình duyệt + exe desktop (`WMS.Desktop`). Chạy **song song
+Wave 2** (không đụng file server/domain/schema); **phải xong trước Cổng Wave 4** — cutover
+thay app cũ bằng chương trình Windows mới thì trước hết phải có chương trình Windows mới.
+Chi tiết: [`desktop-plan.md`](./desktop-plan.md).
 
 ---
 
@@ -166,6 +175,29 @@ chứng chỉ hết hạn vẫn được nhận kèm cảnh báo (không bị ch
 
 ---
 
+## 4b. WAVE 2D — App desktop Windows (Blazor Hybrid)
+
+> Kế hoạch chi tiết + lý do chọn kiến trúc: [`desktop-plan.md`](./desktop-plan.md).
+> Chạy **song song Wave 2**: W2D-01 chỉ phụ thuộc W1 (đã có); màn của các nhóm Wave 2 ra
+> **thêm vào RCL** khi endpoint nhóm đó xong.
+
+| Mã | Việc | File | Xong khi | Trạng thái |
+|---|---|---|---|---|
+| W2D-01 | Tách UI dùng chung — RCL `WMS.Web.UI` | `src/WMS.Web.UI/` (mới), `src/WMS.Web/` | 10 màn + layout + service sang RCL; WASM host còn `Program.cs` + `wwwroot`; `verify-web.py` + `verify-signin.py` **chạy lại xanh ngay sau khi tách, trước khi đụng desktop** | ○ |
+| W2D-02 | Host desktop — WPF + `BlazorWebView` | `src/WMS.Desktop/` (mới) | exe chạy, đăng nhập thật (server + PG 5433), đủ 10 màn, không exception | ○ |
+| W2D-03 | `IPlatform` — thu phần chạm trình duyệt về một interface | `WMS.Web.UI/Services/IPlatform.cs`, `BrowserPlatform`, `WindowsPlatform` | WASM: phiên sống qua lần mở lại app như cũ · desktop: token DPAPI CurrentUser, đóng mở app còn phiên · grep `IJSRuntime` ngoài `BrowserPlatform` ⇒ 0 | ○ |
+| W2D-04 | Cấu hình server + trạng thái kết nối | `src/WMS.Desktop/appsettings.json`, màn Settings | đổi URL không phải sửa file tay; `/readyz` hiển thị trạng thái server; mất server ⇒ báo rõ "không tới được server", không crash | ○ |
+| W2D-05 | Excel qua hộp thoại Windows | RCL + `WindowsPlatform` | Xuất ⇒ `SaveFileDialog` ⇒ file `.xlsx` mở bằng Excel được; format do 6 test round-trip của W1-10 bảo đảm — wave này chỉ lớp dialog | ○ |
+| W2D-06 | Đóng gói + hướng dẫn cài | `scripts/build-desktop.ps1` | publish self-contained single-file win-x64; **chạy từ thư mục sạch trên máy này, không cần .NET SDK**; thiếu WebView2 ⇒ chỉ đường cài bootstrapper, không crash trắng | ○ |
+| W2D-07 | CI job build desktop (artifact) | `.github/workflows/ci.yml` | job publish + upload artifact | 🔒 cùng chặn với W0-09 — push đang chờ `workflow scope` |
+
+**Cổng Wave 2D:** người văn phòng cài từ zip trên máy Windows thường — đăng nhập thật,
+thao tác đủ 10 màn, xuất Excel, dùng cả ngày **không mở trình duyệt**; đóng app mở lại
+còn phiên; mất mạng server ⇒ thông báo rõ, không mất form đang mở. WASM **không hồi quy**
+(cùng một RCL: verify-web + verify-signin xanh).
+
+---
+
 ## 5. WAVE 3 — Web PWA / Android — **HOÃN** (mở lại khi desktop bàn giao)
 
 > **Quyết định 24/10/2026:** ưu tiên desktop. Các việc dưới đây giữ nguyên mã và tiêu chí
@@ -231,10 +263,11 @@ app cũ còn mở được trong 1 tháng sau cutover.
 | **Luật mới cho 9 bảng mới** (W2-01…W2-04) | 1 người | Chỉ đụng `WMS.Domain` — không đụng server, không đụng schema |
 | **Endpoint nhóm 1** (W1-07…W1-09) | 1 người | Chỉ đụng `WMS.Server` |
 | **Web client** (W3-01…) | 1 người | Chỉ đụng `WMS.Web` |
+| **App desktop** (W2D-01…) | 1 người | Chỉ đụng `WMS.Web*` + `WMS.Desktop` (mới) — không đụng server, domain, schema |
 | **ETL cutover** (W4-01…) | 1 người | Chỉ đụng `tools/` |
 
-Ba đường đầu **không giao nhau ở file** ⇒ chạy song song được. Đường thứ tư chỉ mở sau khi
-schema ổn định.
+Bốn đường đầu **không giao nhau ở file** ⇒ chạy song song được. Đường thứ năm chỉ mở sau
+khi schema ổn định.
 
 ---
 
@@ -265,6 +298,7 @@ schema ổn định.
 | 16 | Xoá `org` thì xử lý thế nào? | W2-15 | Chặn · cascade · hay chỉ vô hiệu hoá |
 | 17 | Xoá thợ khi còn `item_activity.actor_welder_id` trỏ tới? | W2-05 | FK hiện **không** có `ON DELETE` ⇒ xoá sẽ bị chặn |
 | 18 | Bao nhiêu người dùng đồng thời? | — | Có cần tách `Standard` edition / HA không |
+| 19 | Desktop có **bắt buộc** chạy khi mất mạng tới server không (hàng chờ ghi offline)? | W2D-04, (W3-02) | Mặc định: **cần mạng**; nếu cần offline thì `WriteQueue` đặt trong RCL dùng chung cả hai host — chi tiết `desktop-plan.md` §7 |
 
 > **Còn hai câu 🔴 chặn code:** RBAC khi chuyển OIDC (câu 2 — chặn W1-09/W1-05 phần còn lại)
 > và tập `status` của `itp_document`/`itp_line`/`milestone` (câu 3 — chặn W2-09…W2-11).
@@ -280,5 +314,6 @@ schema ổn định.
 | 0 | Repo, schema, hợp đồng API, CI | `dotnet build` + `dotnet test` + job schema trên PG thật |
 | 1 | API nhóm hồ sơ thợ + 2 màn web | đăng nhập, thêm/sửa thợ, **thử xung đột 409** bằng 2 trình duyệt |
 | 2 | 9 nhóm + 9 bảng mới + 4 file luật | ghi 1 mối hàn thật, xem NDT, nghiệm thu, HSE |
+| 2D | App desktop Windows (exe) | cài từ zip, đăng nhập, dùng thử cả ngày **không mở trình duyệt** |
 | 3 | PWA đầy đủ (**hoãn** — mở lại khi desktop bàn giao) | **5 ca hiện trường thật** trên điện thoại — khi wave mở lại |
 | 4 | Hệ thống thay thế app cũ | 2 tuần song song, đối chiếu số dòng |
