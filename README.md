@@ -2,16 +2,18 @@
 
 Multi-user system for welding engineers and QC: welder records, qualifications,
 projects, welding procedures, NDT, materials, ITP sign-off, HSE and commercial
-milestones. **One web application** that runs on the office desktop and on a
-phone — installed as a PWA, working in the field with a weak signal.
+milestones. **One web application**, desktop first — the office desktop is the
+primary client. The mobile client (Android) comes later and will be served by
+the same server and the same API contract; the PWA manifest and service worker
+are already in place for when that phase opens.
 
 | | |
 |---|---|
-| **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 45 tables |
-| **Client** | Blazor WebAssembly PWA — one codebase, desktop browser + phone |
+| **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 47 tables |
+| **Client** | Blazor WebAssembly — desktop browser first; Android later, against the same API |
 | **Rules** | `WMS.Domain` — a **verbatim copy** of the old system's 39 pure rule files. The server and the browser run the *same* code |
 | **Conflicts** | Optimistic concurrency on a `version` column; append-only event tables never conflict |
-| **Status** | Wave 0 done. The work breakdown is [`docs/implementation-plan.md`](docs/implementation-plan.md) |
+| **Status** | Wave 0 + Wave 1 **closed** (2026-10-24): 431 domain tests + 138 server tests (23 SQL integration, 23 over HTTP) on a real PostgreSQL. **Desktop first, Android deferred.** The work breakdown is [`docs/implementation-plan.md`](docs/implementation-plan.md) |
 
 ## Layout
 
@@ -23,7 +25,8 @@ src/
   WMS.Web/           Blazor WebAssembly PWA (the only client)
 tests/
   WMS.Domain.Tests/  the old domain suite, 395 cases
-  WMS.Server.Tests/  migration-file rules, then integration tests on a real PostgreSQL
+  WMS.Server.Tests/  migration-file rules, integration tests and HTTP endpoint tests
+                     (WebApplicationFactory) — all against a real PostgreSQL
 db/
   migrations/        0001_initial.sql — 42 tables; 0002_auth.sql — sessions and project access
   README.md          the old SQLite schema mapped to the new one, table by table
@@ -39,8 +42,7 @@ docs/
 | Kế hoạch triển khai chi tiết (mã việc, file, "xong khi") | [`docs/implementation-plan.md`](docs/implementation-plan.md) |
 | API contract — 132 endpoint, 2 mô hình ghi, hợp đồng PWA | [`docs/api-contract.md`](docs/api-contract.md) |
 | Schema cũ → mới, 42 bảng, 9 câu hỏi mở | [`db/README.md`](db/README.md) |
-| Bản đồ phạm vi nghiệp vụ (9 nhóm) | `D:\MyProject\WMS\docs\plan-platform-v2-2026-09-29.md` |
-| Bản đồ kiến trúc, rủi ro, câu hỏi mở | `D:\MyProject\WMS\docs\plan-rebuild-wms-platform-2026-10-22.md` |
+| Phạm vi nghiệp vụ — 9 nhóm, theo từng nhóm endpoint | [`docs/api-contract.md`](docs/api-contract.md) §3 |
 
 ## Build and test
 

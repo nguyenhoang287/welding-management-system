@@ -1,9 +1,9 @@
 # WMS — Schema PostgreSQL (Wave 0)
 
-Bản đồ từ schema SQLite cũ (`D:\MyProject\WMS`) sang schema PostgreSQL mới — một database duy nhất.
+Bản đồ từ schema SQLite của hệ thống cũ sang schema PostgreSQL mới — một database duy nhất.
 File DDL: [`migrations/0001_initial.sql`](./migrations/0001_initial.sql).
 
-**Nguồn**
+**Nguồn** (các file dưới đây thuộc hệ thống cũ, chỉ để tra cứu nguồn gốc — repo này độc lập)
 
 | Nguồn | Vai trò |
 |---|---|
