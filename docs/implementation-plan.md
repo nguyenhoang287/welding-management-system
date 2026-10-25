@@ -205,8 +205,9 @@ còn phiên; mất mạng server ⇒ thông báo rõ, không mất form đang m�
 > chúng (bảng nối + `QacLinkMatcher` bị cấm đụng — có grep kiểm chứng ở cổng).
 > Bảng DB và luật import đã có sẵn từ Wave 0; lỗ hổng chặn duy nhất là chưa có
 > endpoint tạo `project` — W2M-00 đóng lỗ hổng đó trước. Trùng lặp với W2-01
-> (luật vật tư) và một phần W2-07/W2-08: khi W2M xong, cập nhật status các việc
-> tương ứng ở bảng §4.
+> (luật vật tư) và một phần W2-07/W2-08: **W2M ĐÓNG (25/10/2026)** — W2-01 coi
+> là xong phần luật `MaterialRules`; W2-07 còn lại Weld Map export; W2-08 còn
+> lại `material_issue` + import + allocations.
 
 ---
 

@@ -88,9 +88,12 @@ cột tuỳ biến bắt buộc (required) — v1 chỉ hiển thị và nhập.
    unit từ danh sách). Đây là phần sớm của W2-01 trong plan chính — làm đúng
    chỗ, plan chính cập nhật status khi xong.
 3. **Import Weld Map = MỘT transaction**: ghi `qac_import_batch` + toàn bộ
-   `qac_source_row` (snapshot nguyên văn) + `weld_map_row` theo plan của
-   `WeldMapImportPlanner` (thêm mới / merge theo `idx_weld_map_identity`).
-   Lô hỏng giữa chừng ⇒ rollback toàn bộ, `import_failed` (§1.6).
+   `qac_source_row` (snapshot nguyên văn) + `weld_map_row` — và **append-only
+   theo đúng schema đã chọn**: mỗi lần nhập là MỘT lô mới, cùng mối hàn ở lô
+   khác là dòng mới hợp lệ (unique chỉ trong phạm vi một lô). Lô hỏng giữa
+   chừng ⇒ rollback toàn bộ, `import_failed` (§1.6). (Bản nháp đầu của plan
+   này viết "merge theo identity" — schema và DDL comment của 0001 đã quyết
+   khác, và code theo schema.)
 4. **Chọn dự án ở appbar**: `ProjectState` (service RCL) + một select cạnh
    brand, hiện trên ba màn project-scoped; dự án đang chọn lưu bằng
    `IPlatform` (browser localStorage / desktop DPAPI file) — đúng hạ tầng W2D-03.
@@ -110,15 +113,15 @@ cột tuỳ biến bắt buộc (required) — v1 chỉ hiển thị và nhập.
 
 | Mã | Việc | File chính | Xong khi |
 |---|---|---|---|
-| W2M-00 | **Project tối thiểu** — `GET /api/v1/projects` (theo quyền, đã có contract), `POST /api/v1/projects` + `PATCH /api/v1/projects/{code}` (Admin) — **bổ sung contract** một bảng nhỏ; `ProjectRepository` | `src/WMS.Server/Endpoints/ProjectsEndpoints.cs`, `Data/Repositories/ProjectRepository.cs`, api-contract §3.1 bis | Admin tạo dự án qua API, cấp quyền qua màn Users có sẵn, `GET` trả đúng dự án được phép; test HTTP xanh |
-| W2M-C0 | **Nền cột tuỳ biến** — migration `0005`: `project.field_sets JSONB`, `drawing.extra_json`, `material_item.extra_json`; `EntityFieldSetRules` (luật thuần + test); `GET/PUT /api/v1/projects/{code}/field-sets/{entity}` (Operator+); payload dòng ba mô-đun mang `extra` đọc/ghi | `db/migrations/0005_project_field_sets.sql`, `src/WMS.Domain/ProjectControl/EntityFieldSetRules.cs`, `src/WMS.Server/Endpoints/FieldSetEndpoints.cs` | đặt field-set qua API: thêm cột tuỳ biến, ẩn cột chuẩn, đổi thứ tự — kèm validate (key đụng cột chuẩn ⇒ 422); dòng ghi `extra` vào JSONB đọc lại y hệt; migration áp sạch + idempotent, job CI schema vẫn xanh (không thêm bảng, chỉ thêm cột) |
-| W2M-01 | **Luật + API Drawing** | `src/WMS.Domain/ProjectControl/DrawingRules.cs`, `Endpoints/DrawingsEndpoints.cs`, `Data/Repositories/DrawingRepository.cs` | đủ endpoint §3.4 trừ `item_drawing`: list (lọc `number`/`status`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng `(number, revision)` ⇒ 422; test tích hợp + test luật |
-| W2M-02 | **Màn Drawing List** | `src/WMS.Web.UI/Pages/Drawings.razor` | bảng dày theo design system + chip status + dialog thêm/sửa/xoá + filter; **cột dựng theo field-set của dự án** (nút "Cột": thêm/ẩn/đổi thứ tự, giá trị tuỳ biến nhập trong dialog); chạy thật trên browser **và** desktop (cùng RCL); gate `verify-web.py` xanh |
-| W2M-03 | **Luật + API BOM** | `src/WMS.Domain/Materials/MaterialRules.cs`, `Endpoints/MaterialsEndpoints.cs`, `Data/Repositories/MaterialItemRepository.cs` | đủ endpoint §3.5 trừ `allocations` + `:import`: list (lọc `heatNo`/`grade`/`supplierId`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng heat ⇒ 422; chọn supplier từ API có sẵn |
-| W2M-04 | **Màn BOM** | `src/WMS.Web.UI/Pages/Materials.razor` | như W2M-02: bảng dày, chip theo vòng đời MTC, filter heat/spec/supplier, **cột động theo field-set** (nút "Cột" + nhập giá trị tuỳ biến) |
-| W2M-05 | **API Weld Map (import + duyệt)** | `src/WMS.Server/Features/WeldMapImport/WeldMapImportService.cs`, `Endpoints/WeldMapEndpoints.cs` | `POST …/weld-map-rows:import` nhận file → `ExcelReader.LoadGrid` → `WeldMapParser` → `WeldMapImportPlanner` → ghi 1 tx (batch + source rows + rows merge theo identity); `GET …/weld-map-rows` (lọc drawingNo/jointNo, page); `GET …/qac-batches` + rows; file hỏng ⇒ `import_failed`, DB sạch không lô dở |
-| W2M-06 | **Màn Weld Map** | `src/WMS.Web.UI/Pages/WeldMap.razor` | lịch sử lô (nguồn, số dòng, thời điểm) + bảng dòng 34 cột cuộn ngang, dialog import kéo-thả file; hiển thị đúng dòng lạ trong `extraJson`; **nút "Cột" chỉnh `WeldMapSettings` của dự án** (cơ chế sẵn có, không cấu trúc mới) |
-| W2M-07 | **Cổng Wave 2M** | — | §4 dưới đây |
+| W2M-00 ✅ | **Project tối thiểu** — `GET /api/v1/projects` (theo quyền, đã có contract), `POST /api/v1/projects` + `PATCH /api/v1/projects/{code}` (Admin) — **bổ sung contract** một bảng nhỏ; `ProjectRepository` | `src/WMS.Server/Endpoints/ProjectsEndpoints.cs`, `Data/Repositories/ProjectRepository.cs`, api-contract §3.1 bis | Admin tạo dự án qua API, cấp quyền qua màn Users có sẵn, `GET` trả đúng dự án được phép; test HTTP xanh |
+| W2M-C0 ✅ | **Nền cột tuỳ biến** — migration `0005`: `project.field_sets JSONB`, `drawing.extra_json`, `material_item.extra_json`; `EntityFieldSetRules` (luật thuần + test); `GET/PUT /api/v1/projects/{code}/field-sets/{entity}` (Operator+); payload dòng ba mô-đun mang `extra` đọc/ghi | `db/migrations/0005_project_field_sets.sql`, `src/WMS.Domain/ProjectControl/EntityFieldSetRules.cs`, `src/WMS.Server/Endpoints/FieldSetEndpoints.cs` | đặt field-set qua API: thêm cột tuỳ biến, ẩn cột chuẩn, đổi thứ tự — kèm validate (key đụng cột chuẩn ⇒ 422); dòng ghi `extra` vào JSONB đọc lại y hệt; migration áp sạch + idempotent, job CI schema vẫn xanh (không thêm bảng, chỉ thêm cột) |
+| W2M-01 ✅ | **Luật + API Drawing** | `src/WMS.Domain/ProjectControl/DrawingRules.cs`, `Endpoints/DrawingsEndpoints.cs`, `Data/Repositories/DrawingRepository.cs` | đủ endpoint §3.4 trừ `item_drawing`: list (lọc `number`/`status`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng `(number, revision)` ⇒ 422; test tích hợp + test luật |
+| W2M-02 ✅ | **Màn Drawing List** | `src/WMS.Web.UI/Pages/Drawings.razor` | bảng dày theo design system + chip status + dialog thêm/sửa/xoá + filter; **cột dựng theo field-set của dự án** (nút "Cột": thêm/ẩn/đổi thứ tự, giá trị tuỳ biến nhập trong dialog); chạy thật trên browser **và** desktop (cùng RCL); gate `verify-web.py` xanh |
+| W2M-03 ✅ | **Luật + API BOM** | `src/WMS.Domain/Materials/MaterialRules.cs`, `Endpoints/MaterialsEndpoints.cs`, `Data/Repositories/MaterialItemRepository.cs` | đủ endpoint §3.5 trừ `allocations` + `:import`: list (lọc `heatNo`/`grade`/`supplierId`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng heat ⇒ 422; chọn supplier từ API có sẵn |
+| W2M-04 ✅ | **Màn BOM** | `src/WMS.Web.UI/Pages/Materials.razor` | như W2M-02: bảng dày, chip theo vòng đời MTC, filter heat/spec/supplier, **cột động theo field-set** (nút "Cột" + nhập giá trị tuỳ biến) |
+| W2M-05 ✅ | **API Weld Map (import + duyệt)** | `src/WMS.Server/Features/WeldMapImport/WeldMapImportService.cs`, `Endpoints/WeldMapEndpoints.cs` | `POST …/weld-map-rows:import` nhận file → `ExcelReader.LoadGrid` → `WeldMapParser` → `WeldMapImportPlanner` → ghi 1 tx (batch + source rows + rows merge theo identity); `GET …/weld-map-rows` (lọc drawingNo/jointNo, page); `GET …/qac-batches` + rows; file hỏng ⇒ `import_failed`, DB sạch không lô dở |
+| W2M-06 ✅ | **Màn Weld Map** | `src/WMS.Web.UI/Pages/WeldMap.razor` | lịch sử lô (nguồn, số dòng, thời điểm) + bảng dòng 34 cột cuộn ngang, dialog import kéo-thả file; hiển thị đúng dòng lạ trong `extraJson`; **nút "Cột" chỉnh `WeldMapSettings` của dự án** (cơ chế sẵn có, không cấu trúc mới) |
+| W2M-07 ✅ | **Cổng Wave 2M** | — | §4 dưới đây |
 
 Thứ tự: W2M-00 rồi W2M-C0 phải xong trước (mọi thứ ghi cần dự án; mọi màn cần bộ
 cột). Sau đó 01→02 và 03→04 là hai cặp độc lập; 05→06 phụ thuộc 00 + C0, đọc
@@ -130,7 +133,7 @@ làm song song.
 1. **Ba màn chạy thật** trên browser và app desktop với server + PostgreSQL thật:
    tạo dự án → vào Drawing List thêm bản vẽ (trùng số+rev bị từ chối) → vào BOM
    thêm heat (trùng heat bị từ chối) → vào Weld Map import một file Excel khách
-   thật, lô hiện lên, merge lô lần hai đúng plan (dòng mới/thêm chỗ không nhân đôi).
+   thật, lô hiện lên; nhập lần hai là lô mới — dòng cũ giữ nguyên (append-only).
 2. **Tuỳ biến cột sống qua đủ vòng**: dự án A thêm cột "Mã sơn" cho Drawing, nhập
    giá trị cho 2 dòng; ẩn cột chuẩn "Kỷ luật"; dự án B không thấy hai thay đổi đó
    (độc lập theo dự án); "xoá" cột tuỳ biến ⇒ cột biến mất khỏi màn nhưng giá trị
