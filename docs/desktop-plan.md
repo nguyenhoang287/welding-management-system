@@ -55,7 +55,7 @@ hay một bảng DB nào.
 
 Bảng việc (mã, file, "xong khi") nằm ở `implementation-plan.md` §4b; đây là phần kỹ thuật.
 
-### W2D-01 — Tách RCL `WMS.Web.UI`
+### W2D-01 — Tách RCL `WMS.Web.UI` — ✅
 
 **Đi sang RCL:** `Pages/` (11 cặp `.razor` + `.razor.css`), `Layout/`, `Services/ApiClient.cs`,
 `Services/AuthState.cs`, `_Imports.razor`, `App.razor`.
@@ -72,7 +72,7 @@ Bảng việc (mã, file, "xong khi") nằm ở `implementation-plan.md` §4b; �
   tách. Việc tách mà chỉ "build xanh" không chứng minh gì — Blazor render ở client
   (bài học đã ghi ở plan §3, sau W1-12).
 
-### W2D-02 — Host `WMS.Desktop` (WPF + BlazorWebView)
+### W2D-02 — Host `WMS.Desktop` (WPF + BlazorWebView) — ✅
 
 - `MainWindow.xaml`: `BlazorWebView HostPage="wwwroot/index.html"`, RootComponents gán
   `#app` → `WMS.Web.UI.App` và `head::after` → `HeadOutlet`.
@@ -87,7 +87,7 @@ Bảng việc (mã, file, "xong khi") nằm ở `implementation-plan.md` §4b; �
 **Xong khi:** exe chạy trên máy này, đăng nhập admin thật vào server + PostgreSQL cục bộ
 (5433), vào đủ 10 màn, console không exception.
 
-### W2D-03 — `IPlatform`: thu phần chạm trình duyệt về một interface
+### W2D-03 — `IPlatform`: thu phần chạm trình duyệt về một interface — ✅
 
 Điều tra ngày 24/10 (grep `IJSRuntime|localStorage` trên `src/WMS.Web`): đúng **một** điểm
 chạm — `Services/BrowserStorage.cs` (+ `auth-storage.js`). Bề mặt nhỏ là may mắn, và là
@@ -109,7 +109,7 @@ WMS.Desktop/Platform/WindowsPlatform.cs DPAPI + SaveFileDialog/OpenFileDialog
 - **Xong khi:** WASM — phiên sống qua lần mở lại app như cũ; desktop — đóng app mở lại còn
   phiên; `grep IJSRuntime src/WMS.Web.UI` ngoài `BrowserPlatform` ⇒ 0 kết quả.
 
-### W2D-04 — Cấu hình server + trạng thái kết nối
+### W2D-04 — Cấu hình server + trạng thái kết nối — ✅
 
 - `appsettings.json` **cạnh exe** (`Server:BaseUrl`) + một màn Settings trong app: nhập
   URL, bấm "Kiểm tra" ⇒ gọi `/readyz` ⇒ hiện trạng thái server; lưu về file.
@@ -120,7 +120,7 @@ WMS.Desktop/Platform/WindowsPlatform.cs DPAPI + SaveFileDialog/OpenFileDialog
   (comment đầy đủ trong `Program.cs` của WASM); desktop đọc file trực tiếp — code khác
   hẳn nhau, chỉ chung `BaseUrl` cuối cùng mà `ApiClient` tiêu thụ.
 
-### W2D-05 — Excel qua hộp thoại Windows
+### W2D-05 — Excel qua hộp thoại Windows — ✅
 
 Server đã có `GET /api/v1/welders:export` + import (W1-10: ClosedXML, 6 test round-trip).
 Desktop chỉ thêm **lớp dialog**: nút "Xuất file" ⇒ `SaveFileDialog` (tên mặc định
@@ -129,7 +129,7 @@ Desktop chỉ thêm **lớp dialog**: nút "Xuất file" ⇒ `SaveFileDialog` (t
 chuẩn Windows. Format của file do 6 test round-trip của W1-10 bảo đảm — wave này không
 đụng lại.
 
-### W2D-06 — Đóng gói & phát hành
+### W2D-06 — Đóng gói & phát hành — ✅
 
 ```
 dotnet publish src/WMS.Desktop -c Release -r win-x64 --self-contained \
@@ -144,11 +144,13 @@ dotnet publish src/WMS.Desktop -c Release -r win-x64 --self-contained \
   không cần .NET SDK, không cần source.
 - Tự cập nhật (Velopack): **mở rộng, để sau** — ghi ở §5.
 
-### W2D-07 — CI job build desktop — 🔒
+### W2D-07 — CI job build desktop — ✅
 
-Job publish win-x64 + upload artifact vào `ci.yml`. Bị chặn bởi **cùng** việc với W0-09:
-push lên GitHub đang chờ `workflow scope` (`gh auth refresh -h github.com -s workflow`) —
-sửa file dưới `.github/workflows/` cần đúng scope đó. Mở khi W0-09 mở.
+Job publish win-x64 + upload artifact vào `ci.yml`. Đã mở: job `desktop` chạy trên
+`windows-latest` mỗi push main (PR bỏ qua — 160 MB self-contained không cần cho review),
+publish single-file, kiểm 8 file web assets phải đi cùng exe, upload artifact
+`wms-desktop-win-x64` giữ 14 ngày. Trước đây bị chặn cùng W0-09 vì `workflow scope` —
+đã refresh 24/10/2026.
 
 ## 4. Cổng Wave 2D (bàn giao được khi)
 

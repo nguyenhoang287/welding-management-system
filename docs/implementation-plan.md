@@ -183,13 +183,13 @@ chứng chỉ hết hạn vẫn được nhận kèm cảnh báo (không bị ch
 
 | Mã | Việc | File | Xong khi | Trạng thái |
 |---|---|---|---|---|
-| W2D-01 | Tách UI dùng chung — RCL `WMS.Web.UI` | `src/WMS.Web.UI/` (mới), `src/WMS.Web/` | 10 màn + layout + service sang RCL; WASM host còn `Program.cs` + `wwwroot`; `verify-web.py` + `verify-signin.py` **chạy lại xanh ngay sau khi tách, trước khi đụng desktop** | ○ |
-| W2D-02 | Host desktop — WPF + `BlazorWebView` | `src/WMS.Desktop/` (mới) | exe chạy, đăng nhập thật (server + PG 5433), đủ 10 màn, không exception | ○ |
-| W2D-03 | `IPlatform` — thu phần chạm trình duyệt về một interface | `WMS.Web.UI/Services/IPlatform.cs`, `BrowserPlatform`, `WindowsPlatform` | WASM: phiên sống qua lần mở lại app như cũ · desktop: token DPAPI CurrentUser, đóng mở app còn phiên · grep `IJSRuntime` ngoài `BrowserPlatform` ⇒ 0 | ○ |
-| W2D-04 | Cấu hình server + trạng thái kết nối | `src/WMS.Desktop/appsettings.json`, màn Settings | đổi URL không phải sửa file tay; `/readyz` hiển thị trạng thái server; mất server ⇒ báo rõ "không tới được server", không crash | ○ |
-| W2D-05 | Excel qua hộp thoại Windows | RCL + `WindowsPlatform` | Xuất ⇒ `SaveFileDialog` ⇒ file `.xlsx` mở bằng Excel được; format do 6 test round-trip của W1-10 bảo đảm — wave này chỉ lớp dialog | ○ |
-| W2D-06 | Đóng gói + hướng dẫn cài | `scripts/build-desktop.ps1` | publish self-contained single-file win-x64; **chạy từ thư mục sạch trên máy này, không cần .NET SDK**; thiếu WebView2 ⇒ chỉ đường cài bootstrapper, không crash trắng | ○ |
-| W2D-07 | CI job build desktop (artifact) | `.github/workflows/ci.yml` | job publish + upload artifact | 🔒 cùng chặn với W0-09 — push đang chờ `workflow scope` |
+| W2D-01 | Tách UI dùng chung — RCL `WMS.Web.UI` | `src/WMS.Web.UI/` (mới), `src/WMS.Web/` | 10 màn + layout + service sang RCL; WASM host còn `Program.cs` + `wwwroot`; `verify-web.py` + `verify-signin.py` **chạy lại xanh ngay sau khi tách, trước khi đụng desktop** | ● (commit 1e7ce69) |
+| W2D-02 | Host desktop — WPF + `BlazorWebView` | `src/WMS.Desktop/` (mới) | exe chạy, đăng nhập thật (server + PG 5433), đủ 10 màn, không exception | ● |
+| W2D-03 | `IPlatform` — thu phần chạm trình duyệt về một interface | `WMS.Web.UI/Services/IPlatform.cs`, `BrowserPlatform`, `WindowsPlatform` | WASM: phiên sống qua lần mở lại app như cũ · desktop: token DPAPI CurrentUser, đóng mở app còn phiên · grep `IJSRuntime` ngoài `BrowserPlatform` ⇒ 0 | ● |
+| W2D-04 | Cấu hình server + trạng thái kết nối | `src/WMS.Desktop/appsettings.json`, màn Settings | đổi URL không phải sửa file tay; `/readyz` hiển thị trạng thái server; mất server ⇒ báo rõ "không tới được server", không crash | ● |
+| W2D-05 | Excel qua hộp thoại Windows | RCL + `WindowsPlatform` | Xuất ⇒ `SaveFileDialog` ⇒ file `.xlsx` mở bằng Excel được; format do 6 test round-trip của W1-10 bảo đảm — wave này chỉ lớp dialog | ● |
+| W2D-06 | Đóng gói + hướng dẫn cài | `scripts/build-desktop.ps1` | publish self-contained single-file win-x64; **chạy từ thư mục sạch trên máy này, không cần .NET SDK**; thiếu WebView2 ⇒ chỉ đường cài bootstrapper, không crash trắng | ● (zip `dist/wms-desktop-0.1.0.zip`, chạy từ thư mục sạch đã kiểm chứng) |
+| W2D-07 | CI job build desktop (artifact) | `.github/workflows/ci.yml` | job publish + upload artifact | ● (job `desktop`, chạy trên push main) |
 
 **Cổng Wave 2D:** người văn phòng cài từ zip trên máy Windows thường — đăng nhập thật,
 thao tác đủ 10 màn, xuất Excel, dùng cả ngày **không mở trình duyệt**; đóng app mở lại

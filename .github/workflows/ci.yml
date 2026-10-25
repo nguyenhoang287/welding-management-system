@@ -1,11 +1,13 @@
 name: ci
 
-# The pipeline has two jobs, and the second one is the point of this file.
+# The pipeline has three jobs.
 #
 # The domain suite runs anywhere. The schema job runs the REAL migration runner
 # against a REAL PostgreSQL — because the schema was written on a machine with
 # no PostgreSQL on it, and a schema that has never been executed is a drawing,
-# not a schema. Every push proves the DDL still applies.
+# not a schema. Every push proves the DDL still applies. The desktop job
+# publishes the Windows program a workshop machine can double-click and puts
+# the folder where a release can take it from.
 
 on:
   push:
@@ -92,3 +94,44 @@ jobs:
           PGPASSWORD=wms psql -h localhost -U postgres -d wms -tAc \
             "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" \
             | grep -qx '47'
+
+  desktop:
+    name: the desktop program publishes
+    # Pull requests skip it: the publish is 160 MB of self-contained runtime and
+    # a review does not need it. Every push to main produces the folder.
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: publish
+        run: >-
+          dotnet publish src/WMS.Desktop -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -o dist/desktop --nologo
+      - name: the web assets travel with the exe
+        # The single file carries the managed code; the WebView reads the host
+        # page, the styles and its own bootstrap script from disk beside it. A
+        # staging target that quietly stopped copying would only surface as the
+        # eternal spinner on a workshop machine, so the pipeline checks.
+        shell: pwsh
+        run: |
+          $files = @(
+            'WMS.exe', 'appsettings.json', 'wwwroot/index.html',
+            'wwwroot/css/tokens.css', 'wwwroot/css/app.css',
+            'wwwroot/WMS.Web.UI.styles.css',
+            'wwwroot/_framework/blazor.webview.js',
+            'wwwroot/_framework/blazor.modules.json'
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path (Join-Path 'dist/desktop' $f))) {
+              throw "missing from the publish: $f"
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wms-desktop-win-x64
+          path: dist/desktop
+          retention-days: 14

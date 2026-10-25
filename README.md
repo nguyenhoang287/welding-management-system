@@ -3,17 +3,17 @@
 Multi-user system for welding engineers and QC: welder records, qualifications,
 projects, welding procedures, NDT, materials, ITP sign-off, HSE and commercial
 milestones. **Desktop first** — the office desktop is the primary client: a Windows
-desktop application (WPF + Blazor WebView, planned as Wave 2D) sharing one UI library
+desktop application (WPF + Blazor WebView, Wave 2D) sharing one UI library
 with the browser client. The browser client stays a Blazor WebAssembly PWA; the mobile
 client (Android) comes later, against the same server and the same API contract.
 
 | | |
 |---|---|
 | **Server** | ASP.NET Core on the internal server (LAN + VPN). PostgreSQL, one database, 47 tables |
-| **Client** | Blazor — one shared UI library (`WMS.Web.UI`), two hosts: the Windows desktop app (Wave 2D, planned) and the WebAssembly browser client; Android later, same API |
+| **Client** | Blazor — one shared UI library (`WMS.Web.UI`), two hosts: the Windows desktop app (`src/WMS.Desktop`, `scripts/build-desktop.ps1` packs a self-contained single-file build) and the WebAssembly browser client; Android later, same API |
 | **Rules** | `WMS.Domain` — a **verbatim copy** of the old system's 39 pure rule files. The server and the browser run the *same* code |
 | **Conflicts** | Optimistic concurrency on a `version` column; append-only event tables never conflict |
-| **Status** | Wave 0 + Wave 1 **closed** (2026-10-24): 431 domain tests + 138 server tests (23 SQL integration, 23 over HTTP) on a real PostgreSQL. **Desktop first, Android deferred.** The work breakdown is [`docs/implementation-plan.md`](docs/implementation-plan.md) |
+| **Status** | Wave 0 + Wave 1 **closed** (2026-10-24); Wave 2D (desktop) **closed** (2026-10-25): the desktop app runs the shared UI, the session survives restarts under DPAPI, and CI publishes it as an artifact on every push to main. 432 domain tests + 138 server tests on a real PostgreSQL. The work breakdown is [`docs/implementation-plan.md`](docs/implementation-plan.md) |
 
 ## Layout
 
