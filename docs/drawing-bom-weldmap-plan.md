@@ -16,6 +16,7 @@
 | Luật liên kết BOM↔WeldMap | **đã có nhưng CẤM ĐỤNG wave này** | `QacLinkMatcher` — đây chính là phần "liên kết" người dùng muốn để sau |
 | API contract | **đã chốt endpoint từng nhóm** | api-contract §3.4 (drawing + weld map + qac batch), §3.5 (materials) |
 | Đọc Excel server-side | **đã có** (W1-10) | `ExcelReader.LoadGrid` trả `ExcelGrid` — đúng kiểu `WeldMapParser` ăn vào |
+| Tuỳ biến cột theo dự án | **nền đã có một nửa** | `weld_map_row.extra_json JSONB` (giá trị cột lạ) + 5 khối JSONB cấu hình trên `project` (`qac_settings`, `form_templates`, `weld_map`…) + luật `WeldMapSettingsRules`/`QacProjectSettingsRules`. Thiếu: `extra_json` cho `drawing`/`material_item`, khối định nghĩa bộ cột, và API + màn chỉnh |
 | Endpoint `project` | **CHƯA TỒN TẠI — đây là lỗ hổng chặn** | contract chỉ có `GET /api/v1/projects` (danh sách theo quyền); không có POST tạo dự án. Mà `drawing`/`material_item`/`qac_import_batch` đều `project_id NOT NULL` ⇒ không có dự án thì ba mô-đun không ghi được dòng nào |
 
 ## 1. Phạm vi — "chưa liên kết" viết thành danh sách cấm
@@ -30,6 +31,40 @@
 - **Weld Map** — dữ liệu **hình thức import**: `weld_map_row` sinh ra từ lô import
   (`qac_import_batch` + snapshot `qac_source_row`), duyệt theo lô và theo bản vẽ.
   Bảng này không có CRUD tay theo thiết kế (mô hình A, `batch_id NOT NULL`).
+
+### 1.5. Cột tuỳ biến theo dự án (yêu cầu 25/10/2026)
+
+Mỗi dự án khác nhau nên người dùng phải **thêm được trường mới, bỏ được trường
+không cần** trên cả ba mô-đun. Cơ chế — **giá trị và định nghĩa cột là DỮ LIỆU,
+không phải schema**:
+
+| Khái niệm | Ý nghĩa |
+|---|---|
+| **Cột chuẩn** | các cột cố định của bảng (`number`, `revision`, `heat_no`…). Không bao giờ bị xoá khỏi DB — chỉ **ẩn/hiện theo dự án** |
+| **Cột tuỳ biến** | trường do người dùng định nghĩa: `key`, nhãn hiển thị, kiểu (`text`/`number`/`date`), thứ tự. Giá trị lưu trong `extra_json` của từng dòng |
+| **"Xoá" một trường** | ẩn cột chuẩn hoặc lưu trữ cột tuỳ biến — **dữ liệu đã nhập không bao giờ mất**, vẫn nằm trong `extra_json` và trong API response |
+
+Như vậy ba nơi lưu trữ:
+
+1. **Định nghĩa bộ cột** → khối `field_sets` JSONB trên `project` (cùng mẫu với
+   5 khối JSONB sẵn có), chỉnh qua `GET/PUT /api/v1/projects/{code}/field-sets/{entity}`
+   với `entity ∈ {Drawing, Material, WeldMap}`.
+2. **Giá trị dòng** → `drawing.extra_json`, `material_item.extra_json`
+   (**migration 0005** — hai cột này chưa có; `weld_map_row.extra_json` đã có).
+3. **Weld Map** định nghĩa cột bằng cơ chế **sẵn có** của nó — `project.weld_map`
+   (`WeldMapSettings`: header, cột nhận, cột hiển thị) + `QacDatasetDefaults.Effective`;
+   UI "Cột" của Weld Map là trình chỉnh `WeldMapSettings`, không phát minh cấu trúc thứ hai.
+
+**Loại phương án ALTER TABLE theo dự án** (mỗi dự án thêm/xoá cột thật trong DB):
+một database chung cho mọi dự án thì cột của dự án A làm dự án B đầy NULL, số cột
+phình không kiểm soát; `WMS.Domain` là luật biên dịch kiểu hoá — không thể biết
+cột sinh ra lúc runtime; migration + CI schema job + import/export đều gãy. Hệ cũ
+từng sinh cột `weld_map_row` từ Bindings và bản rebuild đã cố tình bỏ cách đó
+(README §6 #13: cố định 34 cột + `extra_json`). Không đi lại con đường đó.
+
+**Giới hạn để sau (chủ ý):** lọc/sắp theo cột tuỳ biến trên list API (Postgres
+JSONB làm được — cần index GIN từng trường, chỉ làm khi có dự án thật cần);
+cột tuỳ biến bắt buộc (required) — v1 chỉ hiển thị và nhập.
 
 **Không đụng (danh sách cấm, có grep kiểm chứng ở cổng):**
 
@@ -62,23 +97,33 @@
 5. **Phân quyền theo pattern sẵn**: đọc = mọi role có `project_access`; ghi =
    `Operator` trở lên qua `AccessGate.Ensure`; tạo dự án = `Admin`
    (`ManageUsers` cũng cấp quyền qua màn Users có sẵn).
+6. **Bộ cột là cấu hình dự án, không phải schema** (chi tiết ở §1.5 trên): định
+   nghĩa trong `project.field_sets`, giá trị trong `extra_json`; "xoá" = ẩn/lưu
+   trữ, dữ liệu không mất. Luật validate bộ cột nằm `WMS.Domain`
+   (`EntityFieldSetRules`: key không đụng cột chuẩn, không trùng, kiểu hợp lệ,
+   giới hạn số cột tuỳ biến, cột chuẩn chỉ được ẩn/đổi thứ tự).
+7. **Màn hình nhận bộ cột động qua API**: mọi list/detail của ba mô-đun đọc
+   field-set của dự án rồi tự dựng cột bảng + ô nhập; client không hard-code
+   cột nào ngoài cột chuẩn.
 
 ## 3. Việc
 
 | Mã | Việc | File chính | Xong khi |
 |---|---|---|---|
 | W2M-00 | **Project tối thiểu** — `GET /api/v1/projects` (theo quyền, đã có contract), `POST /api/v1/projects` + `PATCH /api/v1/projects/{code}` (Admin) — **bổ sung contract** một bảng nhỏ; `ProjectRepository` | `src/WMS.Server/Endpoints/ProjectsEndpoints.cs`, `Data/Repositories/ProjectRepository.cs`, api-contract §3.1 bis | Admin tạo dự án qua API, cấp quyền qua màn Users có sẵn, `GET` trả đúng dự án được phép; test HTTP xanh |
+| W2M-C0 | **Nền cột tuỳ biến** — migration `0005`: `project.field_sets JSONB`, `drawing.extra_json`, `material_item.extra_json`; `EntityFieldSetRules` (luật thuần + test); `GET/PUT /api/v1/projects/{code}/field-sets/{entity}` (Operator+); payload dòng ba mô-đun mang `extra` đọc/ghi | `db/migrations/0005_project_field_sets.sql`, `src/WMS.Domain/ProjectControl/EntityFieldSetRules.cs`, `src/WMS.Server/Endpoints/FieldSetEndpoints.cs` | đặt field-set qua API: thêm cột tuỳ biến, ẩn cột chuẩn, đổi thứ tự — kèm validate (key đụng cột chuẩn ⇒ 422); dòng ghi `extra` vào JSONB đọc lại y hệt; migration áp sạch + idempotent, job CI schema vẫn xanh (không thêm bảng, chỉ thêm cột) |
 | W2M-01 | **Luật + API Drawing** | `src/WMS.Domain/ProjectControl/DrawingRules.cs`, `Endpoints/DrawingsEndpoints.cs`, `Data/Repositories/DrawingRepository.cs` | đủ endpoint §3.4 trừ `item_drawing`: list (lọc `number`/`status`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng `(number, revision)` ⇒ 422; test tích hợp + test luật |
-| W2M-02 | **Màn Drawing List** | `src/WMS.Web.UI/Pages/Drawings.razor` | bảng dày theo design system + chip status + dialog thêm/sửa/xoá + filter; chạy thật trên browser **và** desktop (cùng RCL); gate `verify-web.py` xanh |
+| W2M-02 | **Màn Drawing List** | `src/WMS.Web.UI/Pages/Drawings.razor` | bảng dày theo design system + chip status + dialog thêm/sửa/xoá + filter; **cột dựng theo field-set của dự án** (nút "Cột": thêm/ẩn/đổi thứ tự, giá trị tuỳ biến nhập trong dialog); chạy thật trên browser **và** desktop (cùng RCL); gate `verify-web.py` xanh |
 | W2M-03 | **Luật + API BOM** | `src/WMS.Domain/Materials/MaterialRules.cs`, `Endpoints/MaterialsEndpoints.cs`, `Data/Repositories/MaterialItemRepository.cs` | đủ endpoint §3.5 trừ `allocations` + `:import`: list (lọc `heatNo`/`grade`/`supplierId`/`q=`), GET/POST/PATCH/DELETE mang `version`; trùng heat ⇒ 422; chọn supplier từ API có sẵn |
-| W2M-04 | **Màn BOM** | `src/WMS.Web.UI/Pages/Materials.razor` | như W2M-02: bảng dày, chip theo vòng đời MTC, filter heat/spec/supplier |
+| W2M-04 | **Màn BOM** | `src/WMS.Web.UI/Pages/Materials.razor` | như W2M-02: bảng dày, chip theo vòng đời MTC, filter heat/spec/supplier, **cột động theo field-set** (nút "Cột" + nhập giá trị tuỳ biến) |
 | W2M-05 | **API Weld Map (import + duyệt)** | `src/WMS.Server/Features/WeldMapImport/WeldMapImportService.cs`, `Endpoints/WeldMapEndpoints.cs` | `POST …/weld-map-rows:import` nhận file → `ExcelReader.LoadGrid` → `WeldMapParser` → `WeldMapImportPlanner` → ghi 1 tx (batch + source rows + rows merge theo identity); `GET …/weld-map-rows` (lọc drawingNo/jointNo, page); `GET …/qac-batches` + rows; file hỏng ⇒ `import_failed`, DB sạch không lô dở |
-| W2M-06 | **Màn Weld Map** | `src/WMS.Web.UI/Pages/WeldMap.razor` | lịch sử lô (nguồn, số dòng, thời điểm) + bảng dòng 34 cột cuộn ngang, dialog import kéo-thả file; hiển thị đúng dòng lạ trong `extraJson` |
+| W2M-06 | **Màn Weld Map** | `src/WMS.Web.UI/Pages/WeldMap.razor` | lịch sử lô (nguồn, số dòng, thời điểm) + bảng dòng 34 cột cuộn ngang, dialog import kéo-thả file; hiển thị đúng dòng lạ trong `extraJson`; **nút "Cột" chỉnh `WeldMapSettings` của dự án** (cơ chế sẵn có, không cấu trúc mới) |
 | W2M-07 | **Cổng Wave 2M** | — | §4 dưới đây |
 
-Thứ tự: W2M-00 phải xong trước (mọi thứ ghi cần dự án). Sau đó 01→02 và 03→04
-là hai cặp độc lập; 05→06 phụ thuộc 00 và đọc `WeldMapSettings` mặc định
-(`QacDatasetDefaults`), không phụ thuộc 01/03 — có thể làm song song.
+Thứ tự: W2M-00 rồi W2M-C0 phải xong trước (mọi thứ ghi cần dự án; mọi màn cần bộ
+cột). Sau đó 01→02 và 03→04 là hai cặp độc lập; 05→06 phụ thuộc 00 + C0, đọc
+`WeldMapSettings` mặc định (`QacDatasetDefaults`), không phụ thuộc 01/03 — có thể
+làm song song.
 
 ## 4. Cổng Wave 2M (bàn giao được khi)
 
@@ -86,10 +131,14 @@ là hai cặp độc lập; 05→06 phụ thuộc 00 và đọc `WeldMapSettings
    tạo dự án → vào Drawing List thêm bản vẽ (trùng số+rev bị từ chối) → vào BOM
    thêm heat (trùng heat bị từ chối) → vào Weld Map import một file Excel khách
    thật, lô hiện lên, merge lô lần hai đúng plan (dòng mới/thêm chỗ không nhân đôi).
-2. **Không liên kết**: `grep -rn "item_drawing\|material_allocation\|material_issue\|QacLinkMatcher" src/`
+2. **Tuỳ biến cột sống qua đủ vòng**: dự án A thêm cột "Mã sơn" cho Drawing, nhập
+   giá trị cho 2 dòng; ẩn cột chuẩn "Kỷ luật"; dự án B không thấy hai thay đổi đó
+   (độc lập theo dự án); "xoá" cột tuỳ biến ⇒ cột biến mất khỏi màn nhưng giá trị
+   vẫn còn trong API response của dòng cũ.
+3. **Không liên kết**: `grep -rn "item_drawing\|material_allocation\|material_issue\|QacLinkMatcher" src/`
    (trừ migration + test schema) ⇒ 0 nơi gọi.
-3. Test toàn solution xanh; CI 3 job xanh.
-4. Gate browser `verify-web.py` + `verify-signin.py` không hồi quy; thêm hai màn
+4. Test toàn solution xanh; CI 3 job xanh.
+5. Gate browser `verify-web.py` + `verify-signin.py` không hồi quy; thêm hai màn
    mới vào danh sách trang của verify-web.
 
 ## 5. Rủi ro đã thấy trước
@@ -97,6 +146,8 @@ là hai cặp độc lập; 05→06 phụ thuộc 00 và đọc `WeldMapSettings
 | Rủi | Cách xử |
 |---|---|
 | File Excel khách 34 cột, cột lạ | `WeldMapParser` đã giữ nguyên văn vào `extra_json` — màn hình hiển thị phần tử lạ, không mất dữ liệu |
+| Người dùng "xoá" nhầm cột có dữ liệu | "Xoá" chỉ ẩn/lưu trữ — giá trị nằm lại trong `extra_json` và API; khôi phục = bật lại cột trong bộ cột |
+| Lọc theo cột tuỳ biến | **để sau có chủ ý** (§1.5): cần index GIN từng trường, chỉ làm khi dự án thật cần |
 | Lô import lớn chậm | import là 1 tx, báo `import_failed` sớm; điểm nghẽn đo rồi mới tối ưu (chưa thấy trong dữ liệu thật) |
 | `supersedes_id` tạo chu trình | `DrawingRules` chặn tại validate — test luật có ca tự trỏ và ca vòng 2 bước |
 | Thiếu endpoint tạo dự án trong contract | W2M-00 bổ sung bảng endpoint vào api-contract (cùng cách Wave 1 đã bổ sung `idempotency_key_reuse`) |
