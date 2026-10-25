@@ -198,6 +198,18 @@ còn phiên; mất mạng server ⇒ thông báo rõ, không mất form đang m�
 
 ---
 
+## 4c. WAVE 2M — Drawing List · Bill of Material · Weld Map (độc lập)
+
+> Kế hoạch chi tiết: [`drawing-bom-weldmap-plan.md`](./drawing-bom-weldmap-plan.md).
+> Yêu cầu người dùng 25/10/2026: dựng **ba mô-đun độc lập**, chưa liên kết gì giữa
+> chúng (bảng nối + `QacLinkMatcher` bị cấm đụng — có grep kiểm chứng ở cổng).
+> Bảng DB và luật import đã có sẵn từ Wave 0; lỗ hổng chặn duy nhất là chưa có
+> endpoint tạo `project` — W2M-00 đóng lỗ hổng đó trước. Trùng lặp với W2-01
+> (luật vật tư) và một phần W2-07/W2-08: khi W2M xong, cập nhật status các việc
+> tương ứng ở bảng §4.
+
+---
+
 ## 5. WAVE 3 — Web PWA / Android — **HOÃN** (mở lại khi desktop bàn giao)
 
 > **Quyết định 24/10/2026:** ưu tiên desktop. Các việc dưới đây giữ nguyên mã và tiêu chí
