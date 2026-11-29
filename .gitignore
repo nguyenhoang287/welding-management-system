@@ -51,3 +51,16 @@ desktop.ini
 
 ## Publish output (build-desktop.ps1, verify gates)
 dist/
+
+## Agent metadata and local machine data — never part of the product
+/.zcode/
+/pgdata-wms/
+/pgdata*/
+/sample-*.xlsx
+
+## Rust build output
+/rust/target/
+
+## Scratch output from agent/build probes (cargo logs, published test copies).
+## Left unanchored it survived as 275 MB of untracked files under a clean tree.
+/artifacts/
