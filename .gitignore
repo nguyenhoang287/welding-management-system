@@ -39,11 +39,6 @@ appsettings.*.Local.json
 .env
 .env.*
 
-## Blazor WASM build artefacts
-src/WMS.Web/wwwroot/service-worker-assets.js
-src/WMS.Web/obj/
-src/WMS.Web/bin/
-
 ## OS noise
 Thumbs.db
 .DS_Store
@@ -54,7 +49,6 @@ dist/
 
 ## Agent metadata and local machine data — never part of the product
 /.zcode/
-/pgdata-wms/
 /pgdata*/
 /sample-*.xlsx
 
