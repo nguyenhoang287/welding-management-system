@@ -1,0 +1,109 @@
+/* WMS UI — shared design tokens for the Rust desktop clients.
+ *
+ * The SINGLE source of tokens for the Rust clients (the manager injects both
+ * sheets via all_css(); the desktop client injects this file beside its own
+ * component sheet). The palette came from the .NET desktop
+ * (src/WMS.Desktop/wwwroot/css/tokens.css) so the Rust clients and the .NET
+ * desktop stay ONE product. The names say what a value is FOR, not what it
+ * looks like: a primary that changes hue is still the primary.
+ *
+ * No webfont is loaded: Segoe UI is the native face of every Windows machine
+ * this runs on, and nobody waits for a font download inside a fabrication shop.
+ */
+
+:root {
+    /* --- neutrals ---------------------------------------------------------- */
+    --bg: #F8FAFC;
+    --surface: #FFFFFF;
+    --border: #DFE5EA;
+    --border-strong: #C6CFD6;
+    --text: #17212B;
+    /* The muted ink is measured against EVERY ground it can land on, including
+       the selected row (#E9EDF1) where the first value only reached 4.18:1. A
+       grey that is fine on white and fails on the row you selected is a grey
+       that fails in the commonest place it appears. */
+    --muted: #5A6672;
+    --muted-ink: #4E5A66;
+    --hover: #F1F5F9;
+    /* A control sitting inside a hoverable row may not use the row's own hover
+       tone, or it dissolves into the row it is painted on. */
+    --button-hover: #E7ECF2;
+    --selected: #E9EDF1;
+
+    /* --- the brand --------------------------------------------------------- */
+    --primary: #4F46E5;
+    --primary-ink: #3730A3;
+    --primary-soft: #EDEBFC;
+    --primary-action: #4338CA;
+    --on-primary: #FFFFFF;
+
+    /* --- status ------------------------------------------------------------
+     * One table for the whole app: a state has the same colour on every screen,
+     * and the colour never travels without words or a glyph beside it. */
+    --ok: #148A57;      --ok-soft: #E8F6EF;   --ok-ink: #0B6B45;
+    --warn: #C77B00;    --warn-soft: #FFF4DB; --warn-ink: #8A5500;
+    --bad: #D14343;     --bad-soft: #FDECEC;  --bad-ink: #A82A2A;
+    --info: #2D6CDF;    --info-soft: #EAF2FF; --info-ink: #1D4ED8;
+    --neutral: #596675; --neutral-soft: #EDF0F3;
+
+    /* --- shape -------------------------------------------------------------
+     * Corners follow the control heights: 8px under 40px, 12px from 40px up, so
+     * a 40px button and a 56px sidebar head read as the same hand. */
+    --r-sm: 8px;
+    --r-lg: 12px;
+    /* Pills and avatars are the only true circles. */
+    --r-full: 999px;
+
+    /* --- type --------------------------------------------------------------
+     * --mono is kept under the SAME NAME the desktop tokens already use, so a
+     * stylesheet from either client can be dropped beside the other. */
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --fs-xs: 12px;
+    --fs-sm: 13px;
+    --fs-md: 14px;
+    --fs-lg: 15px;
+    --fs-xl: 20px;
+
+    /* --- spacing scale (NEW) -----------------------------------------------
+     * A 4px base rhythm so paddings and gaps stop being loose integers: every
+     * padding in wms-ui resolves to one of these eight steps, which is what
+     * makes pages from different crates look related without anyone comparing
+     * them side by side. */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-7: 32px;
+    --space-8: 40px;
+
+    /* --- controls (NEW) ------------------------------------------------------
+     * 40px is THE height for buttons, inputs and selects — the height the .NET
+     * desktop already ships — and 32px is the compact size for toolbars and row
+     * actions. Two sizes and no more: a form never shows two heights at once. */
+    --control-h: 40px;
+    --control-h-sm: 32px;
+
+    /* --- shell (NEW) ---------------------------------------------------------
+     * Expanded sidebar 240px (wide enough for "Server administration" plus a
+     * group label), collapsed rail 64px (wide enough for a 36px icon inside a
+     * 32px gutter on both sides). Same numbers as the .NET shell. */
+    --sidebar-w: 240px;
+    --rail-w: 64px;
+    --head-h: 56px;
+
+    /* --- elevation -----------------------------------------------------------
+     * The only two shadows in the product: popovers (menus, small panels) and
+     * floats (dialogs, drawers, toasts). In-page surfaces never cast one. */
+    --shadow-pop: 0 8px 24px rgba(17, 24, 39, .10);
+    --shadow-float: 0 16px 48px rgba(17, 24, 39, .16);
+
+    /* --- z-layers ------------------------------------------------------------
+     * One ladder, so two overlapping overlays never fight for the same number. */
+    --z-nav: 20;
+    --z-scrim: 40;
+    --z-drawer: 50;
+    --z-toast: 60;
+}

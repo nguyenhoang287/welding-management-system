@@ -1,0 +1,15 @@
+[package]
+name = "wms-ui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "UNLICENSED"
+publish = false
+
+# A workspace member: consumers take `wms-ui.workspace = true` from
+# [workspace.dependencies] in the root Cargo.toml (wms-manager and wms-desktop
+# both do). The dioxus spec comes from the workspace too, so every consumer
+# shares one dioxus build.
+
+[dependencies]
+dioxus.workspace = true

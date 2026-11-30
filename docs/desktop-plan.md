@@ -1,7 +1,14 @@
 # Kế hoạch app desktop Windows — WMS
 
-**Ngày:** 24/10/2026 · **Trạng thái:** KẾ HOẠCH ĐÃ DUYỆT, chưa triển khai
+**Ngày:** 24/10/2026 · **Cập nhật:** 25/11/2026 · **Trạng thái:** ĐÃ TRIỂN KHAI (Wave 2D đóng)
 **Thuộc:** Wave 2D — bảng việc & cổng ở [`implementation-plan.md`](./implementation-plan.md) §4b
+
+> **Cập nhật 25/11/2026 — tài liệu này là LỊCH SỬ TRIỂN KHAI, không phải hướng đi hiện tại.**
+> Host trình duyệt `WMS.Web` đã bị **archive** vào `legacy/web/` (quyết định 24/11/2026: bỏ
+> web app). `WMS.Web.UI` vẫn là thư viện UI của desktop .NET đang chạy, và `WMS.Desktop` vẫn
+> là client hoạt động. Hướng phát triển kế tiếp là **Rust + Dioxus Desktop** — xem
+> [`rust-desktop-server-plan.md`](./rust-desktop-server-plan.md). Đọc các mục dưới đây như bối
+> cảnh đã xảy ra; đừng dựng lại `WMS.Web` từ chúng.
 
 **Quyết định nền:** "Desktop trước, Android để sau" (24/10/2026 — plan §9 câu 1). Tài liệu
 này cụ thể hoá chữ **"desktop"**: một **chương trình Windows thật** — exe, icon, cửa sổ
@@ -67,7 +74,8 @@ Bảng việc (mã, file, "xong khi") nằm ở `implementation-plan.md` §4b; �
   `WMS.Web.styles.css` như cũ, RCL phát riêng `WMS.Web.UI.styles.css`.
 - `auth-storage.js` **ở lại wwwroot của WASM host**: chỉ `BrowserPlatform` (W2D-03) dùng
   nó, import theo đường dẫn tương đối của host.
-- **Gate bắt buộc, chạy trước khi đụng desktop:** `scripts/verify-web.py` (10 màn, trình
+- **Gate bắt buộc, chạy trước khi đụng desktop (LỊCH SỬ — cả hai script đã xoá cùng
+  `WMS.Web` ngày 25/11/2026):** `scripts/verify-web.py` (10 màn, trình
   duyệt thật, kiểm tràn ngang 360px) + `scripts/verify-signin.py` phải xanh y như trước khi
   tách. Việc tách mà chỉ "build xanh" không chứng minh gì — Blazor render ở client
   (bài học đã ghi ở plan §3, sau W1-12).
@@ -162,7 +170,11 @@ publish single-file, kiểm 8 file web assets phải đi cùng exe, upload artif
 
 ## 5. KHÔNG làm trong wave này
 
-- **Offline-first / đồng bộ** — lý do ở §2; câu hỏi mở tương ứng là plan §9 câu 19.
+- ~~**Offline-first / đồng bộ**~~ — **ĐÃ LÀM Ở WAVE 2S (27/10/2026)**, xem
+  [`desktop-sync-plan.md`](./desktop-sync-plan.md). Phạm vi đã chọn KHÔNG phải offline-first:
+  desktop vẫn cần mạng để làm việc bình thường, nhưng thao tác ghi khi mất mạng được xếp
+  hàng trên đĩa và màn đã xem đọc bản chụp cuối. Quyết định "một PostgreSQL trung tâm" ở §2
+  giữ nguyên.
 - **Android** — Wave 3 giữ nguyên, mở lại sau khi desktop bàn giao.
 - **OIDC/SSO cho desktop** — mật khẩu nội bộ như W1-05; OIDC (W4-07) là việc của server,
   khi có thì mọi client hưởng.
@@ -182,6 +194,8 @@ publish single-file, kiểm 8 file web assets phải đi cùng exe, upload artif
 
 ## 7. Câu hỏi mở liên quan
 
-- Desktop có **bắt buộc** chạy khi mất mạng tới server không (hàng chờ ghi offline)?
-  Ghi ở `implementation-plan.md` §9 câu 19. Mặc định của wave này: **cần mạng**; nếu sau
-  này cần offline thì `WriteQueue` (W3-02) đặt trong RCL để cả hai host dùng chung.
+- ~~Desktop có **bắt buộc** chạy khi mất mạng tới server không (hàng chờ ghi offline)?~~
+  **Đã trả lời 27/10/2026 — Wave 2S.** Mặc định vẫn cần mạng; khi mất mạng, thao tác ghi vào
+  hàng chờ trên đĩa và tự gửi lại, màn đã xem đọc bản chụp cuối. Lõi đặt trong RCL
+  (`WMS.Web.UI/Services/Sync/`) đúng như dòng này dự kiến, nên web dùng lại được (W3-02).
+  Chi tiết: [`desktop-sync-plan.md`](./desktop-sync-plan.md).

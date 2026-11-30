@@ -1,0 +1,249 @@
+//! Production stage-sheet import.
+//!
+//! <para>The sheet is the evening's paperwork: every line is an append-only fact.
+//! Values are validated in file order because an earlier verdict changes the
+//! joint's derived stage. A verdict already present in the ledger is refused as
+//! a probable re-send — append-only has no version column to undo a duplicate.</para>
+
+use serde_json::json;
+
+use crate::db::{PgConnection, PgPool, Row};
+use crate::error::{ApiError, ApiResult};
+use wms_contract::{JointStage, JointStageStateDto};
+use wms_core::imports::stage_import::StageImportParseResult;
+use wms_core::{can_record, summarize_states};
+
+fn refused(message: &str) -> ApiError {
+    ApiError::import_failed(message, std::collections::BTreeMap::new())
+}
+
+async fn joint_exists(
+    tx: &mut PgConnection,
+    project_id: i64,
+    drawing: &str,
+    joint: &str,
+) -> ApiResult<bool> {
+    Ok(crate::db::query_scalar::<_, i64>(
+        "SELECT count(*) FROM weld_map_row
+         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .fetch_one(tx)
+    .await?
+        > 0)
+}
+
+async fn derived_states(
+    tx: &mut PgConnection,
+    project_id: i64,
+    drawing: &str,
+    joint: &str,
+) -> ApiResult<Vec<JointStageStateDto>> {
+    let rows = crate::db::query(
+        "SELECT DISTINCT ON (stage) stage, status, event_date, notes, created_at
+         FROM joint_stage_event
+         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
+         ORDER BY stage, id DESC",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .fetch_all(tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let stage: String = row.get("stage");
+            let status: String = row.get("status");
+            Some(JointStageStateDto {
+                stage: JointStage::parse(&stage)?,
+                status: if status == "Passed" {
+                    wms_contract::JointStageStatus::Passed
+                } else {
+                    wms_contract::JointStageStatus::Failed
+                },
+                event_date: row.get("event_date"),
+                welder_name: None,
+                notes: row.get("notes"),
+            })
+        })
+        .collect())
+}
+
+pub async fn import_stages(
+    pool: &PgPool,
+    project: &crate::materials::ProjectRef,
+    source_name: &str,
+    parsed: &StageImportParseResult,
+    user: &crate::auth::CurrentUser,
+) -> ApiResult<serde_json::Value> {
+    if let Some(error) = &parsed.error {
+        return Err(refused(error));
+    }
+    if !parsed.issues.is_empty() {
+        let rows = parsed
+            .issues
+            .iter()
+            .map(|issue| (issue.source_row.to_string(), issue.message.clone()))
+            .collect();
+        return Err(ApiError::import_failed(
+            "The workbook was refused; fix the named rows and import again.",
+            rows,
+        ));
+    }
+    if parsed.rows.is_empty() {
+        return Err(refused("The workbook has no stage rows."));
+    }
+
+    let mut tx = pool.begin().await?;
+    let operation_id = crate::materials::new_operation_id();
+    let _ = &operation_id;
+    let mut inserted = 0i32;
+    let mut simulated: std::collections::BTreeMap<(String, String), Vec<JointStageStateDto>> =
+        std::collections::BTreeMap::new();
+
+    for row in &parsed.rows {
+        let drawing = row.weld_map_drawing_no.trim();
+        let joint = row.joint_no.trim();
+        if !joint_exists(&mut tx, project.id, drawing, joint).await? {
+            tx.rollback().await.ok();
+            let mut rows = std::collections::BTreeMap::new();
+            rows.insert(
+                row.source_row.to_string(),
+                format!("Joint {drawing}/{joint} is not in this project's weld map."),
+            );
+            return Err(ApiError::import_failed("The workbook was refused.", rows));
+        }
+        let event_date = row
+            .event_date
+            .unwrap_or_else(|| chrono::Local::now().date_naive());
+        let key = (drawing.to_ascii_lowercase(), joint.to_ascii_lowercase());
+        let states = match simulated.get(&key) {
+            Some(states) => states.clone(),
+            None => derived_states(&mut tx, project.id, drawing, joint).await?,
+        };
+        let summary = summarize_states(&states);
+        if let Err(message) = can_record(row.stage, row.status, &summary) {
+            tx.rollback().await.ok();
+            let mut rows = std::collections::BTreeMap::new();
+            rows.insert(row.source_row.to_string(), message);
+            return Err(ApiError::import_failed("The workbook was refused.", rows));
+        }
+        let duplicate: Option<i64> = crate::db::query_scalar(
+            "SELECT id FROM joint_stage_event
+             WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
+               AND stage = $4 AND status = $5 AND event_date = $6 LIMIT 1",
+        )
+        .bind(project.id)
+        .bind(drawing)
+        .bind(joint)
+        .bind(row.stage.label())
+        .bind(if row.status == wms_contract::JointStageStatus::Passed {
+            "Passed"
+        } else {
+            "Failed"
+        })
+        .bind(event_date)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if duplicate.is_some() {
+            tx.rollback().await.ok();
+            let mut rows = std::collections::BTreeMap::new();
+            rows.insert(
+                row.source_row.to_string(),
+                "This verdict is already in the ledger. Give a genuinely new verdict a different working date.".to_string(),
+            );
+            return Err(ApiError::import_failed("The workbook was refused.", rows));
+        }
+        let welder_id = match &row.welder_name {
+            None => None,
+            Some(name) => {
+                let matches: Vec<i64> = {
+                    let all = crate::db::query(
+                        "SELECT id, name FROM welder WHERE org_id = $1 AND deleted_at IS NULL",
+                    )
+                    .bind(user.org_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    all.into_iter()
+                        .filter(|candidate| {
+                            wms_core::registers::normalize_welder_name(
+                                &candidate.get::<String, _>("name"),
+                            ) == wms_core::registers::normalize_welder_name(name)
+                        })
+                        .map(|candidate| candidate.get("id"))
+                        .collect()
+                };
+                if matches.len() != 1 {
+                    tx.rollback().await.ok();
+                    let mut rows = std::collections::BTreeMap::new();
+                    rows.insert(
+                        row.source_row.to_string(),
+                        if matches.is_empty() {
+                            format!("Welder '{name}' is not in the roster. Check the spelling or add the welder first.")
+                        } else {
+                            format!("'{name}' matches {} welders — the roster must name people unambiguously.", matches.len())
+                        },
+                    );
+                    return Err(ApiError::import_failed("The workbook was refused.", rows));
+                }
+                Some(matches[0])
+            }
+        };
+        crate::db::query(
+            "INSERT INTO joint_stage_event
+                (project_id, weld_map_drawing_no, joint_no, stage, status,
+                 event_date, welder_id, notes, created_by)
+             VALUES ($1,$2::citext,$3::citext,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(project.id)
+        .bind(drawing)
+        .bind(joint)
+        .bind(row.stage.label())
+        .bind(if row.status == wms_contract::JointStageStatus::Passed {
+            "Passed"
+        } else {
+            "Failed"
+        })
+        .bind(event_date)
+        .bind(welder_id)
+        .bind(row.notes.as_deref())
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
+        inserted += 1;
+        let mut states = states;
+        states.push(JointStageStateDto {
+            stage: row.stage,
+            status: row.status,
+            event_date: Some(event_date),
+            welder_name: row.welder_name.clone(),
+            notes: row.notes.clone(),
+        });
+        simulated.insert(key, states);
+    }
+
+    crate::audit::record(
+        &mut tx,
+        user.org_id,
+        Some(project.id),
+        None,
+        "joint_stage_event",
+        Some("Imported"),
+        "Imported",
+        None,
+        None,
+        json!({ "sourceName": source_name, "rows": parsed.rows.len(), "inserted": inserted }),
+        Some(user.id),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "rowCount": parsed.rows.len(),
+        "created": inserted,
+        "updated": 0,
+        "warnings": parsed.warnings,
+    }))
+}

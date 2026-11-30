@@ -1,0 +1,62 @@
+[workspace]
+members = [
+    "wms-contract",
+    "wms-core",
+    "wms-file",
+    "wms-api",
+    "wms-sync",
+    "wms-storage",
+    "wms-ui",
+    "wms-desktop",
+    "wms-manager",
+    "wms-server",
+    "wms-smoke",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+# QC qualification ranges compare measured values against certificate bounds
+# (.NET decimal parity, e.g. 12.1 vs 12 must not drift). Keep it in ONE place
+# here; crates reference rust_decimal.workspace = true.
+rust_decimal = "1.43"
+# File codecs for the .NET-compatible import/export contract. Kept in one
+# crate so neither the server nor the core reaches into format details.
+calamine = "0.38"
+rust_xlsxwriter = "0.104"
+# PDF text is shaped and measured with an embedded font, never a viewer's
+# system-font fallback. DOCX is generated as an OPC/Open XML package.
+printpdf = { version = "0.13.0", default-features = false, features = ["text_layout"] }
+docx-rs = { version = "0.4.22", default-features = false }
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+dioxus = { version = "0.7", features = ["desktop"] }
+dioxus-desktop = "0.7"
+wms-contract = { path = "wms-contract" }
+wms-core = { path = "wms-core" }
+wms-file = { path = "wms-file" }
+wms-api = { path = "wms-api" }
+wms-sync = { path = "wms-sync" }
+wms-storage = { path = "wms-storage" }
+wms-ui = { path = "wms-ui" }
+
+# Keep release diagnostics reproducible without paying debuginfo in workshop
+# binaries. Thin LTO is enough to remove duplicate code while staying practical
+# to build on the deployment machine; panic unwinding remains the safe default.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

@@ -9,9 +9,16 @@
 # appsettings.json stays editable with notepad for pointing a machine at its
 # server.
 $ErrorActionPreference = 'Stop'
+# Máy dev chuẩn cài SDK vào LOCALAPPDATA; một máy chỉ có bản cài hệ thống (hoặc
+# một CI runner) chỉ có `dotnet` trên PATH. build-server.ps1 và dev-fast.ps1
+# đều có fallback này — script thứ ba của cùng nhóm không được chết sớm hơn.
 $dotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
+if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'dist\desktop'
+# Publish vào một thư mục còn nguyên file cũ là để file tồn đọng lẫn vào zip
+# bên dưới — build-server.ps1 dọn trước khi publish vì cùng lý do.
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 
 & $dotnet publish (Join-Path $root 'src\WMS.Desktop\WMS.Desktop.csproj') -c Release `
     -r win-x64 --self-contained true `

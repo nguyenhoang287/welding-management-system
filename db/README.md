@@ -3,6 +3,11 @@
 Bản đồ từ schema SQLite của hệ thống cũ sang schema PostgreSQL mới — một database duy nhất.
 File DDL: [`migrations/0001_initial.sql`](./migrations/0001_initial.sql).
 
+> Tài liệu này chỉ phủ **schema của server API** (`migrations/`, ledger `schema_migration`).
+> Bảng quản trị của panel và wms-manager sống ở [`migrations-admin/`](./migrations-admin/)
+> với ledger riêng `admin_schema_migration` (0001 `admin_*`, 0002 manager
+> `backup_history`) — mô tả tại [`docs/admin-panel.md`](../docs/admin-panel.md).
+
 **Nguồn** (các file dưới đây thuộc hệ thống cũ, chỉ để tra cứu nguồn gốc — repo này độc lập)
 
 | Nguồn | Vai trò |
@@ -438,7 +443,7 @@ không còn dòng nào "lọt" qua vì `batch_id` NULL.
 | `TEXT` (thời gian có giờ) | `TIMESTAMPTZ` | `created_at`, `updated_at`, `last_login_at`, `locked_until`, `sent_at`, `dismissed_at`, `rescheduled_at`, `done_at`, `exported_at`, `imported_at`, `folder_created_at` |
 | `REAL` | `NUMERIC` | xem §6 #10 |
 | `INTEGER` 0/1 (cờ) | `BOOLEAN` | `app_user.is_active`, `ndt_result.cyclic_loading`, `hse_event.closed` |
-| `TEXT` (JSON) | `JSONB` | `audit_log.before_json/after_json/diff_json`, `qac_source_row.fields_json`, `weld_map_row.extra_json`, `idempotency_record.response_body`, + 5 khối cấu hình của `project` |
+| `TEXT` (JSON) | `JSONB` | `audit_log.before_json/after_json/diff_json`, `qac_source_row.fields_json`, `weld_map_row.extra_json`, + 5 khối cấu hình của `project` (riêng `idempotency_record.response_body` là `TEXT` thuần từ migration 0004 — JSONB viết lại định dạng, còn replay phải trả ĐÚNG bytes lần đầu) |
 | `INTEGER` | `BIGINT` | mọi khoá chính (`GENERATED ALWAYS AS IDENTITY`) |
 | `TEXT` + `COLLATE NOCASE` | `citext` | xem bảng bên dưới |
 

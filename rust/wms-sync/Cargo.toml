@@ -1,0 +1,21 @@
+[package]
+name = "wms-sync"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+wms-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hex.workspace = true
+async-trait = "0.1"
+rusqlite.workspace = true
+uuid.workspace = true
+urlencoding = "2"
+base64 = "0.22"

@@ -1,0 +1,385 @@
+//! XLSX exports for the four registers.
+//!
+//! <para>Each export writes exactly the columns its import parser reads. That
+//! single list is what makes export → edit → import a no-op on unchanged rows.
+//! A template carries one example row; a real export carries every live row in
+//! the project (or company, for welders/certificates).</para>
+
+use crate::db::{PgPool, Row};
+use crate::error::{ApiError, ApiResult};
+use axum::response::IntoResponse;
+use chrono::{DateTime, NaiveDate, Utc};
+use wms_core::imports::{Grid, GridRow};
+
+fn cell(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
+fn text(row: &crate::db::PgRow, column: &str) -> Option<String> {
+    cell(row.get::<Option<String>, _>(column))
+}
+
+fn grid(sheet: &str, rows: Vec<Vec<Option<String>>>) -> Grid {
+    Grid {
+        sheet_name: sheet.to_string(),
+        rows: rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, cells)| GridRow {
+                source_row: index + 1,
+                cells,
+            })
+            .collect(),
+    }
+}
+
+fn headers(names: &[&str]) -> Vec<Option<String>> {
+    names.iter().map(|name| Some((*name).to_string())).collect()
+}
+
+fn bytes(sheet: &str, data: Vec<Vec<Option<String>>>) -> ApiResult<Vec<u8>> {
+    wms_file::write_grid(sheet, &grid(sheet, data))
+        .map_err(|error| ApiError::new_internal(error.to_string()))
+}
+
+pub async fn export_materials(
+    pool: &PgPool,
+    project_id: i64,
+    template: bool,
+) -> ApiResult<Vec<u8>> {
+    let columns = wms_core::imports::MATERIAL_COLUMNS;
+    let mut data = vec![headers(
+        &columns
+            .iter()
+            .map(|(_, header)| *header)
+            .collect::<Vec<_>>(),
+    )];
+    if template {
+        data.push(vec![
+            cell(Some("H-2026-001".into())),
+            cell(Some("MTC-001".into())),
+            cell(Some("Plate 12mm".into())),
+            cell(Some("S355J2".into())),
+            cell(Some("EN 10025-2".into())),
+            cell(Some("12x2000x6000".into())),
+            cell(Some("24.5".into())),
+            cell(Some("m".into())),
+            cell(Some("2026-01-15".into())),
+            cell(Some("Yard A".into())),
+        ]);
+        return bytes("Materials", data);
+    }
+    let rows = crate::db::query(
+        "SELECT heat_no, mtc_no, description, grade, spec, size, qty, unit,
+                    received_date::text AS received_date, location
+             FROM material_item
+             WHERE project_id = $1 AND deleted_at IS NULL
+             ORDER BY heat_no",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        data.push(vec![
+            text(&row, "heat_no"),
+            text(&row, "mtc_no"),
+            text(&row, "description"),
+            text(&row, "grade"),
+            text(&row, "spec"),
+            text(&row, "size"),
+            text(&row, "qty"),
+            text(&row, "unit"),
+            text(&row, "received_date"),
+            text(&row, "location"),
+        ]);
+    }
+    bytes("Materials", data)
+}
+
+pub async fn export_drawings(pool: &PgPool, project_id: i64, template: bool) -> ApiResult<Vec<u8>> {
+    let columns = wms_core::imports::DRAWING_COLUMNS;
+    let mut data = vec![headers(
+        &columns
+            .iter()
+            .map(|(_, header)| *header)
+            .collect::<Vec<_>>(),
+    )];
+    if template {
+        data.push(vec![
+            cell(Some("DWG-001".into())),
+            cell(Some("A".into())),
+            cell(Some("General arrangement".into())),
+            cell(Some("Mechanical".into())),
+            cell(Some("Current".into())),
+            cell(Some("2026-01-15".into())),
+            cell(Some("2026-01-16".into())),
+            cell(Some("Checked by NV".into())),
+        ]);
+        return bytes("Drawings", data);
+    }
+    let rows = crate::db::query(
+        "SELECT number, revision, title, discipline, status,
+                issue_date::text AS issue_date, received_date::text AS received_date, notes
+         FROM drawing
+         WHERE project_id = $1 AND deleted_at IS NULL
+         ORDER BY number, revision",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        data.push(vec![
+            text(&row, "number"),
+            text(&row, "revision"),
+            text(&row, "title"),
+            text(&row, "discipline"),
+            text(&row, "status"),
+            text(&row, "issue_date"),
+            text(&row, "received_date"),
+            text(&row, "notes"),
+        ]);
+    }
+    bytes("Drawings", data)
+}
+
+pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> ApiResult<Vec<u8>> {
+    let columns = wms_core::imports::certificate_parser::CERTIFICATE_COLUMNS;
+    let mut data = vec![headers(
+        &columns
+            .iter()
+            .map(|(_, header)| *header)
+            .collect::<Vec<_>>(),
+    )];
+    if template {
+        let example = vec![
+            "NGUYEN VAN A",
+            "WPS-001",
+            "WPS",
+            "SMAW",
+            "1G",
+            "New Qualified",
+            "2026-01-01",
+            "2026-06-30",
+            "",
+            "S355",
+            "0-100",
+            "0-50",
+            "Yes",
+            "AWS A5.1",
+            "BV-001",
+            "WQT-001",
+            "W2M",
+            "1G",
+            "Issued by BV",
+        ];
+        data.push(
+            example
+                .into_iter()
+                .map(|value| cell(Some(value.into())))
+                .collect(),
+        );
+        return bytes("Certificates", data);
+    }
+    let rows = crate::db::query(
+        "SELECT w.name AS welder, c.code, c.discipline, c.process, c.\"position\", c.origin,
+                c.date_of_test::text AS date_of_test, c.valid_until::text AS valid_until,
+                c.expiry_date::text AS expiry_date, c.base_metal, c.od_range, c.thickness_range,
+                c.backing, c.consumable_range, c.issuer_cert_no, c.wqt_ref,
+                c.issued_in_project, c.qualified_position, c.note
+         FROM certificate c JOIN welder w ON w.id = c.welder_id
+         WHERE c.org_id = $1 AND c.deleted_at IS NULL
+         ORDER BY w.name, c.code",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?;
+    let fields = [
+        "welder",
+        "code",
+        "discipline",
+        "process",
+        "position",
+        "origin",
+        "date_of_test",
+        "valid_until",
+        "expiry_date",
+        "base_metal",
+        "od_range",
+        "thickness_range",
+        "backing",
+        "consumable_range",
+        "issuer_cert_no",
+        "wqt_ref",
+        "issued_in_project",
+        "qualified_position",
+        "note",
+    ];
+    for row in rows {
+        data.push(fields.iter().map(|field| text(&row, field)).collect());
+    }
+    bytes("Certificates", data)
+}
+
+/// The welder roster as ExcelWriter.WriteRoster writes it.
+///
+/// <para>Not the legacy seven-column register: the API endpoint carries the
+/// name, identity, contact, status, notes and the row's own audit stamp/version.
+/// A date of birth that is unknown stays an EMPTY CELL, not a blank string, so a
+/// spreadsheet sorts it as 'no value' instead of as a value.</para>
+pub const ROSTER_HEADERS: [&str; 9] = [
+    "Welder",
+    "Identity number",
+    "Date of birth",
+    "Phone",
+    "Status",
+    "Notes",
+    "Created",
+    "Last changed",
+    "Version",
+];
+
+/// One roster row in the exact column order of ROSTER_HEADERS. Kept pure so a
+/// parity test can assert the wire shape without a database.
+#[allow(clippy::too_many_arguments)]
+pub fn roster_cells(
+    name: &str,
+    id_number: Option<&str>,
+    dob: Option<NaiveDate>,
+    phone: Option<&str>,
+    status: &str,
+    notes: Option<&str>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    version: i32,
+) -> Vec<Option<String>> {
+    vec![
+        Some(name.to_string()),
+        cell(id_number.map(str::to_string)),
+        dob.map(|day| day.format("%Y-%m-%d").to_string()),
+        cell(phone.map(str::to_string)),
+        Some(status.to_string()),
+        cell(notes.map(str::to_string)),
+        Some(created_at.to_rfc3339()),
+        Some(updated_at.to_rfc3339()),
+        Some(version.to_string()),
+    ]
+}
+
+pub async fn export_welders(pool: &PgPool, org_id: i64) -> ApiResult<Vec<u8>> {
+    let mut data = vec![headers(&ROSTER_HEADERS)];
+    let rows = crate::db::query(
+        "SELECT name, id_number, dob, phone, status, notes,
+                created_at, updated_at, version
+         FROM welder
+         WHERE org_id = $1 AND deleted_at IS NULL
+         ORDER BY name",
+    )
+    .bind(org_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        data.push(roster_cells(
+            &row.get::<String, _>("name"),
+            row.get("id_number"),
+            row.get("dob"),
+            row.get("phone"),
+            &row.get::<String, _>("status"),
+            row.get("notes"),
+            row.get("created_at"),
+            row.get("updated_at"),
+            row.get("version"),
+        ));
+    }
+    bytes("Welders", data)
+}
+
+/// Attach the workbook bytes with the download name the client must preserve.
+pub fn file_response(
+    content: Vec<u8>,
+    file_name: &str,
+    content_type: &'static str,
+) -> axum::response::Response {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    let disposition = format!("attachment; filename=\"{file_name}\"");
+    (
+        axum::http::StatusCode::OK,
+        [
+            (CONTENT_TYPE, content_type),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        content,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod roster_tests {
+    use super::*;
+
+    fn stamp() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn roster_headers_match_the_dotnet_writer() {
+        assert_eq!(
+            ROSTER_HEADERS,
+            [
+                "Welder",
+                "Identity number",
+                "Date of birth",
+                "Phone",
+                "Status",
+                "Notes",
+                "Created",
+                "Last changed",
+                "Version",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_date_of_birth_is_an_empty_cell_not_a_blank_value() {
+        let cells = roster_cells(
+            "NGUYEN VAN A",
+            Some("123456789012"),
+            None,
+            None,
+            "Active",
+            None,
+            stamp(),
+            stamp(),
+            7,
+        );
+        assert_eq!(cells.len(), 9);
+        assert_eq!(cells[0].as_deref(), Some("NGUYEN VAN A"));
+        assert_eq!(cells[2], None, "no dob means no value at all");
+        assert_eq!(cells[3], None);
+        assert_eq!(cells[4].as_deref(), Some("Active"));
+        assert_eq!(cells[8].as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn the_xlsx_round_trip_carries_the_same_nine_column_grid() {
+        let mut data = vec![headers(&ROSTER_HEADERS)];
+        data.push(roster_cells(
+            "TRAN VAN B",
+            Some("012345678901"),
+            NaiveDate::from_ymd_opt(1990, 2, 3),
+            Some("09x"),
+            "Active",
+            Some("note"),
+            stamp(),
+            stamp(),
+            2,
+        ));
+        let bytes = bytes("Welders", data.clone()).unwrap();
+        let parsed = wms_file::read_sheet(&bytes, None).unwrap();
+        assert_eq!(parsed.sheet_name, "Welders");
+        assert_eq!(parsed.rows.len(), 2);
+        assert_eq!(parsed.rows[0].cells, data[0]);
+        assert_eq!(parsed.rows[1].cells[0].as_deref(), Some("TRAN VAN B"));
+        assert_eq!(parsed.rows[1].cells[2].as_deref(), Some("1990-02-03"));
+        assert_eq!(parsed.rows[1].cells.len(), 9);
+    }
+}

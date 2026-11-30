@@ -1,0 +1,61 @@
+[package]
+name = "wms-manager"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wms-manager"
+path = "src/main.rs"
+
+[dependencies]
+wms-core.workspace = true
+wms-ui.workspace = true
+dioxus.workspace = true
+dioxus-desktop.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+tokio.workspace = true
+chrono.workspace = true
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "chrono", "json"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["chrono", "json"] }
+rusqlite.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+base64 = "0.22"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+rand = "0.9"
+subtle = "2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Diagnostics_Debug",
+] }
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+tempfile = "3"

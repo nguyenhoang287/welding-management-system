@@ -1,137 +1,139 @@
 name: ci
 
-# The pipeline has three jobs.
+# Rust-only pipeline. There is no .NET build, no reference server and no
+# desktop publish here: the deliverable is the three Rust binaries packaged
+# by rust/scripts/build-rust-release.ps1.
 #
-# The domain suite runs anywhere. The schema job runs the REAL migration runner
-# against a REAL PostgreSQL — because the schema was written on a machine with
-# no PostgreSQL on it, and a schema that has never been executed is a drawing,
-# not a schema. Every push proves the DDL still applies. The desktop job
-# publishes the Windows program a workshop machine can double-click and puts
-# the folder where a release can take it from.
+# windows-latest ships PostgreSQL 17 binaries but service containers are
+# Linux-only, so the database is started natively. WMS_TEST_CONNECTION points
+# the scratch-probe tests at it; the "gated probes" step turns a silent skip
+# into a hard failure.
 
 on:
   push:
     branches: [main]
   pull_request:
 
-env:
-  DOTNET_NOLOGO: 'true'
-  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
-
 jobs:
-  build-and-test:
-    name: build and test
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: wms
-          POSTGRES_DB: wms
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      # The integration tests need a database. Without this they SKIP rather than
-      # fail — and a suite that skips quietly is a suite nobody notices is not
-      # running, so the connection string is set here on purpose.
-      WMS_TEST_CONNECTION: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: build
-        run: dotnet build WMS.sln -c Release --nologo
-      - name: test
-        run: dotnet test WMS.sln -c Release --no-build --nologo
-
-  schema:
-    name: schema applies to a real postgres
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: wms
-          POSTGRES_DB: wms
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: build
-        run: dotnet build WMS.sln -c Release --nologo
-      - name: apply the migrations
-        env:
-          ConnectionStrings__wms: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
-        run: dotnet run --project src/WMS.Server -c Release --no-build -- --migrate
-      - name: the schema is idempotent
-        # A second run must be a no-op. If it is not, the ledger is not doing its
-        # job and a re-deploy could half-apply something.
-        env:
-          ConnectionStrings__wms: Host=localhost;Port=5432;Database=wms;Username=postgres;Password=wms
-        run: |
-          out=$(dotnet run --project src/WMS.Server -c Release --no-build -- --migrate)
-          echo "$out"
-          echo "$out" | grep -q "already up to date"
-      - name: the tables are there
-        # 47 = 42 business tables + auth_session + project_access + blob + blob_upload
-        #      (migrations 0002 and 0003) + the schema_migration ledger the runner
-        #      creates for itself.
-        run: |
-          PGPASSWORD=wms psql -h localhost -U postgres -d wms -tAc \
-            "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'" \
-            | grep -qx '47'
-
-  desktop:
-    name: the desktop program publishes
-    # Pull requests skip it: the publish is 160 MB of self-contained runtime and
-    # a review does not need it. Every push to main produces the folder.
-    if: github.event_name == 'push'
+  rust:
+    name: rust fmt check test and clippy
     runs-on: windows-latest
+    env:
+      WMS_TEST_CONNECTION: Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: publish
-        run: >-
-          dotnet publish src/WMS.Desktop -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-          -o dist/desktop --nologo
-      - name: the web assets travel with the exe
-        # The single file carries the managed code; the WebView reads the host
-        # page, the styles and its own bootstrap script from disk beside it. A
-        # staging target that quietly stopped copying would only surface as the
-        # eternal spinner on a workshop machine, so the pipeline checks.
+      - uses: dtolnay/rust-toolchain@stable
+      - name: start a real postgresql 17
         shell: pwsh
         run: |
-          $files = @(
-            'WMS.exe', 'appsettings.json', 'wwwroot/index.html',
-            'wwwroot/css/tokens.css', 'wwwroot/css/app.css',
-            'wwwroot/WMS.Web.UI.styles.css',
-            'wwwroot/_framework/blazor.webview.js',
-            'wwwroot/_framework/blazor.modules.json'
-          )
-          foreach ($f in $files) {
-            if (-not (Test-Path (Join-Path 'dist/desktop' $f))) {
-              throw "missing from the publish: $f"
-            }
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $pgBin = $env:PGBIN
+          if (-not ($pgBin -and (Test-Path (Join-Path $pgBin 'pg_ctl.exe')))) {
+            $pgBin = 'C:\Program Files\PostgreSQL\17\bin'
           }
+          $pgCtl = Join-Path $pgBin 'pg_ctl.exe'
+          if (-not (Test-Path $pgCtl)) {
+            throw "the runner image no longer ships PostgreSQL 17 binaries (looked in '$pgBin')"
+          }
+
+          $version = "$(& $pgCtl --version)"
+          Write-Host $version
+          if ($version -notmatch 'pg_ctl \(PostgreSQL\) 17\.') {
+            throw "expected PostgreSQL 17 on the runner, saw: $version"
+          }
+
+          # A fresh cluster every run keeps the ledger checksum tests honest:
+          # no migration can be "already applied" from a previous run.
+          $data = Join-Path $env:RUNNER_TEMP 'pgdata-wms'
+          if (Test-Path $data) { Remove-Item -Recurse -Force $data }
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $pwfile = Join-Path $env:RUNNER_TEMP 'pg-wms-pw.txt'
+          Set-Content -Path $pwfile -Value 'wms'
+          & (Join-Path $pgBin 'initdb.exe') -D $data -U wms -A scram-sha-256 --pwfile=$pwfile --encoding=UTF8 --locale=C
+          if ($LASTEXITCODE -ne 0) { throw 'initdb failed' }
+
+          Add-Content -Path (Join-Path $data 'postgresql.conf') -Value "port = 5433`ntimezone = 'UTC'"
+
+          # Repo rule: spawned processes must not flash console windows.
+          # WaitForExit on pg_ctl, not on its postgres.exe descendant.
+          $log = Join-Path $env:RUNNER_TEMP 'pg-wms.log'
+          $ctlOut = Join-Path $env:RUNNER_TEMP 'pg-wms-ctl.log'
+          $proc = Start-Process -FilePath $pgCtl `
+            -ArgumentList @('-D', $data, '-l', $log, 'start') `
+            -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $ctlOut `
+            -RedirectStandardError "$ctlOut.err"
+          if (-not $proc.WaitForExit(60000)) {
+            Get-Content $log -ErrorAction SilentlyContinue
+            throw 'pg_ctl start did not exit within 60 seconds'
+          }
+          if ($proc.ExitCode -ne 0) {
+            Get-Content $log -ErrorAction SilentlyContinue
+            Get-Content $ctlOut -ErrorAction SilentlyContinue
+            Get-Content "$ctlOut.err" -ErrorAction SilentlyContinue
+            throw "pg_ctl start failed with exit code $($proc.ExitCode)"
+          }
+
+          $pgIsReady = Join-Path $pgBin 'pg_isready.exe'
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & $pgIsReady -h 127.0.0.1 -p 5433 -t 1
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) {
+            Get-Content $log -ErrorAction SilentlyContinue
+            throw 'postgres did not accept connections on 127.0.0.1:5433 within 30 seconds'
+          }
+
+          $env:PGPASSWORD = 'wms'
+          & (Join-Path $pgBin 'createdb.exe') -h 127.0.0.1 -p 5433 -U wms wms
+          if ($LASTEXITCODE -ne 0) { throw 'creating database wms failed' }
+          Write-Host 'postgres 17 is up on 127.0.0.1:5433 — role wms, database wms'
+      - name: format
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - name: check
+        run: cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
+      - name: test
+        run: cargo test --manifest-path rust/Cargo.toml --workspace
+      - name: clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+      - name: the gated database probes really ran
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # Database probes skip silently when WMS_TEST_CONNECTION is missing.
+          # Re-run the two crates with --nocapture so a skip becomes visible.
+          $gated = @('wms-manager', 'wms-server')
+          foreach ($t in $gated) {
+            Write-Host "gating: cargo test -p $t -- --nocapture"
+            $lines = & cargo test --manifest-path rust/Cargo.toml -p $t -- --nocapture 2>&1 |
+              ForEach-Object { "$_" }
+            if ($LASTEXITCODE -ne 0) {
+              $lines | Select-Object -Last 80 | ForEach-Object { Write-Host $_ }
+              exit $LASTEXITCODE
+            }
+            $skips = $lines | Select-String -Pattern 'WMS_TEST_CONNECTION|cannot reach the database'
+            if ($skips) {
+              $skips | ForEach-Object { Write-Host "skip note: $($_.Line)" }
+              throw 'a database probe skipped — the pipeline promised a real database'
+            }
+            $passed = ($lines | Select-String -Pattern 'test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum
+            if (-not $passed) {
+              throw "no database test actually executed in $t"
+            }
+            Write-Host "gated run ${t}: $passed passed, no skip notes"
+          }
+          Write-Host 'every database probe ran against the real postgres 17'
+      - name: package the rust windows binaries
+        shell: pwsh
+        run: .\rust\scripts\build-rust-release.ps1 -Configuration Release
       - uses: actions/upload-artifact@v4
         with:
-          name: wms-desktop-win-x64
-          path: dist/desktop
+          name: wms-rust-win-x64
+          path: dist/rust
           retention-days: 14

@@ -1,5 +1,10 @@
 # Wave 2M — Drawing List · Bill of Material · Weld Map
 
+> **Ghi chú 25/11/2026:** Wave 2M đã đóng; browser host đã archive vào `legacy/web/`.
+> Các câu "chạy thật trên browser", `verify-web.py` và `verify-signin.py` dưới đây là
+> **lịch sử nghiệm thu lúc đó** — hai script đã bị xoá, gate hiện tại là
+> `scripts/verify-api.py` + `cargo test` + các smoke Rust.
+
 > Ba mô-đun **độc lập**: dựng đủ để dùng thật (luật, API, màn hình trên cả browser
 > lẫn desktop), nhưng **chưa liên kết gì giữa chúng** — không bảng nối, không
 > matcher, không truy xuất chéo. Đó là yêu cầu của người dùng (25/10/2026), và nó

@@ -1,0 +1,525 @@
+/* WMS UI — the shell and the shared controls for the Rust desktop clients.
+ *
+ * Every screen is built from the classes in this file. A screen may carry only
+ * what is genuinely its own; anything that appears twice lives here, because
+ * two copies of a badge drift apart within a release. Class names match the
+ * .NET desktop (btn, inp, field, pill, card, stat, tbl, toast, dialog, empty,
+ * forbidden, sk, banner, sb) so both clients can share a reviewer's eye.
+ *
+ * Layout: a sidebar on the left carrying the whole navigation (240px, or a
+ * 64px rail when collapsed), a page on the right that scrolls inside the shell.
+ * Below 1024px the sidebar becomes a slide-in drawer behind a scrim.
+ */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+    margin: 0;
+    height: 100%;
+    font-family: var(--font);
+    font-size: var(--fs-md);
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, p { margin: 0; }
+button { font: inherit; color: inherit; }
+a { color: var(--primary-action); }
+
+/* Keyboard focus is ALWAYS visible, and always the same ring: two platforms
+   drawing two focus styles is how a mixed client looks like two products. */
+:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+/* Motion is a courtesy, not a requirement: anyone with reduced motion still
+   gets every state change, just without the travel. */
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+        animation-duration: .01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: .01ms !important;
+    }
+}
+
+/* An icon is always inline SVG, never a network fetch: these machines run in
+   factories where the network is a privilege. */
+.ic {
+    width: 16px; height: 16px; flex-shrink: 0; display: block;
+    stroke: currentColor; fill: none;
+    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+
+.num { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- buttons ---
+ * Four shapes and no more: primary (the one action of the screen), outline
+ * (everything else), ghost (toolbar and row actions), danger (destructive on
+ * rows) and danger-solid (destructive inside dialogs, where a soft tone would
+ * undersell the step). Heights come from the token scale so a form never
+ * shows two sizes. */
+.btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: var(--control-h); padding: 0 var(--space-4);
+    border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+    background: var(--surface); color: var(--text);
+    font-size: var(--fs-sm); font-weight: 500;
+    cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--button-hover); }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.btn.primary {
+    background: var(--primary-action); border-color: var(--primary-action);
+    color: var(--on-primary);
+}
+.btn.primary:hover:not(:disabled) { background: var(--primary-ink); border-color: var(--primary-ink); }
+.btn.ghost { border-color: transparent; background: none; color: var(--muted-ink); }
+.btn.ghost:hover:not(:disabled) { background: var(--button-hover); color: var(--text); }
+.btn.sm { height: var(--control-h-sm); padding: 0 10px; font-size: var(--fs-xs); }
+.btn.danger { border-color: transparent; background: var(--bad-soft); color: var(--bad-ink); }
+.btn.danger:hover:not(:disabled) { background: #F8DADA; }
+.btn.danger-solid { border-color: var(--bad); background: var(--bad); color: var(--on-primary); }
+.btn.danger-solid:hover:not(:disabled) { background: var(--bad-ink); border-color: var(--bad-ink); }
+.btn.block { width: 100%; }
+
+.icon-btn {
+    width: var(--control-h-sm); height: var(--control-h-sm); padding: 0;
+    display: inline-grid; place-items: center;
+    border: 1px solid transparent; border-radius: var(--r-sm);
+    background: none; color: var(--muted-ink); cursor: pointer;
+}
+.icon-btn:hover { background: var(--button-hover); color: var(--text); }
+
+/* ---------------------------------------------------------------- inputs ---
+ * One look for every field: 40px, 8px corner, an accent ring on focus. The
+ * label sits ABOVE the field, never inside it as a placeholder that
+ * disappears. */
+.inp {
+    width: 100%; height: var(--control-h); padding: 0 10px;
+    font: inherit; font-size: var(--fs-sm); color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.inp::placeholder { color: var(--muted); }
+.inp:focus {
+    outline: 2px solid transparent;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.inp:disabled { background: var(--bg); color: var(--muted); }
+.inp.mono { font-family: var(--mono); }
+textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertical; }
+
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.field > label, .field > .field-label { font-size: var(--fs-xs); font-weight: 500; color: var(--text); }
+.field-hint { font-size: var(--fs-xs); color: var(--muted); text-wrap: pretty; }
+.field-error { font-size: var(--fs-xs); color: var(--bad-ink); text-wrap: pretty; }
+
+/* A two-way choice with its words visible: the native checkbox carries the
+   interaction and the accent colour, so it keeps platform keyboard behaviour
+   for free. */
+.check {
+    display: flex; align-items: flex-start; gap: 8px;
+    min-height: var(--control-h); padding: 0; cursor: pointer;
+}
+.check > input {
+    width: 16px; height: 16px; margin: 0; margin-top: 3px; flex-shrink: 0;
+    accent-color: var(--primary);
+}
+.check > .check-text { font-size: var(--fs-sm); color: var(--text); }
+.check input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* ------------------------------------------------------------------ pill ---
+ * A status is soft background + dark text: it has to read from across a site
+ * office. The colour never stands alone; the words are always inside. */
+.pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 22px; padding: 0 8px; border-radius: var(--r-full);
+    font-size: var(--fs-xs); font-weight: 500; white-space: nowrap;
+}
+.pill.ok      { background: var(--ok-soft);      color: var(--ok-ink); }
+.pill.warn    { background: var(--warn-soft);    color: var(--warn-ink); }
+.pill.bad     { background: var(--bad-soft);     color: var(--bad-ink); }
+.pill.info    { background: var(--info-soft);    color: var(--info-ink); }
+.pill.neutral { background: var(--neutral-soft); color: var(--neutral); }
+
+/* ----------------------------------------------------------------- shell ---
+ * White sidebar on the grey page: the two surfaces ARE the boundary, so no
+ * rule is drawn between them. Only the page moves. */
+.shell { display: flex; height: 100vh; overflow: hidden; }
+.page-shell {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+}
+.page-shell > .page { flex: 1; min-height: 0; overflow-y: auto; }
+
+.sb {
+    width: var(--sidebar-w); flex-shrink: 0;
+    background: var(--surface);
+    display: flex; flex-direction: column;
+}
+.sb-head {
+    height: var(--head-h); flex-shrink: 0; display: flex; align-items: center; gap: 8px;
+    padding: 0 var(--space-3) 0 var(--space-4); border-bottom: 1px solid var(--border);
+}
+/* The logo is the ONLY collapse control (the .NET shell decided this on
+   08/11/2026 and the manager follows it): a `<button>` must therefore beat the
+   global button look itself, since no reset can be assumed. */
+.logo {
+    width: 28px; height: 28px; border: 0; padding: 0; cursor: pointer;
+    border-radius: var(--r-sm);
+    background: var(--primary); color: var(--on-primary);
+    display: grid; place-items: center;
+    font-weight: 700; font-size: var(--fs-sm); flex-shrink: 0;
+}
+.logo:hover { background: var(--primary-action); }
+.brand { font-weight: 600; font-size: var(--fs-lg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-brand-sub {
+    font-size: var(--fs-xs); color: var(--muted);
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.sb-nav {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: var(--space-3) var(--space-3) var(--space-4);
+    display: flex; flex-direction: column; gap: 4px;
+    scrollbar-width: thin; scrollbar-color: transparent transparent;
+}
+.sb-nav:hover { scrollbar-color: var(--border-strong) transparent; }
+.sb-group { margin-top: var(--space-4); display: flex; flex-direction: column; gap: 4px; }
+.sb-group.first { margin-top: 0; }
+.sb-label {
+    height: 24px; display: flex; align-items: center; padding: 0 10px;
+    font-size: var(--fs-xs); font-weight: 600; letter-spacing: .03em; text-transform: uppercase;
+    color: var(--muted);
+}
+.sb-nav .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    height: 36px; padding: 0 10px;
+    border: 0; background: none; border-radius: var(--r-sm);
+    color: var(--muted-ink); font-size: var(--fs-sm); text-align: left; cursor: pointer;
+    width: 100%;
+}
+.sb-nav .nav-item:hover { background: var(--hover); color: var(--text); }
+/* The screen you are on is NEUTRAL, never the accent: the accent is for
+   actions, and where you already are needs no announcement. */
+.sb-nav .nav-item[aria-current="page"] {
+    background: var(--selected); color: var(--text); font-weight: 500;
+}
+.sb-nav .nav-item > .label {
+    min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.sb-acc {
+    flex-shrink: 0; padding: var(--space-3); border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+}
+.av {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: var(--primary-action); color: var(--on-primary);
+    display: grid; place-items: center;
+    font-size: var(--fs-xs); font-weight: 600; flex-shrink: 0;
+}
+.sb-acc-text { min-width: 0; flex: 1; }
+.sb-acc-name {
+    font-size: var(--fs-sm); font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sb-acc-role { font-size: var(--fs-xs); color: var(--muted); }
+/* Sign-out ends the session and every unflushed bit of UI state, so it is
+   painted as a destructive-looking action, not a neutral link. */
+.sb-signout { flex-shrink: 0; padding: 0 var(--space-3) var(--space-3); }
+
+/* --- the rail (collapsed sidebar, >= 1024px only) -------------------------
+ * Below the breakpoint the drawer owns the layout, and rail rules must NOT
+   apply there: a drawer is an open layout, not a squeezed column.
+ * Labels are hidden with `display: none`, NOT opacity: an invisible label
+   still occupies its flex slot and pushes the icon off the rail's centre.
+ * Group labels use `font-size: 0`, NOT just a transparent colour: the text
+   keeps a min-content width ("Dashboard" ~100px) and widens the rail into a
+   horizontal scrollbar. Both were measured, not guessed. */
+@media (min-width: 1024px) {
+    .shell.rail .sb { width: var(--rail-w); }
+    .shell.rail .sb-head { padding: 0; justify-content: center; }
+    .shell.rail .brand, .shell.rail .sb-brand-sub, .shell.rail .sb-acc-text { display: none; }
+    .shell.rail .sb-label { font-size: 0; height: 16px; padding: 0; }
+    .shell.rail .sb-nav { padding: var(--space-2) var(--space-2) var(--space-4); }
+    .shell.rail .nav-item { justify-content: center; padding: 0; gap: 0; }
+    .shell.rail .nav-item > .label { display: none; }
+    .shell.rail .sb-acc { justify-content: center; }
+    .shell.rail .sb-signout { padding: 0 var(--space-2) var(--space-2); }
+}
+
+/* ------------------------------------------------------------------ page ---
+ * Every screen starts with a head: what this is, what it is about, and the
+ * actions that belong to the screen as a whole. */
+.page { padding: var(--space-5) var(--space-6) var(--space-8); display: flex; flex-direction: column; gap: var(--space-4); }
+.page-head {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: var(--space-4); flex-wrap: wrap;
+}
+.page-head h1 { font-size: var(--fs-xl); font-weight: 600; letter-spacing: -.01em; }
+.page-sub { font-size: var(--fs-sm); color: var(--muted); margin-top: 2px; text-wrap: pretty; }
+.head-actions { display: flex; gap: var(--space-2); flex-shrink: 0; flex-wrap: wrap; }
+
+.page-banner { padding: 0 var(--space-6); margin-top: var(--space-4); }
+
+/* ------------------------------------------------------------------ card ---
+ * A card is a hairline and a surface. No shadow: in-page everything sits on
+ * the same plane, and depth is spent only on things that genuinely float. */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); }
+.card > header {
+    display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+    padding: 14px var(--space-4); border-bottom: 1px solid var(--border);
+}
+.card > header h2 { font-size: var(--fs-lg); font-weight: 600; }
+.card-head-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.card > header .hint { font-size: var(--fs-xs); color: var(--muted); text-wrap: pretty; }
+.card-actions { display: flex; gap: var(--space-2); flex-shrink: 0; flex-wrap: wrap; }
+.card-body { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+.card-body.flush { padding: 0; }
+.card-body.flush > * { min-width: 0; }
+
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); align-items: start; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3) var(--space-4); }
+.form-grid > .span2 { grid-column: 1 / -1; }
+
+/* ----------------------------------------------------------- stat tiles ---
+ * The figure is the whole tile, so it may be the one oversized thing on the
+ * screen. The status of the figure is a pill, never a coloured number: red is
+ * reserved for a real failure, so "0 failed" stays in ordinary ink. */
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
+.stat {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); padding: 14px var(--space-4);
+}
+.stat-k { font-size: var(--fs-xs); color: var(--muted); }
+.stat-v { font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; margin-top: 6px; }
+.stat-n { font-size: var(--fs-xs); color: var(--muted); margin-top: var(--space-1); display: flex; align-items: center; gap: 6px; min-width: 0; }
+
+/* A definition row: one fact, one value, the value mono because it is a path
+   or a number an operator may have to retype elsewhere. */
+.kv { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--space-2) var(--space-4); }
+.kv > dt { font-size: var(--fs-xs); color: var(--muted); padding-top: 2px; }
+.kv > dd {
+    margin: 0; font-size: var(--fs-sm); color: var(--text);
+    font-family: var(--mono); overflow-wrap: anywhere; min-width: 0;
+}
+
+/* ----------------------------------------------------------------- table ---
+ * Registers are read like paper ledgers: dense rows, hairline rules, headers
+ * that stay put while the body scrolls. The first column never scrolls away,
+ * because it is how a row is identified. */
+.tbl-wrap { position: relative; overflow: auto; overscroll-behavior: contain; max-height: calc(100vh - 280px); }
+.tbl { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.tbl thead th {
+    position: sticky; top: 0; z-index: 1; background: var(--surface);
+    text-align: left; font-size: var(--fs-xs); font-weight: 600; letter-spacing: .03em;
+    text-transform: uppercase; color: var(--muted);
+    padding: 10px var(--space-3); border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.tbl tbody td {
+    padding: 9px var(--space-3); border-bottom: 1px solid var(--border);
+    vertical-align: middle; white-space: nowrap;
+}
+.tbl tbody tr:hover { background: var(--hover); }
+.tbl tbody tr:last-child td { border-bottom: 0; }
+.tbl thead th:first-child, .tbl tbody td:first-child {
+    position: sticky; left: 0; z-index: 2; background: var(--surface);
+}
+.tbl tbody tr:hover td:first-child { background: var(--hover); }
+.tbl .mono { font-family: var(--mono); font-size: var(--fs-xs); }
+.tbl td.wrap { white-space: normal; overflow-wrap: anywhere; }
+.tbl td.r { text-align: right; font-variant-numeric: tabular-nums; }
+/* The row action is not data: keep its cell at the button's natural width so a
+   long path cannot squeeze "Edit" into a clipped sliver. */
+.tbl td.action-cell { width: 1%; padding-left: var(--space-5); text-align: right; white-space: nowrap; }
+.tbl td.action-cell .btn { flex-shrink: 0; }
+/* Wide variant: a table that is allowed to be wider than its card scrolls
+   horizontally instead of crushing its columns. */
+.tbl.tbl-wide { min-width: 780px; }
+
+/* --------------------------------------------------------------- banner ---
+ * A banner states one fact and offers the one thing worth doing about it. It
+ * appears only when something differs from "fine". */
+.banner {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+    padding: var(--space-2) var(--space-3); border-radius: var(--r-sm);
+    font-size: var(--fs-sm); border: 1px solid transparent;
+}
+.banner .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.banner .banner-text { min-width: 0; }
+.banner > .spacer { flex: 1; }
+.banner.ok      { background: var(--ok-soft);      color: var(--ok-ink);      border-color: #CBE8D8; }
+.banner.ok .dot { background: var(--ok); }
+.banner.warn      { background: var(--warn-soft);    color: var(--warn-ink);    border-color: #F3E2BC; }
+.banner.warn .dot { background: var(--warn); }
+.banner.bad      { background: var(--bad-soft);     color: var(--bad-ink);     border-color: #F5C9C9; }
+.banner.bad .dot { background: var(--bad); }
+.banner.info      { background: var(--info-soft);    color: var(--info-ink);    border-color: #CBE0FA; }
+.banner.info .dot { background: var(--info); }
+.banner.neutral      { background: var(--neutral-soft); color: var(--neutral); border-color: var(--border); }
+.banner.neutral .dot { background: var(--neutral); }
+
+/* ---------------------------------------------------------------- toast ---
+ * Notifications sit clear of the register and disappear on their own. Rapid
+ * operations stack upward; each one owns its lifetime. */
+.toast-stack {
+    position: fixed; right: var(--space-4); bottom: var(--space-4); z-index: var(--z-toast);
+    display: flex; flex-direction: column-reverse; align-items: flex-end; gap: var(--space-2);
+    width: min(420px, calc(100vw - var(--space-7))); pointer-events: none;
+}
+.toast {
+    display: flex; align-items: flex-start; gap: 10px; box-sizing: border-box;
+    width: 100%; pointer-events: auto; padding: var(--space-3) var(--space-3) var(--space-3) 14px;
+    border-radius: var(--r-sm); background: var(--surface); color: var(--text);
+    border: 1px solid var(--border-strong); border-left-width: 3px;
+    box-shadow: var(--shadow-float);
+    animation: toast-in .3s ease-out;
+}
+.toast > .ic { width: 20px; height: 20px; flex: 0 0 20px; margin-top: 1px; }
+.toast-success { border-left-color: var(--ok); }
+.toast-success > .ic { color: var(--ok); }
+.toast-error { border-left-color: var(--bad); }
+.toast-error > .ic { color: var(--bad); }
+.toast-message {
+    flex: 1; min-width: 0; padding-top: 3px; font-size: var(--fs-sm); line-height: 1.45;
+    text-wrap: pretty; overflow-wrap: anywhere;
+}
+.toast-dismiss {
+    flex: 0 0 28px; width: 28px; height: 28px;
+    font-size: 20px; line-height: 1;
+}
+@keyframes toast-in {
+    from { opacity: 0; transform: translateY(100%); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .toast { animation: none; }
+}
+
+/* ------------------------------------------------------------ empty/error ---
+ * An empty screen carries the fact, the reason and one way out. A refusal is
+ * not a failure: it is the same panel on every screen that can be refused, so
+ * a member missing one permission sees one house style. */
+.empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: var(--space-7) var(--space-4); }
+.empty strong { font-size: var(--fs-md); font-weight: 600; }
+.empty p { font-size: var(--fs-sm); color: var(--muted); text-wrap: pretty; }
+.forbidden {
+    padding: var(--space-5); background: var(--surface);
+    border: 1px solid var(--border); border-left: 3px solid var(--info);
+    border-radius: var(--r-lg); max-width: 640px;
+}
+.forbidden-title { font-size: var(--fs-lg); font-weight: 600; margin-bottom: 6px; }
+
+/* A loading frame shaped like the rows that are coming. No shimmer: the
+   frame's job is to hold the layout, not to perform. */
+.sk { display: block; height: 10px; border-radius: 6px; background: var(--neutral-soft); }
+
+.spinner {
+    width: 16px; height: 16px; display: block; flex-shrink: 0;
+    border: 2px solid var(--border-strong); border-top-color: var(--primary);
+    border-radius: 50%; animation: spin .8s linear infinite;
+}
+@keyframes spin { to { rotate: 1turn; } }
+@media (prefers-reduced-motion: reduce) {
+    .spinner { animation-duration: 1.6s; }
+}
+
+/* ---------------------------------------------------------------- dialog ---
+ * Only two things float in this app, and both are overlays: this dialog and
+ * the toast stack. They are the only elements allowed a shadow. */
+.scrim {
+    position: fixed; inset: 0; z-index: var(--z-scrim);
+    background: rgba(17, 24, 39, .18);
+    display: grid; place-items: center; padding: var(--space-6);
+}
+.dialog {
+    width: min(520px, 100%); max-height: calc(100vh - 48px); overflow-y: auto;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); box-shadow: var(--shadow-float);
+}
+.dialog > header {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3);
+    padding: var(--space-4); border-bottom: 1px solid var(--border);
+}
+.dialog > header h2 { font-size: var(--fs-lg); font-weight: 600; }
+.dialog > header .hint { display: block; margin-top: 2px; font-size: var(--fs-xs); color: var(--muted); text-wrap: pretty; }
+.dialog-body { padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+.confirm-message { font-size: var(--fs-sm); color: var(--text); text-wrap: pretty; }
+/* The actions stay on the last visible row whatever the body does. */
+.dialog-actions {
+    position: sticky; bottom: 0; z-index: 35;
+    display: flex; justify-content: flex-end; gap: var(--space-2);
+    padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
+}
+
+/* ------------------------------------------------------------------- auth ---
+ * The one screen with nothing else on it, so the form may be a size larger
+ * than every other form in the app. */
+.auth {
+    min-height: 100vh; display: grid; place-items: center;
+    padding: var(--space-6); background: var(--bg);
+}
+.auth-stack { display: flex; flex-direction: column; gap: var(--space-4); width: min(440px, 100%); }
+.auth-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); padding: 28px;
+    display: flex; flex-direction: column; gap: var(--space-3);
+}
+.auth-brand { display: flex; align-items: center; gap: 10px; margin-bottom: var(--space-2); }
+.auth h1 { font-size: var(--fs-xl); font-weight: 600; }
+.auth-sub { font-size: var(--fs-sm); color: var(--muted); text-wrap: pretty; }
+.auth .error {
+    padding: var(--space-2) 10px; border-radius: var(--r-sm);
+    background: var(--bad-soft); color: var(--bad-ink); font-size: var(--fs-sm);
+    text-wrap: pretty;
+}
+.auth .notice {
+    padding: var(--space-2) 10px; border-radius: var(--r-sm);
+    background: var(--ok-soft); color: var(--ok-ink); font-size: var(--fs-sm);
+    text-wrap: pretty;
+}
+
+/* --------------------------------------------------------------- narrow window ---
+ * Below 1024 the sidebar becomes a slide-in drawer behind a scrim, and a 56px
+ * bar carries the hamburger. The manager window may go down to 720x540, so
+ * "narrow" means a half-screen window, not a phone. */
+.mobile-bar { display: none; }
+.scrim.drawer { display: block; background: rgba(17, 24, 39, .15); z-index: var(--z-drawer); }
+
+@media (max-width: 1023.98px) {
+    .shell { display: block; height: auto; min-height: 100vh; overflow: visible; }
+    .page-shell > .page { overflow: visible; }
+    .page-shell { min-height: calc(100vh - 56px); }
+    .mobile-bar {
+        display: flex; align-items: center; gap: var(--space-2);
+        height: var(--head-h); padding: 0 var(--space-3);
+        background: var(--surface); border-bottom: 1px solid var(--border);
+        position: sticky; top: 0; z-index: var(--z-nav);
+    }
+    .mobile-brand { font-weight: 600; font-size: var(--fs-lg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sb {
+        position: fixed; inset: 0 auto 0 0; width: 264px; z-index: var(--z-drawer);
+        border-right: 1px solid var(--border);
+        box-shadow: var(--shadow-float);
+        translate: -100% 0;
+        transition: translate .35s cubic-bezier(.32, .72, 0, 1);
+    }
+    /* `[data-drawer]` would match data-drawer="false" too: the attribute
+       exists either way, and the drawer would be open on every screen
+       forever. */
+    .shell[data-drawer="true"] .sb { translate: 0 0; }
+    .page { padding: var(--space-4); gap: var(--space-3); }
+    .page-banner { padding: 0 var(--space-4); margin-top: var(--space-3); }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid2, .form-grid { grid-template-columns: minmax(0, 1fr); }
+    .page-head h1 { font-size: 18px; }
+    .kv { grid-template-columns: 120px minmax(0, 1fr); }
+    .tbl-wrap { max-height: none; }
+}

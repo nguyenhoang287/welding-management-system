@@ -1,0 +1,54 @@
+[package]
+name = "wms-smoke"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "wms-smoke"
+
+[dependencies]
+wms-api.workspace = true
+wms-contract.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+wms-storage.workspace = true
+wms-sync.workspace = true
+urlencoding = "2"
+
+# Manual smokes against a real dev server: read parity, the QC evidence
+# lifecycle, welder register writes, and the three other register writes.
+
+[[bin]]
+name = "wms-smoke"
+path = "src/main.rs"
+
+[[bin]]
+name = "wms-qc-smoke"
+path = "src/qc.rs"
+
+[[bin]]
+name = "wms-register-smoke"
+path = "src/register.rs"
+
+[[bin]]
+name = "wms-register-write-smoke"
+path = "src/register_write.rs"
+
+[[bin]]
+name = "wms-shadow-smoke"
+path = "src/shadow.rs"
+
+[[bin]]
+name = "wms-idempotency-smoke"
+path = "src/idempotency.rs"
+
+[[bin]]
+name = "wms-cross-auth-smoke"
+path = "src/cross_auth.rs"
+
+[[bin]]
+name = "wms-qc-import-smoke"
+path = "src/qc_import.rs"

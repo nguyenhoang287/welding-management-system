@@ -1,0 +1,756 @@
+//! Database-gated contract tests for the Rust server's public read surface.
+//!
+//! These tests pin response shapes independently of the .NET reference. They use
+//! an isolated PostgreSQL database and the repository's real migrations, so the
+//! same gate remains useful after the reference server is removed.
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use futures_util::FutureExt;
+use serde_json::Value;
+use tower::util::ServiceExt;
+use wms_server::auth::Sessions;
+use wms_server::config::Config;
+use wms_server::db::{self, PgPool};
+use wms_server::routes;
+use wms_server::security;
+
+const TEST_PASSWORD: &str = "Read-contract-test-password-1!A";
+
+struct ScratchDatabase {
+    admin: PgPool,
+    name: String,
+}
+
+impl ScratchDatabase {
+    async fn create(base_url: &str) -> Self {
+        Self {
+            admin: db::connect(base_url).await.expect("connect to PostgreSQL"),
+            name: String::new(),
+        }
+    }
+
+    async fn prepare(&mut self, base_url: &str) -> String {
+        self.name = format!(
+            "wms_read_contract_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        db::query(&format!("CREATE DATABASE {}", self.name))
+            .execute(&self.admin)
+            .await
+            .expect("create scratch database");
+        self.url(base_url)
+    }
+
+    async fn cleanup(&self) {
+        if self.name.is_empty() {
+            return;
+        }
+        if let Err(error) = db::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ))
+        .execute(&self.admin)
+        .await
+        {
+            eprintln!(
+                "warning: could not drop scratch database {}: {error}",
+                self.name
+            );
+        }
+    }
+
+    fn url(&self, base_url: &str) -> String {
+        let (prefix, _) = base_url
+            .rsplit_once('/')
+            .expect("PostgreSQL URL has a database path");
+        format!("{prefix}/{}", self.name)
+    }
+}
+
+async fn scratch() -> Option<(String, ScratchDatabase, PgPool)> {
+    let base = std::env::var("WMS_TEST_CONNECTION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let base_url = super_database_url(&base);
+    let mut database = ScratchDatabase::create(&base_url).await;
+    let url = database.prepare(&base_url).await;
+    let pool = db::connect(&url)
+        .await
+        .expect("connect to scratch database");
+    Some((url, database, pool))
+}
+
+fn scratch_migrations() -> Vec<wms_server::migrations::Migration> {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = crate_dir
+        .parent()
+        .expect("crate has a parent")
+        .parent()
+        .expect("crate parent has a parent");
+    wms_server::migrations::load_from_dir(&workspace.join("db/migrations"))
+        .expect("load real migrations")
+}
+
+fn super_database_url(connection: &str) -> String {
+    if connection.contains("://") {
+        let mut url = connection
+            .parse::<url::Url>()
+            .expect("parse WMS_TEST_CONNECTION URL");
+        url.set_path("/postgres");
+        return url.to_string();
+    }
+    let mut host = "localhost".to_string();
+    let mut port = 5432u16;
+    let mut username = String::new();
+    let mut password = String::new();
+    for part in connection.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key.to_ascii_lowercase().as_str() {
+            "host" | "server" => host = value.to_string(),
+            "port" => port = value.parse().expect("parse PostgreSQL port"),
+            "username" | "user id" | "user" | "uid" => username = value.to_string(),
+            "password" | "pwd" => password = value.to_string(),
+            _ => {}
+        }
+    }
+    let userinfo = if password.is_empty() {
+        encode_component(&username)
+    } else {
+        format!(
+            "{}:{}",
+            encode_component(&username),
+            encode_component(&password)
+        )
+    };
+    format!("postgres://{userinfo}@{host}:{port}/postgres")
+}
+
+fn encode_component(text: &str) -> String {
+    let mut result = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            result.push(byte as char);
+        } else {
+            result.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    result
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrations_are_idempotent_and_leave_the_contract_schema() {
+    let Some((_url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let migrations = scratch_migrations();
+    let result = std::panic::AssertUnwindSafe(async {
+        let applied = wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("apply real migrations");
+        assert_eq!(applied.len(), migrations.len());
+        let second = wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("re-apply real migrations");
+        assert!(second.is_empty(), "the migration ledger must be idempotent");
+
+        let table_count: i64 = db::query_scalar(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count public tables");
+        assert_eq!(table_count, 56, "the contract schema must stay complete");
+        let ledger_count: i64 = db::query_scalar("SELECT count(*) FROM schema_migration")
+            .fetch_one(&pool)
+            .await
+            .expect("count migration ledger rows");
+        assert_eq!(ledger_count, migrations.len() as i64);
+        Ok::<(), ()>(())
+    })
+    .catch_unwind()
+    .await;
+
+    drop(pool);
+    database.cleanup().await;
+    let _ = result.expect("migration contract");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_read_endpoint_keeps_its_public_shape() {
+    let Some((url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let migrations = scratch_migrations();
+    let result = std::panic::AssertUnwindSafe(async {
+        wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("apply real migrations");
+        verify_read_contract(&pool, &url)
+            .await
+            .expect("read endpoint contract");
+        Ok::<(), ()>(())
+    })
+    .catch_unwind()
+    .await;
+
+    drop(pool);
+    database.cleanup().await;
+    let _ = result.expect("read endpoint contract");
+}
+
+async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), String> {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let org_id: i64 = db::query_scalar(
+        "INSERT INTO org(code, name) VALUES ($1, 'Read contract org') RETURNING id",
+    )
+    .bind(format!("RC-{suffix}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert organisation");
+    let user_id: i64 = db::query_scalar(
+        "INSERT INTO app_user(org_id, username, display_name, password_hash, role)
+         VALUES ($1, $2, $2, $3, 'Admin') RETURNING id",
+    )
+    .bind(org_id)
+    .bind(format!("admin-{suffix}"))
+    .bind(security::hash_password(TEST_PASSWORD, 1_000))
+    .fetch_one(pool)
+    .await
+    .expect("insert user");
+    let project_id: i64 = db::query_scalar(
+        "INSERT INTO project(org_id, code, name, client, location, site,
+                             id_prefix, id_width, cert_no_prefix, cert_no_width)
+         VALUES ($1, $2, $2, 'Fixture client', 'Fixture location', 'Fixture site',
+                 'J', 4, 'C', 5) RETURNING id",
+    )
+    .bind(org_id)
+    .bind(format!("RC-{suffix}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert project");
+    let project_code = format!("RC-{suffix}");
+
+    let role_id: i64 = db::query_scalar(
+        "INSERT INTO app_role(key, name) VALUES ($1, 'Read contract viewer') RETURNING id",
+    )
+    .bind(format!("read-contract-viewer-{suffix}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert role");
+    for key in [
+        "project.view",
+        "production.view",
+        "material.view",
+        "drawing.view",
+        "welder.view",
+        "certificate.view",
+        "audit.view",
+    ] {
+        db::query("INSERT INTO app_role_permission(role_id, permission_key) VALUES ($1, $2)")
+            .bind(role_id)
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("grant read permission");
+    }
+    db::query(
+        "INSERT INTO project_member(org_id, user_id, project_id, role_id)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(project_id)
+    .bind(role_id)
+    .execute(pool)
+    .await
+    .expect("grant project membership");
+
+    let batch_id: i64 = db::query_scalar(
+        "INSERT INTO qac_import_batch
+            (project_id, dataset_kind, source_name, source_sha256, source_sheet,
+             project_code, row_count, mapping_revision)
+         VALUES ($1, 'WeldMap', 'contract.xlsx', $2, 'Sheet1', $3, 1, 'r1')
+         RETURNING id",
+    )
+    .bind(project_id)
+    .bind("0".repeat(64))
+    .bind(&project_code)
+    .fetch_one(pool)
+    .await
+    .expect("insert import batch");
+    db::query(
+        "INSERT INTO weld_map_row
+            (project_id, weld_map_drawing_no, joint_no, piece_mark_no, batch_id)
+         VALUES ($1, 'WM-1', 'J-1', 'P-1', $2)",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("insert joint");
+    db::query(
+        "INSERT INTO qac_source_row
+            (project_id, batch_id, source_row, piece_mark_no, fields_json)
+         VALUES ($1, $2, 2, 'P-1', '{}'::jsonb)",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("insert source snapshot");
+    db::query(
+        "INSERT INTO joint_stage_event
+            (project_id, weld_map_drawing_no, joint_no, stage, status, event_date, created_by)
+         VALUES ($1, 'WM-1', 'J-1', 'Cutting', 'Passed', $2, $3)",
+    )
+    .bind(project_id)
+    .bind(chrono::Local::now().date_naive())
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert stage event");
+    let material_id: i64 = db::query_scalar(
+        "INSERT INTO material_item(project_id, heat_no, description, created_by)
+         VALUES ($1, $2, 'Fixture material', $3) RETURNING id",
+    )
+    .bind(project_id)
+    .bind(format!("HEAT-{suffix}"))
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert material");
+    db::query(
+        "INSERT INTO drawing(project_id, number, revision, title, created_by)
+         VALUES ($1, $2, 'A', 'Fixture drawing', $3)",
+    )
+    .bind(project_id)
+    .bind(format!("DWG-{suffix}"))
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert drawing");
+    let welder_id: i64 = db::query_scalar(
+        "INSERT INTO welder(org_id, name, status) VALUES ($1, $2, 'Active') RETURNING id",
+    )
+    .bind(org_id)
+    .bind(format!("Welder {suffix}"))
+    .fetch_one(pool)
+    .await
+    .expect("insert welder");
+    db::query(
+        "INSERT INTO certificate
+            (org_id, welder_id, discipline, process, position, code,
+             date_of_test, valid_until, origin)
+         VALUES ($1, $2, 'WPS', 'SMAW', '1G', $3, $4, $5, 'External')",
+    )
+    .bind(org_id)
+    .bind(welder_id)
+    .bind(format!("CERT-{suffix}"))
+    .bind(chrono::Local::now().date_naive())
+    .bind(chrono::Local::now().date_naive() + chrono::Duration::days(30))
+    .execute(pool)
+    .await
+    .expect("insert certificate");
+    db::query(
+        "INSERT INTO audit_log(org_id, entity, entity_id, action, diff_json, actor_id)
+         VALUES ($1, 'ReadContract', $2, 'Created', '{}'::jsonb, $3)",
+    )
+    .bind(org_id)
+    .bind(project_id.to_string())
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert audit");
+
+    let username = format!("admin-{suffix}");
+    let tokens = Sessions::new(pool)
+        .sign_in(&username, TEST_PASSWORD, None)
+        .await
+        .expect("sign in");
+    let app = routes::router(wms_server::AppState::new(
+        pool.clone(),
+        Config {
+            database_url: database_url.into(),
+            bind: "127.0.0.1:0".into(),
+            migrations_dir: "db/migrations".into(),
+            enable_writes: false,
+            enable_export_logging: false,
+        },
+    ));
+
+    let me = get_json(&app, &tokens.access_token, "/api/v1/me").await;
+    assert_object(
+        &me,
+        &[
+            "id",
+            "orgId",
+            "username",
+            "displayName",
+            "role",
+            "authenticationMethod",
+            "projectCodes",
+            "can",
+        ],
+    );
+
+    let projects = get_json(&app, &tokens.access_token, "/api/v1/projects").await;
+    assert_object(&projects, &["items", "total"]);
+    assert_eq!(projects["total"], 1);
+    assert_object(
+        &projects["items"][0],
+        &[
+            "id",
+            "code",
+            "name",
+            "client",
+            "location",
+            "site",
+            "idPrefix",
+            "idWidth",
+            "certNoPrefix",
+            "certNoWidth",
+            "version",
+        ],
+    );
+
+    let project = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}"),
+    )
+    .await;
+    assert_object(
+        &project,
+        &[
+            "id",
+            "code",
+            "name",
+            "client",
+            "location",
+            "site",
+            "idPrefix",
+            "idWidth",
+            "certNoPrefix",
+            "certNoWidth",
+            "version",
+        ],
+    );
+
+    let dashboard = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/dashboard"),
+    )
+    .await;
+    assert_object(
+        &dashboard,
+        &[
+            "projectCode",
+            "projectName",
+            "client",
+            "location",
+            "today",
+            "generatedAtUtc",
+            "pipeline",
+            "alerts",
+        ],
+    );
+    assert_object(
+        &dashboard["pipeline"],
+        &[
+            "totalJoints",
+            "notStarted",
+            "inProgress",
+            "done",
+            "unresolvedFailures",
+            "stalled",
+            "stages",
+            "stalledJoints",
+            "unresolvedFailureJoints",
+        ],
+    );
+    assert_eq!(dashboard["pipeline"]["totalJoints"], 1);
+
+    let joints = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/joint-production?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &joints,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(joints["total"], 1);
+
+    let settings = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/weld-map-settings"),
+    )
+    .await;
+    assert_object(&settings, &["version", "settings"]);
+    assert_eq!(
+        settings["settings"]["columns"].as_array().unwrap().len(),
+        34
+    );
+    assert_eq!(settings["settings"]["schemaVersion"], 1);
+
+    let weld_rows = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/weld-map-rows?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &weld_rows,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(weld_rows["total"], 1);
+    assert_eq!(weld_rows["items"][0]["weldMapDrawingNo"], "WM-1");
+
+    let batches = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/qac-batches?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &batches,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(batches["total"], 1);
+    assert_object(
+        &batches["items"][0],
+        &[
+            "id",
+            "datasetKind",
+            "sourceName",
+            "sourceSha256",
+            "sourceSheet",
+            "projectCode",
+            "rowCount",
+            "mappingRevision",
+            "importedAt",
+            "createdBy",
+        ],
+    );
+
+    let source_rows = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/qac-batches/{batch_id}/rows?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &source_rows,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(source_rows["total"], 1);
+    assert_eq!(source_rows["items"][0]["sourceRow"], 2);
+
+    let materials = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/materials?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &materials,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(materials["total"], 1);
+    let material = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/materials/{material_id}"),
+    )
+    .await;
+    assert!(material.is_object());
+
+    let drawings = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/drawings?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &drawings,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(drawings["total"], 1);
+
+    let welders = get_json(
+        &app,
+        &tokens.access_token,
+        "/api/v1/welders?page=1&pageSize=25",
+    )
+    .await;
+    assert_object(
+        &welders,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(welders["total"], 1);
+    let welders_page_two = get_json(
+        &app,
+        &tokens.access_token,
+        "/api/v1/welders?page=2&pageSize=5",
+    )
+    .await;
+    assert_object(
+        &welders_page_two,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+
+    let certificates = get_json(
+        &app,
+        &tokens.access_token,
+        "/api/v1/certificates?page=1&pageSize=25",
+    )
+    .await;
+    assert_object(
+        &certificates,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(certificates["total"], 1);
+
+    for path in [
+        "/api/v1/audit?page=1&pageSize=5",
+        "/api/v1/audit",
+        "/api/v1/audit?pageSize=0",
+    ] {
+        let audit = get_json(&app, &tokens.access_token, path).await;
+        assert_object(
+            &audit,
+            &[
+                "items",
+                "page",
+                "pageSize",
+                "total",
+                "pageCount",
+                "hasMore",
+                "isEmpty",
+            ],
+        );
+    }
+
+    let anonymous = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/projects")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    Ok(())
+}
+
+fn assert_object(value: &Value, keys: &[&str]) {
+    let object = value
+        .as_object()
+        .unwrap_or_else(|| panic!("expected object, got {value}"));
+    for key in keys {
+        assert!(object.contains_key(*key), "missing key '{key}' in {value}");
+    }
+}
+
+async fn get_json(app: &Router, token: &str, path: &str) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK, "request failed: {path}");
+    serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+}

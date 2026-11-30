@@ -85,9 +85,10 @@ for path, operations in sorted(paths.items()):
 
 print()
 if anonymous_ok:
-    print("These answered without a token, which they should not:")
-    for entry in anonymous_ok:
-        print(f"  - {entry}")
+    # Recording the hole is not deciding it: a protected route that answers 200
+    # without a token IS a failure, and a script that prints it and exits 0 is
+    # a green checkmark over an open door.
+    failures.extend(f"answers 200 without a token: {entry}" for entry in anonymous_ok)
 
 if failures:
     print("FAILED:")

@@ -1,0 +1,821 @@
+/* WMS desktop — the shell and the shared controls.
+ *
+ * Every screen is built from the classes in this file: the sidebar, the page
+ * frame, the card, the register table, the status pill, the dialog. A screen may
+ * carry only what is genuinely its own; anything that appears twice lives here,
+ * because two copies of a badge drift apart within a release.
+ *
+ * The layout is the one chosen from the wireframes on 2026-11-25: a sidebar on
+ * the left carrying the whole navigation, a page on the right that scrolls
+ * inside the shell. The sidebar stays put; only the page moves.
+ */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+    margin: 0;
+    height: 100%;
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--text);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, p { margin: 0; }
+button { font: inherit; color: inherit; }
+a { color: var(--primary-action); }
+
+/* Keyboard focus is ALWAYS visible, and always the same ring — the shared
+   baseline from wms-ui's sheet, so a keyboard user never lands on an invisible
+   spot and a mixed client does not look like two products. `.inp:focus` and
+   the calendar rules below keep their own (higher-specificity) treatments.
+   The global `prefers-reduced-motion` kill-switch from the shared sheet is
+   deliberately NOT copied: this app's spinner slows down instead of stopping
+   under reduced motion, and the blanket rule would override that choice. */
+:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+/* An icon is always inline SVG, never a network fetch: these machines run in
+   factories where the network is a privilege. */
+.ic {
+    width: 16px; height: 16px; flex-shrink: 0; display: block;
+    stroke: currentColor; fill: none;
+    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+
+.num { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- buttons ---
+ * Four shapes and no more: primary (the one action of the screen), outline
+ * (everything else), ghost (toolbar and row actions), danger. Heights match the
+ * inputs so a form never shows two sizes. */
+.btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; padding: 0 12px;
+    border: 1px solid var(--border-strong); border-radius: var(--r-sm);
+    background: var(--surface); color: var(--text);
+    font-size: 13px; font-weight: 500;
+    cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--button-hover); }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+.btn.primary {
+    background: var(--primary-action); border-color: var(--primary-action);
+    color: var(--on-primary);
+}
+.btn.primary:hover:not(:disabled) { background: var(--primary-ink); border-color: var(--primary-ink); }
+.btn.ghost { border-color: transparent; background: none; color: var(--muted-ink); }
+.btn.ghost:hover:not(:disabled) { background: var(--button-hover); color: var(--text); }
+.btn.sm { height: 32px; padding: 0 10px; font-size: 12px; }
+.btn.danger { border-color: transparent; background: var(--bad-soft); color: var(--bad-ink); }
+.btn.danger:hover:not(:disabled) { background: #F8DADA; }
+.btn.block { width: 100%; }
+
+/* ---------------------------------------------------------------- inputs ---
+ * One look for every field: 36px, 8px corner, an accent ring on focus. The label
+ * sits ABOVE the field, never inside it as a placeholder that disappears. */
+.inp {
+    width: 100%; height: 36px; padding: 0 10px;
+    font: inherit; font-size: 13px; color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.inp::placeholder { color: var(--muted); }
+.inp:focus {
+    outline: 2px solid transparent;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-soft);
+}
+.inp:disabled { background: var(--bg); color: var(--muted); }
+textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertical; }
+
+/* A file field is one of the platform's own controls. Unstyled it is a grey
+   "Choose File" button that belongs to no product; here the input is hidden and
+   the whole dashed zone is the label, so the picker still opens but nothing of
+   the platform chrome is on screen. */
+.filezone {
+    display: flex; align-items: flex-start; gap: 12px;
+    padding: 14px; cursor: pointer;
+    border: 1px dashed var(--border-strong); border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--bg) 60%, var(--surface));
+    color: var(--muted-ink);
+}
+.filezone:hover { background: var(--hover); border-color: var(--muted); color: var(--text); }
+.filezone[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.filezone[aria-disabled="true"]:hover { background: color-mix(in srgb, var(--bg) 60%, var(--surface)); border-color: var(--border-strong); color: var(--muted-ink); }
+.filezone[aria-disabled="true"] .filezone-input { pointer-events: none; }
+/* Aligned to the first line, not to the middle: once the hint wraps to three
+   lines a centred glyph floats down beside the second paragraph and looks like
+   it belongs to it. */
+.filezone > .ic { width: 18px; height: 18px; flex-shrink: 0; margin-top: 1px; }
+.filezone-input {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.filezone-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.filezone-title { font-size: 13px; font-weight: 500; color: var(--text); }
+.filezone-hint { font-size: 12px; color: var(--muted); text-wrap: pretty; }
+/* Keyboard users still reach the hidden input, so the ring has to be drawn on
+   the zone it stands for. */
+.filezone:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.field > label, .field > .field-label { font-size: 12px; font-weight: 500; color: var(--text); }
+.field-error { font-size: 12px; color: var(--bad-ink); }
+
+/* A two-way choice that is worth showing in full: both halves are visible, and
+   the armed one is the only filled thing. A dropdown would hide the alternative
+   behind a click when the alternative is the important word ("Failed"). */
+.seg {
+    display: inline-flex; align-self: flex-start;
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+    background: var(--surface); overflow: hidden;
+}
+.seg-item {
+    height: 34px; padding: 0 14px; border: 0; background: none;
+    font-size: 13px; font-weight: 500; color: var(--muted-ink); cursor: pointer;
+}
+.seg-item:hover:not([aria-pressed="true"]) { background: var(--button-hover); color: var(--text); }
+.seg-item[aria-pressed="true"] { background: var(--primary-action); color: var(--on-primary); }
+.seg-item + .seg-item { border-left: 1px solid var(--border); }
+
+/* A select the app draws itself. The native one opens the operating system's
+   grey menu, which belongs to a different product. */
+.sel { position: relative; }
+.sel-btn {
+    width: 100%; height: 36px; padding: 0 10px;
+    display: flex; align-items: center; gap: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+    font-size: 13px; color: var(--text); cursor: pointer; text-align: left;
+}
+.sel-btn > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sel-btn > .ic { color: var(--muted); }
+.sel-btn[aria-expanded="true"] { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+.sel-pop {
+    position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm);
+    box-shadow: 0 8px 24px rgba(17, 24, 39, .10);
+    padding: 4px; display: none;
+}
+.sel-pop[data-open] { display: block; }
+.sel-opt {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px;
+    padding: 0 8px; border: 0; background: none; border-radius: 6px;
+    font-size: 13px; color: var(--text); text-align: left; cursor: pointer;
+}
+.sel-opt:hover { background: var(--hover); }
+/* The chosen option is BOLD TEXT, not a filled block: one filled block inside a
+   small popover becomes the heaviest thing on the screen. */
+.sel-opt[aria-selected="true"] { font-weight: 600; }
+.sel-opt > .ic { margin-left: auto; color: var(--primary); }
+
+/* --------------------------------------------------------------- date field ---
+ * The field is a text box plus a button, because typing a date two weeks back is
+ * three keystrokes and picking it is nine clicks. The popover is the app's own
+ * grid — the platform calendar reads mm/dd/yyyy in one region and dd/mm/yyyy in
+ * the next, and the value the API wants is neither.
+ *
+ * The popover is a CHILD OF `.sel`, not of `.date-field`: the text box and its
+ * button are wrapped in `.date-field` and the panel sits beside that wrapper.
+ * Positioning therefore belongs to `.sel`, and `opens-up` belongs to `.sel` too —
+ * the old `.date-field.opens-up > .date-pop` selector could never match, which is
+ * why a dialog calendar always opened downward into the action bar. */
+.date-field { position: relative; }
+.date-field > .inp { padding-right: 36px; font-family: var(--mono); }
+.date-open {
+    position: absolute; right: 0; top: 0; width: 34px; height: 36px;
+    display: grid; place-items: center; border: 0; background: none;
+    color: var(--muted-ink); cursor: pointer; border-radius: 0 var(--r-sm) var(--r-sm) 0;
+}
+.date-open:hover:not(:disabled) { background: var(--button-hover); color: var(--text); }
+.date-open > .ic { width: 15px; height: 15px; }
+
+/* Width is fixed and every level fills the same box, so stepping Days -> Months
+   -> Years does not make the panel jump around under the person's cursor. */
+.date-pop {
+    padding: 8px; width: 264px;
+    /* Above `.dialog-actions` (35): the calendar is what the person is using,
+       and the sticky action bar must never paint over the last row of days. */
+    z-index: 45;
+    /* A tall grid inside a short dialog has to be able to scroll to its own
+       edges; eight pixels of air keep the focus ring off the border. */
+    max-height: calc(100vh - 96px); overflow: auto; overscroll-behavior: contain;
+}
+/* Inside a dialog the grid is taller than the space under the field, and a grid
+   cut off at the dialog's edge is unusable — half the month is missing. Opening
+   it upward is what every native picker does in the same spot. */
+.sel.opens-up > .date-pop,
+.sel.opens-up > .sel-pop {
+    top: auto; bottom: calc(100% + 4px);
+}
+.cal-head { display: flex; align-items: center; gap: 4px; margin-bottom: 6px; }
+/* The title is a BUTTON — the way from Days to Months to Years — so it has to
+   look like the caption it replaces rather than like another arrow. */
+.cal-title {
+    flex: 1; min-width: 0; height: 28px; padding: 0 6px;
+    border: 0; background: none; border-radius: 6px;
+    font-size: 13px; font-weight: 600; color: var(--text);
+    cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cal-title:hover { background: var(--hover); }
+.cal-nav {
+    width: 28px; height: 28px; display: grid; place-items: center; flex-shrink: 0;
+    border: 0; background: none; border-radius: 6px; color: var(--muted-ink); cursor: pointer;
+}
+.cal-nav:hover { background: var(--hover); color: var(--text); }
+.cal-nav > .ic { width: 15px; height: 15px; }
+/* Focus must be visible on every keyboard-reachable piece of the calendar: the
+   person driving this with arrows has no mouse to tell them where they are.
+   The grid itself is the focus target (one tab stop, aria-activedescendant names
+   the armed cell), so the ring is drawn around the matrix, not around a cell. */
+.cal-title:focus-visible, .cal-nav:focus-visible,
+.cal-grid:focus-visible {
+    outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 6px;
+}
+
+/* The body is a FIXED height at every level: the six-week day grid is 24 + 6*32
+   = 216px, and the month and year grids are centred inside the same 216px. The
+   popover therefore keeps one size while the person drills Days -> Months ->
+   Years, instead of collapsing and dragging the whole dialog around. */
+.cal-body { height: 216px; display: flex; flex-direction: column; }
+.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); }
+.cal-grid.cols-4 {
+    grid-template-columns: repeat(4, 1fr); gap: 2px;
+    flex: 1; align-content: center;
+}
+.cal-row { display: contents; }
+.cal-week > span {
+    height: 24px; display: grid; place-items: center;
+    font-size: 12px; font-weight: 600; color: var(--muted-ink);
+}
+/* A cell is a gridcell DIV that owns the aria facts, with the real <button>
+   inside it: `button` does not permit role=gridcell, and silently overriding a
+   button's role is how a screen reader loses the "press Enter" hint. The cell is
+   the hit area and the shape; the button fills it and carries the click. */
+.cal-cell {
+    height: 32px; border-radius: 6px;
+    font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text);
+    display: grid;
+}
+.cal-btn {
+    width: 100%; height: 100%; padding: 0;
+    border: 0; border-radius: 6px; background: none;
+    font: inherit; color: inherit; cursor: pointer;
+    display: grid; place-items: center;
+}
+.cal-cell:hover, .cal-cell:focus-within { background: var(--hover); }
+/* The only filled cell in the whole grid: a single day is too small to mark with
+   weight alone among forty-one neighbours. */
+.cal-cell[aria-selected="true"] { background: var(--primary-action); }
+.cal-cell[aria-selected="true"] .cal-btn {
+    color: var(--on-primary); font-weight: 600;
+}
+/* "Today" and "the cell the keyboard is on" are different facts and get
+   different marks: a hairline for the calendar's own day, the accent ring for
+   the one an arrow key moved to. */
+.cal-cell[aria-current="date"] { box-shadow: inset 0 0 0 1px var(--border-strong); }
+.cal-cell[data-active="true"] { box-shadow: 0 0 0 2px var(--primary); }
+.cal-cell[aria-selected="true"][data-active="true"] {
+    box-shadow: 0 0 0 2px var(--primary-ink);
+}
+.cal-day.out .cal-btn { color: var(--muted); }
+/* Month and year cells are words, not digits, so they get a taller cell. Both are
+   centred: twelve of them sit in a 4-wide block, and ragged edges would make the
+   columns look like two unrelated lists. */
+.cal-month, .cal-year {
+    height: 44px; padding: 0 6px; font-size: 13px;
+}
+.cal-month .cal-btn, .cal-year .cal-btn { place-items: center; }
+.cal-year { font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------------------------ pill ---
+ * A status is soft background + dark text: it has to read from across a site
+ * office. The colour never stands alone; the words are always inside. */
+.pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 22px; padding: 0 8px; border-radius: 11px;
+    font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.pill.ok      { background: var(--ok-soft);      color: var(--ok-ink); }
+.pill.warn    { background: var(--warn-soft);    color: var(--warn-ink); }
+.pill.bad     { background: var(--bad-soft);     color: var(--bad-ink); }
+.pill.info    { background: var(--info-soft);    color: var(--info-ink); }
+.pill.neutral { background: var(--neutral-soft); color: var(--neutral); }
+
+/* ----------------------------------------------------------------- shell ---
+ * White sidebar on the grey page: the two surfaces ARE the boundary, so no rule
+ * is drawn between them. Only the page scrolls, inside a fixed shell. */
+.shell { display: flex; height: 100vh; overflow: hidden; }
+/* The page can only scroll on its own if every box between the shell and it is
+   allowed to shrink. The mobile bar lives in this column too, so the column is a
+   flex column and the page takes the rest of the height. */
+.page-shell {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+}
+.page-shell > .page { flex: 1; min-height: 0; overflow-y: auto; }
+
+.sb {
+    width: 232px; flex-shrink: 0;
+    background: var(--surface);
+    display: flex; flex-direction: column;
+}
+.sb-head {
+    height: 56px; flex-shrink: 0; display: flex; align-items: center; gap: 8px;
+    padding: 0 12px 0 16px; border-bottom: 1px solid var(--border);
+}
+.logo {
+    width: 28px; height: 28px; border-radius: var(--r-sm);
+    background: var(--primary); color: var(--on-primary);
+    display: grid; place-items: center;
+    font-weight: 700; font-size: 13px; flex-shrink: 0;
+}
+.brand { font-weight: 600; font-size: 15px; }
+
+/* Which project is open. It belongs to the session, so it is stated once, here,
+   and never offered as a switcher: changing projects means signing out. */
+.sb-proj {
+    margin: 12px 12px 0; padding: 8px 10px;
+    border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border);
+}
+.sb-proj-code { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.sb-proj-name { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+.sb-nav {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 12px 12px 16px;
+    display: flex; flex-direction: column; gap: 4px;
+    scrollbar-width: thin; scrollbar-color: transparent transparent;
+}
+.sb-nav:hover { scrollbar-color: var(--border-strong) transparent; }
+.sb-group { margin-top: 16px; display: flex; flex-direction: column; gap: 4px; }
+.sb-group.first { margin-top: 0; }
+.sb-label {
+    height: 24px; display: flex; align-items: center; padding: 0 10px;
+    font-size: 12px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase;
+    color: var(--muted);
+}
+.sb-nav .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    height: 36px; padding: 0 10px;
+    border: 0; background: none; border-radius: var(--r-sm);
+    color: var(--muted-ink); font-size: 13px; text-align: left; cursor: pointer;
+}
+.sb-nav .nav-item:hover { background: var(--hover); color: var(--text); }
+/* The screen you are on is NEUTRAL, never the accent: the accent is for actions,
+   and where you already are needs no announcement. */
+.sb-nav .nav-item[aria-current="page"] {
+    background: var(--selected); color: var(--text); font-weight: 500;
+}
+.sb-nav .nav-item > .label {
+    min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* How many writes are waiting. It stays visible at every width: a count that
+   disappears is a count nobody sees. */
+.sb-nav .nav-item > .count {
+    flex: 0 0 auto; min-width: 20px; height: 20px; padding: 0 6px;
+    border-radius: 10px; background: var(--warn-soft); color: var(--warn-ink);
+    font-size: 12px; font-weight: 600; line-height: 20px; text-align: center;
+}
+.sb-nav .nav-item.has-blocked > .count { background: var(--bad-soft); color: var(--bad-ink); }
+
+.sb-acc {
+    flex-shrink: 0; padding: 12px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+}
+.av {
+    width: 28px; height: 28px; border-radius: 50%;
+    background: var(--primary-action); color: var(--on-primary);
+    display: grid; place-items: center;
+    font-size: 12px; font-weight: 600; flex-shrink: 0;
+}
+.sb-acc-text { min-width: 0; flex: 1; }
+.sb-acc-name {
+    font-size: 13px; font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sb-acc-role { font-size: 12px; color: var(--muted); }
+/* Sign-out is a DESTRUCTIVE-looking action per the project's own rule (it ends
+   the session and discards the queue), so it is painted as danger, not neutral. */
+.sb-signout {
+    flex-shrink: 0; padding: 0 12px 12px;
+}
+
+/* ------------------------------------------------------------------ page ---
+ * The page frame. Every screen starts with a head: what this is, what it is
+ * about, and the one action worth taking from here. */
+.page { padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 16px; }
+.page-head {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap;
+}
+.page-head h1 { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
+.page-sub { font-size: 13px; color: var(--muted); margin-top: 2px; text-wrap: pretty; }
+.head-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
+
+/* ------------------------------------------------------------------ card ---
+ * A card is a hairline and a surface. No shadow: in-page everything sits on the
+ * same plane, and depth is spent only on things that genuinely float. */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); }
+.card > header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+}
+.card > header h2 { font-size: 15px; font-weight: 600; }
+.card > header .hint { font-size: 12px; color: var(--muted); text-wrap: pretty; }
+.card-body { padding: 16px; }
+.card-body.tight { padding: 8px 0; }
+
+/* ----------------------------------------------------------- stat tiles ---
+ * The figure is the whole tile, so it may be the one oversized thing on the
+ * screen. The status of the figure is a pill, never a coloured number: red is
+ * reserved for a real failure, so "0 failed" stays in ordinary ink. */
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.stat {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); padding: 14px 16px;
+}
+.stat-k { font-size: 12px; color: var(--muted); }
+.stat-v { font-size: 28px; font-weight: 600; letter-spacing: -.02em; line-height: 1.1; margin-top: 6px; }
+.stat-n { font-size: 12px; color: var(--muted); margin-top: 4px; display: flex; align-items: center; gap: 6px; }
+
+/* -------------------------------------------------------------- pipeline ---
+ * The six steps, left to right, with the count that has PASSED each one. The
+ * bar is progress within the step, so two steps can never look alike by accident.
+ */
+.stages { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.stage {
+    padding: 14px 16px; border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px; min-width: 0;
+}
+.stage:last-child { border-right: 0; }
+.stage-k {
+    font-size: 12px; font-weight: 600; letter-spacing: .03em;
+    text-transform: uppercase; color: var(--muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.stage-v { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
+.stage-v small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 3px; }
+.stage-bar { height: 4px; border-radius: 2px; background: var(--neutral-soft); margin-top: 6px; overflow: hidden; }
+.stage-bar > i { display: block; height: 100%; background: var(--primary); border-radius: 2px; }
+.stage-n { font-size: 12px; color: var(--muted); }
+.stage-n.bad { color: var(--bad-ink); }
+
+/* ------------------------------------------------------------------ grid --- */
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
+
+/* -------------------------------------------------------------- list rows ---
+ * Two lines per row: what it is, then what is wrong with it. The age sits on
+ * the right in tabular figures so a column of ages can be scanned, and the row's
+ * action is the only thing that looks pressable. */
+.rows { display: flex; flex-direction: column; }
+.row {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 16px; border-bottom: 1px solid var(--border); min-width: 0;
+    flex-wrap: wrap;
+}
+.row:last-child { border-bottom: 0; }
+.row:hover { background: var(--hover); }
+.row-main { min-width: 0; flex: 1; }
+.row-name {
+    font-size: 13px; font-weight: 500;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* A row whose name is an identifier plus a state: the identifier may truncate,
+   the state may not, so the pill keeps its width and the text gives way. */
+.row-name.with-pill { display: flex; align-items: center; gap: 8px; }
+.row-name.with-pill > .row-id {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.row-name.with-pill > .pill { flex-shrink: 0; }
+.row-meta { font-size: 12px; color: var(--muted-ink); margin-top: 2px; }
+.row-when { font-size: 12px; color: var(--muted); flex-shrink: 0; }
+
+/* ----------------------------------------------------------------- table ---
+ * Registers are read like paper ledgers: dense rows, hairline rules, headers that
+ * stay put while the body scrolls. The first column never scrolls away, because
+ * it is how a row is identified. */
+.tbl-wrap { position: relative; overflow-x: auto; overscroll-behavior-x: contain; }
+.tbl-wrap > .tbl.tbl-wide { min-width: 780px; }
+/* Do not paint a fade over a wide table's last column: that is where each
+   register keeps its Edit button. The scrollbar and the cut cell already say
+   there is more to the right; an overlay used to cover half of the word "Edit". */
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tbl thead th {
+    position: sticky; top: 0; z-index: 1; background: var(--surface);
+    text-align: left; font-size: 12px; font-weight: 600; letter-spacing: .03em;
+    text-transform: uppercase; color: var(--muted);
+    padding: 10px 12px; border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.tbl tbody td {
+    padding: 9px 12px; border-bottom: 1px solid var(--border);
+    vertical-align: middle; white-space: nowrap;
+}
+.tbl tbody tr:hover { background: var(--hover); }
+.tbl tbody tr:last-child td { border-bottom: 0; }
+.tbl thead th:first-child, .tbl tbody td:first-child {
+    position: sticky; left: 0; z-index: 2; background: var(--surface);
+}
+.tbl tbody tr:hover td:first-child { background: var(--hover); }
+.tbl .mono { font-family: var(--mono); font-size: 12px; }
+.tbl .r { text-align: right; }
+.tbl .c { text-align: center; }
+/* The row action is not data: keep its cell at the button's natural width so a
+   long issuer number or title cannot squeeze "Edit" into a clipped sliver. */
+.tbl td.action-cell {
+    width: 1%; padding-left: 20px; text-align: right; white-space: nowrap;
+}
+.tbl td.action-cell .btn { flex-shrink: 0; }
+
+/* The full weld map is wider than any register. Filtering must not depend on a
+   popover escaping overflow-x, so its panel lives outside the scroll viewport. */
+.weld-map-scroll { max-height: calc(100vh - 300px); overflow-y: auto; }
+.weld-map-table th, .weld-map-table td { min-width: 132px; }
+.weld-map-table th:first-child, .weld-map-table td:first-child { min-width: 190px; }
+.weld-map-table .weld-map-head { padding: 6px 8px; }
+.weld-map-head-label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.column-filter {
+    display: inline-flex; align-items: center; justify-content: center;
+    position: relative; width: 24px; height: 24px; margin-left: 4px;
+    padding: 0; border: 1px solid transparent; border-radius: 6px;
+    background: transparent; color: var(--muted); cursor: pointer;
+    vertical-align: middle;
+}
+.column-filter:hover, .column-filter:focus-visible {
+    border-color: var(--border-strong); background: var(--hover); color: var(--text);
+}
+.column-filter.active { border-color: var(--primary); background: var(--primary-soft); color: var(--primary-ink); }
+.column-filter > .ic { width: 14px; height: 14px; }
+.filter-active-dot {
+    position: absolute; top: 2px; right: 2px; width: 5px; height: 5px;
+    border-radius: 50%; background: var(--primary);
+}
+
+/* A column filter is modal over the page: its controls must not leak a click to
+   the table underneath, and long value lists scroll inside the panel. */
+.filter-panel-backdrop { position: fixed; inset: 0; z-index: 44; background: rgba(17, 24, 39, .12); }
+.filter-panel {
+    position: fixed; z-index: 45; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    display: flex; flex-direction: column; width: min(440px, calc(100vw - 32px));
+    max-height: min(640px, calc(100vh - 40px)); overflow: hidden;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); box-shadow: 0 16px 48px rgba(17, 24, 39, .16);
+}
+.filter-panel-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    padding: 16px; border-bottom: 1px solid var(--border);
+}
+.filter-panel-head strong { display: block; font-size: 15px; font-weight: 600; }
+.filter-panel-head span { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+.filter-panel > .filter-search { flex: 0 0 auto; margin: 12px 16px 8px; max-width: none; }
+.filter-range { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px 16px 0; }
+.filter-list-actions { display: flex; gap: 8px; padding: 4px 16px 8px; }
+.filter-values {
+    flex: 1 1 auto; min-height: 120px; overflow-y: auto; overscroll-behavior: contain;
+    padding: 4px 8px 8px; border-top: 1px solid var(--border);
+}
+.filter-value {
+    display: flex; align-items: center; gap: 10px; min-height: 36px;
+    padding: 6px 8px; border-radius: 8px; cursor: pointer; font-size: 13px;
+}
+.filter-value:hover { background: var(--hover); }
+.filter-value input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--primary); }
+.filter-value span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.filter-no-values { padding: 20px 8px; color: var(--muted); font-size: 13px; text-align: center; }
+.filter-panel-actions {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface);
+}
+.filter-panel-actions .result-note { margin-left: 0; }
+.field-error { padding: 0 16px 8px; color: var(--bad-ink); font-size: 12px; }
+
+/* --------------------------------------------------------------- toolbar ---
+ * Filters live on their own line above the register. The search box is the first
+ * control because finding a joint is the commonest thing anyone does here. */
+.filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.search-wrap { position: relative; flex: 1 1 220px; max-width: 300px; min-width: 0; }
+.search-wrap > .ic { position: absolute; left: 9px; top: 10px; color: var(--muted); pointer-events: none; }
+.search-wrap > .inp { padding-left: 32px; }
+.chip {
+    display: inline-flex; align-items: center; height: 32px; padding: 0 11px;
+    border-radius: 16px; border: 1px solid var(--border); background: var(--surface);
+    font-size: 12px; color: var(--muted-ink); cursor: pointer; white-space: nowrap;
+}
+.chip:hover { background: var(--hover); }
+.chip[aria-pressed="true"] {
+    background: var(--selected); border-color: var(--border-strong);
+    color: var(--text); font-weight: 500;
+}
+.result-note { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* ------------------------------------------------------------------ sync ---
+ * A banner states the connection in one sentence and offers the one thing worth
+ * doing about it. It appears only when something is actually different from
+ * "live and caught up". */
+.banner {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+    padding: 8px 12px; border-radius: var(--r-sm);
+    background: var(--warn-soft); color: var(--warn-ink);
+    border: 1px solid #F3E2BC; font-size: 13px;
+}
+.banner .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.banner.blocked { background: var(--bad-soft); color: var(--bad-ink); border-color: #F5C9C9; }
+.banner.blocked .dot { background: var(--bad); }
+.banner > .spacer { flex: 1; }
+
+/* Notifications sit clear of the register and disappear on their own. Rapid
+   operations stack upward; each one owns its ten-second lifetime. */
+.toast-stack {
+    position: fixed; right: 16px; bottom: 16px; z-index: 50;
+    display: flex; flex-direction: column-reverse; align-items: flex-end; gap: 8px;
+    width: min(420px, calc(100vw - 32px)); pointer-events: none;
+}
+.toast {
+    display: flex; align-items: flex-start; gap: 10px; box-sizing: border-box;
+    width: 100%; pointer-events: auto; padding: 12px 12px 12px 14px;
+    border-radius: var(--r-sm); background: var(--surface); color: var(--text);
+    border: 1px solid var(--border-strong); border-left-width: 3px;
+    box-shadow: 0 12px 36px rgba(17, 24, 39, .18);
+    animation: toast-in .3s ease-out;
+}
+.toast > .ic { width: 20px; height: 20px; flex: 0 0 20px; margin-top: 1px; }
+.toast-success { border-left-color: var(--ok); }
+.toast-success > .ic { color: var(--ok); }
+.toast-error { border-left-color: var(--bad); }
+.toast-error > .ic { color: var(--bad); }
+.toast-message {
+    flex: 1; min-width: 0; padding-top: 3px; font-size: 13px; line-height: 1.45;
+    text-wrap: pretty; overflow-wrap: anywhere;
+}
+.toast-dismiss {
+    flex: 0 0 28px; width: 28px; height: 28px;
+    font-size: 20px; line-height: 1;
+}
+@keyframes toast-in {
+    from { opacity: 0; transform: translateY(100%); }
+    to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .toast { animation: none; }
+}
+
+/* ------------------------------------------------------------ empty/error ---
+ * An empty screen carries the fact, the reason and one way out. A refusal is not
+ * a failure: it is the same panel on every screen that can be refused, so a
+ * member missing one permission sees one house style. */
+.empty { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 32px 16px; }
+.empty strong { font-size: 14px; font-weight: 600; }
+.empty p { font-size: 13px; color: var(--muted); text-wrap: pretty; }
+.forbidden {
+    padding: 20px; background: var(--surface);
+    border: 1px solid var(--border); border-left: 3px solid var(--info);
+    border-radius: var(--r-lg); max-width: 640px;
+}
+.forbidden-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+
+/* A loading frame shaped like the rows that are coming. No shimmer: the frame's
+   job is to hold the layout, not to perform. */
+.sk { display: block; height: 10px; border-radius: 6px; background: var(--neutral-soft); }
+
+/* ---------------------------------------------------------------- dialog ---
+ * Only two things float in this app, and both are overlays: this dialog and the
+ * select popover. They are the only elements allowed a shadow. */
+.scrim {
+    position: fixed; inset: 0; z-index: 40;
+    background: rgba(17, 24, 39, .18);
+    display: grid; place-items: center; padding: 24px;
+}
+.dialog {
+    width: min(520px, 100%); max-height: calc(100vh - 48px); overflow-y: auto;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); box-shadow: 0 16px 48px rgba(17, 24, 39, .16);
+}
+.dialog > header {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    padding: 16px; border-bottom: 1px solid var(--border);
+}
+.dialog > header h2 { font-size: 15px; font-weight: 600; }
+.dialog-body { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+/* The actions stay on the last visible row whatever the body does. An open date
+   grid is ~240px of absolutely-positioned box: it belongs to the scroll area, so
+   without this the two buttons a person needs to finish are pushed off the
+   bottom of the dialog and covered by the calendar itself. */
+.dialog-actions {
+    position: sticky; bottom: 0; z-index: 35;
+    display: flex; justify-content: flex-end; gap: 8px;
+    padding: 12px 16px; border-top: 1px solid var(--border);
+    background: var(--surface);
+    border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
+}
+
+/* ------------------------------------------------------------------- sign in ---
+ * The one screen with nothing else on it, so the form may be a size larger than
+ * every other form in the app (budgets.md). */
+.auth {
+    min-height: 100vh; display: grid; place-items: center;
+    padding: 24px; background: var(--bg);
+}
+.auth-card {
+    width: min(400px, 100%);
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--r-lg); padding: 28px;
+}
+.auth-brand { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }
+.auth h1 { font-size: 20px; font-weight: 600; margin-bottom: 4px; }
+.auth-sub { font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+.auth .field { margin-bottom: 14px; }
+.auth .inp, .auth .btn.primary { height: 44px; }
+.auth .error {
+    margin-bottom: 14px; padding: 8px 10px; border-radius: var(--r-sm);
+    background: var(--bad-soft); color: var(--bad-ink); font-size: 13px;
+}
+.restoring-card { text-align: center; }
+.restoring-card .spinner { margin: 0 auto 16px; }
+.spinner {
+    width: 24px; height: 24px; display: block;
+    border: 2px solid var(--border-strong); border-top-color: var(--primary);
+    border-radius: 50%; animation: spin .8s linear infinite;
+}
+@keyframes spin { to { rotate: 1turn; } }
+@media (prefers-reduced-motion: reduce) {
+    .spinner { animation-duration: 1.6s; }
+}
+
+/* The project gate: signed in with no project yet, nothing else is on screen. */
+.gate { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.gate-card {
+    width: min(560px, 100%); background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--r-lg);
+}
+.gate-card > header { padding: 20px 20px 16px; border-bottom: 1px solid var(--border); }
+.gate-card > header h1 { font-size: 18px; font-weight: 600; }
+.gate-list { max-height: 340px; overflow-y: auto; }
+.gate-row {
+    display: flex; align-items: center; gap: 12px; width: 100%;
+    padding: 12px 20px; border: 0; border-bottom: 1px solid var(--border);
+    background: none; text-align: left; cursor: pointer;
+}
+.gate-row:last-child { border-bottom: 0; }
+.gate-row:hover { background: var(--hover); }
+.gate-row[aria-selected="true"] { background: var(--selected); }
+.gate-row-main { min-width: 0; flex: 1; }
+.gate-code { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.gate-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gate-meta { font-size: 12px; color: var(--muted); }
+.gate-card > footer { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+
+/* --------------------------------------------------------------- narrow window ---
+ * Below 1024 the sidebar becomes a slide-in drawer behind a scrim, and a 56px
+ * bar carries the hamburger. This is a desktop app with a minimum window of
+ * 360x480, so "narrow" means a half-screen window, not a phone. */
+.mobile-bar { display: none; }
+.scrim.drawer { display: block; background: rgba(17, 24, 39, .15); }
+.icon-btn {
+    width: 36px; height: 36px; padding: 0; display: inline-grid; place-items: center;
+    border: 1px solid transparent; border-radius: var(--r-sm);
+    background: none; color: var(--muted-ink); cursor: pointer;
+}
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+
+@media (max-width: 1023.98px) {
+    .shell { display: block; height: auto; min-height: 100vh; overflow: visible; }
+    .page-shell > .page { overflow: visible; }
+    .mobile-bar {
+        display: flex; align-items: center; gap: 8px;
+        height: 56px; padding: 0 12px;
+        background: var(--surface); border-bottom: 1px solid var(--border);
+        position: sticky; top: 0; z-index: 20;
+    }
+    .mobile-bar > .muted { margin-left: auto; font-size: 12px; color: var(--muted); }
+    .sb {
+        position: fixed; inset: 0 auto 0 0; width: 264px; z-index: 50;
+        border-right: 1px solid var(--border);
+        box-shadow: 0 16px 40px rgba(17, 24, 39, .18);
+        translate: -100% 0;
+        transition: translate .35s cubic-bezier(.32, .72, 0, 1);
+    }
+    /* `[data-drawer]` would match data-drawer="false" too: the attribute exists
+       either way, and the drawer would be open on every screen forever. */
+    .shell[data-drawer="true"] .sb { translate: 0 0; }
+    .page { padding: 16px; gap: 12px; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stage { border-right: 0; border-bottom: 1px solid var(--border); }
+    .stage:nth-child(odd) { border-right: 1px solid var(--border); }
+    .stage:nth-last-child(-n+2) { border-bottom: 0; }
+    .grid2 { grid-template-columns: minmax(0, 1fr); }
+    .page-head h1 { font-size: 18px; }
+    .result-note { margin-left: 0; flex-basis: 100%; }
+    /* A search box crushed to 40px reads as "Dr": give it the whole row. */
+    .search-wrap { flex-basis: 100%; max-width: none; }
+    /* An identifier may not be truncated to make room for the action: two jobs
+       whose numbers differ in the last four characters would read the same. The
+       action drops to its own line instead. */
+    .row-main { flex-basis: 100%; }
+    .row-name.with-pill > .row-id { overflow: visible; text-overflow: clip; white-space: normal; }
+}
