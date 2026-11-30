@@ -8,8 +8,7 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use wms_contract::{
-    JointProductionDto, JointStage, JointStageStateDto, JointStageStatus, MutationResult,
-    RecordStageRequest,
+    JointProductionDto, JointStage, JointStageStateDto, JointStageStatus, RecordStageRequest,
 };
 
 use crate::db::{PgConnection, PgPool, Row};
@@ -143,7 +142,7 @@ pub async fn record(
     project: &crate::materials::ProjectRef,
     request: &RecordStageRequest,
     user: &crate::auth::CurrentUser,
-) -> ApiResult<MutationResult<JointProductionDto>> {
+) -> ApiResult<crate::materials::MutationBody<JointProductionDto>> {
     let drawing_no = request.weld_map_drawing_no.trim();
     let joint_no = request.joint_no.trim();
     if let Err(errors) = wms_core::validate_identity(drawing_no, joint_no) {
@@ -251,9 +250,8 @@ pub async fn record(
 
     let entity = find_joint(&mut tx, project.id, drawing_no, joint_no).await?;
     tx.commit().await?;
-    Ok(MutationResult {
-        outcome: "Committed".into(),
+    Ok(crate::materials::MutationBody::committed(
         operation_id,
         entity,
-    })
+    ))
 }

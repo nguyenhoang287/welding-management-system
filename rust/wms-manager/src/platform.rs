@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, FILETIME, HANDLE,
@@ -17,11 +18,18 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 use windows_core::{PCWSTR, PWSTR};
-use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, SYNCHRONIZE,
+};
 use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE};
 
 use crate::core::{ServiceCommand, ServiceControlResult, ServiceSnapshot};
 use crate::{Error, Result};
+use wms_core::manager::stats::{CpuSample, cpu_percent, disk_percent};
+
+/// DRIVE_FIXED from winnt.h. Kept as a local constant because the windows-sys
+/// feature set does not re-export the drive-type enum here.
+const DRIVE_FIXED: u32 = 3;
 
 /// Store a manager session blob in Windows Credential Manager. The blob contains
 /// an opaque token, never a password, and is readable only by this Windows user.
@@ -150,8 +158,19 @@ pub struct JobLimits {
     pub active_process_limit: u32,
     pub kill_on_job_close: bool,
 }
+/// A fixed drive as the panel shows it: name, used/total GiB and percent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskInfo {
+    pub name: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MachineHealth {
     pub cpu_percent: Option<f64>,
+    pub disks: Vec<DiskInfo>,
     pub memory_used_bytes: Option<u64>,
     pub memory_total_bytes: Option<u64>,
     pub administrator: bool,
@@ -486,10 +505,93 @@ fn filetime_unix(value: FILETIME) -> i64 {
     (ticks - 11_644_473_600_000_000) / 10_000_000
 }
 
+/// The Windows sampler keeps the previous tick reading between refreshes. The
+/// first call deliberately answers None: .NET does the same and shows no value
+/// until there is a real delta to divide.
+fn cpu_sample() -> Option<f64> {
+    static LAST: OnceLock<Mutex<Option<CpuSample>>> = OnceLock::new();
+    let slot = LAST.get_or_init(|| Mutex::new(None));
+    let (idle, kernel, user) = unsafe {
+        let mut idle = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if windows_sys::Win32::System::Threading::GetSystemTimes(
+            &mut idle as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
+            &mut kernel as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
+            &mut user as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
+        ) == 0
+        {
+            return None;
+        }
+        (
+            ((idle.dwHighDateTime as i64) << 32) | idle.dwLowDateTime as i64,
+            ((kernel.dwHighDateTime as i64) << 32) | kernel.dwLowDateTime as i64,
+            ((user.dwHighDateTime as i64) << 32) | user.dwLowDateTime as i64,
+        )
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let current = CpuSample {
+        idle_ticks: idle,
+        // Windows kernel time INCLUDES idle time. .NET adds kernel + user and
+        // divides the idle delta out at the end; subtracting here would drift.
+        total_ticks: kernel.saturating_add(user),
+        observed_at_ms: now_ms,
+    };
+    let mut previous = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let percent = previous.and_then(|sample| cpu_percent(sample, current));
+    *previous = Some(current);
+    percent
+}
+
+fn fixed_disks() -> Vec<DiskInfo> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut disks = Vec::new();
+    for index in 0..26u32 {
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        let letter = (b'A' + index as u8) as char;
+        let root: Vec<u16> = format!("{letter}:\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            if GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED {
+                continue;
+            }
+            // A volume that is busy, encrypted or being checked is simply one
+            // fewer row; the rest of the dashboard still renders.
+            let mut free_bytes = 0u64;
+            let mut total_bytes = 0u64;
+            if GetDiskFreeSpaceExW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                &mut total_bytes,
+                &mut free_bytes,
+            ) == 0
+            {
+                continue;
+            }
+            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            disks.push(DiskInfo {
+                name: format!("{letter}:"),
+                used_bytes,
+                total_bytes,
+                percent: disk_percent(used_bytes, total_bytes),
+            });
+        }
+    }
+    disks
+}
+
 pub fn machine_health() -> MachineHealth {
     let (memory_used_bytes, memory_total_bytes) = memory();
     MachineHealth {
-        cpu_percent: None,
+        cpu_percent: cpu_sample(),
+        disks: fixed_disks(),
         memory_used_bytes,
         memory_total_bytes,
         administrator: is_administrator(),

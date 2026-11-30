@@ -182,6 +182,8 @@ pub enum ConfigError {
     InvalidHealthTimeout,
     #[error("server log path must be a Windows absolute path")]
     InvalidLogPath,
+    #[error("server extra arguments: {0}")]
+    InvalidExtraArgs(String),
     #[error("PostgreSQL service name is required")]
     InvalidServiceName,
     #[error("PostgreSQL host must be a host name or IPv4 address")]
@@ -202,6 +204,178 @@ pub enum ConfigError {
     InvalidBindAddress,
     #[error("admin port must not be zero")]
     InvalidPort,
+}
+
+/// Windows-style tokenisation for the Settings form. A backslash escapes only
+/// a following quote: on Windows it is a path separator everywhere else, and a
+/// shell-style rule would turn D:\wms\server into D:wmserver.
+fn tokenize_extra_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let chars: Vec<char> = raw.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' && index + 1 < chars.len() && chars[index + 1] == '"' {
+            current.push('"');
+            in_token = true;
+            index += 2;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            in_token = true;
+            index += 1;
+            continue;
+        }
+        if ch.is_whitespace() && !in_quotes {
+            if in_token {
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+            index += 1;
+            continue;
+        }
+        current.push(ch);
+        in_token = true;
+        index += 1;
+    }
+    if in_quotes {
+        return Err(if tokens.is_empty() && !in_token {
+            "Giá trị ExtraArgs chỉ có dấu nháy — không phải tham số.".into()
+        } else {
+            "ExtraArgs có dấu nháy mở mà không đóng — sửa lại cho đủ cặp.".into()
+        });
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+const ALLOWED_VALUE_FLAGS: [&str; 3] = ["--urls", "--environment", "--contentroot"];
+
+/// The .NET panel's WmsServerArguments allow-list. An allow-list is required
+/// here: WMS.Server already has --migrate/--create-admin/--username/--password,
+/// and a block-list would promise that no future flag is dangerous.
+pub fn validate_extra_args_tokens(tokens: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    while index < tokens.len() {
+        let flag = tokens[index].to_ascii_lowercase();
+        let risk = match flag.as_str() {
+            "--create-admin" | "--username" | "--display-name" => {
+                Some("tạo tài khoản administrator")
+            }
+            "--password" => Some("nhận mật khẩu trên dòng lệnh"),
+            "--migrate" => Some("ghi schema database"),
+            _ => None,
+        };
+        if let Some(risk) = risk {
+            return Err(format!(
+                "Tham số '{}' bị chặn: nó {}, và panel không được phép làm việc đó qua ExtraArgs. Dùng đúng lệnh CLI một lần từ terminal nếu thật sự cần.",
+                tokens[index], risk
+            ));
+        }
+        if matches!(flag.as_str(), "-u" | "-p" | "--pass" | "--pwd" | "--login") {
+            return Err(format!(
+                "Tham số '{}' bị chặn: tham số tài khoản/mật khẩu không được phép trong ExtraArgs.",
+                tokens[index]
+            ));
+        }
+        if !ALLOWED_VALUE_FLAGS.contains(&flag.as_str()) {
+            return Err(format!(
+                "Tham số '{}' không nằm trong danh sách cho phép. Chỉ chấp nhận: {}.",
+                tokens[index],
+                ALLOWED_VALUE_FLAGS.join(", ")
+            ));
+        }
+        if index + 1 >= tokens.len() || tokens[index + 1].starts_with("--") {
+            return Err(format!("Tham số '{}' thiếu giá trị.", tokens[index]));
+        }
+        let value = &tokens[index + 1];
+        match flag.as_str() {
+            "--urls" => {
+                for part in value.split(';').filter(|part| !part.trim().is_empty()) {
+                    let part = part.trim();
+                    let valid = part.split_once("://").is_some_and(|(scheme, rest)| {
+                        (scheme.eq_ignore_ascii_case("http")
+                            || scheme.eq_ignore_ascii_case("https"))
+                            && rest.split('/').next().is_some_and(|host| !host.is_empty())
+                    });
+                    if !valid {
+                        return Err(format!(
+                            "Giá trị --urls '{part}' không phải địa chỉ http(s) hợp lệ."
+                        ));
+                    }
+                }
+            }
+            "--environment" => {
+                let bytes = value.as_bytes();
+                let valid = !bytes.is_empty()
+                    && bytes.len() <= 32
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes
+                        .iter()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+                if !valid {
+                    return Err(format!(
+                        "Giá trị --environment '{value}' không hợp lệ (chỉ chữ, số, '-' và '_')."
+                    ));
+                }
+            }
+            "--contentroot" => {
+                if value.trim().is_empty()
+                    || value
+                        .chars()
+                        .any(|ch| matches!(ch, '\r' | '\n' | '\0' | '"'))
+                {
+                    return Err("Giá trị --contentRoot chứa ký tự không hợp lệ.".into());
+                }
+                if !is_absolute_path(std::path::Path::new(value)) {
+                    return Err(
+                        "Giá trị --contentRoot phải là đường dẫn tuyệt đối (đường dẫn tương đối phụ thuộc thư mục làm việc và sẽ trỏ sai chỗ).".into(),
+                    );
+                }
+            }
+            _ => unreachable!("the allow-list above has already narrowed this"),
+        }
+        index += 2;
+    }
+    Ok(())
+}
+
+/// Parse the raw Settings field into argv tokens, refusing anything outside the
+/// allow-list before a process can be launched with it.
+pub fn parse_extra_args(raw: &str) -> Result<Vec<String>, String> {
+    let tokens = tokenize_extra_args(raw)?;
+    validate_extra_args_tokens(&tokens)?;
+    Ok(tokens)
+}
+
+/// Redacted form for logs and audit rows: switch names survive, values never do.
+pub fn describe_extra_args(tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        return "(none)".into();
+    }
+    let mut parts = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        if tokens[index].starts_with("--") {
+            parts.push(tokens[index].clone());
+            if ALLOWED_VALUE_FLAGS.contains(&tokens[index].to_ascii_lowercase().as_str())
+                && index + 1 < tokens.len()
+            {
+                parts.push("<value>".into());
+                index += 1;
+            }
+        } else {
+            parts.push("<value>".into());
+        }
+        index += 1;
+    }
+    parts.join(" ")
 }
 
 /// Validation is independent of the filesystem: a missing binary is a status
@@ -327,6 +501,10 @@ pub fn validate_config(
     if config.security.admin_port == 0 {
         return Err(ConfigError::InvalidPort);
     }
+    // The Settings form is not the only writer of this config: the CLI and a
+    // restored config file can carry extra_args too. Enforce the same allow-list
+    // at the boundary every backend uses before save_config.
+    validate_extra_args_tokens(&config.server.extra_args).map_err(ConfigError::InvalidExtraArgs)?;
     Ok(())
 }
 
@@ -462,5 +640,54 @@ mod tests {
             validate_config(&config, Some(Path::new(r"D:\pgdata-wms"))),
             Err(ConfigError::BackupInsideDataDirectory)
         );
+    }
+
+    #[test]
+    fn extra_args_accept_only_the_three_field_flags_with_quoted_windows_paths() {
+        let tokens = parse_extra_args(
+            "--urls http://127.0.0.1:5233 --environment Development --contentroot \"D:\\wms\\server\"",
+        )
+        .expect("valid field configuration");
+        assert_eq!(
+            tokens,
+            vec![
+                "--urls",
+                "http://127.0.0.1:5233",
+                "--environment",
+                "Development",
+                "--contentroot",
+                r"D:\wms\server",
+            ]
+        );
+        assert_eq!(
+            describe_extra_args(&tokens),
+            "--urls <value> --environment <value> --contentroot <value>"
+        );
+    }
+
+    #[test]
+    fn extra_args_refuse_admin_verbs_unknown_flags_and_missing_values() {
+        for raw in [
+            "--migrate",
+            "--create-admin",
+            "--password secret",
+            "-p secret",
+            "--urls",
+            "--urls --environment Development",
+            "--environment '../Production'",
+            "--contentroot relative\\path",
+            "--contentroot \"D:\\unclosed",
+        ] {
+            assert!(parse_extra_args(raw).is_err(), "must refuse: {raw}");
+        }
+    }
+
+    #[test]
+    fn validate_config_enforces_the_allow_list_for_every_backend() {
+        let mut config = valid();
+        config.server.extra_args = vec!["--create-admin".into(), "--username".into()];
+        let error = validate_config(&config, Some(Path::new(r"D:\pgdata-wms")))
+            .expect_err("backend save must refuse admin verbs");
+        assert!(error.to_string().contains("server extra arguments"));
     }
 }

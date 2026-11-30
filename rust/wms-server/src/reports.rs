@@ -532,7 +532,7 @@ fn qc_data(report: &QcReport) -> wms_file::ReportData {
         .counter("Accept", report.accepted() as i64)
         .failure_counter("Chưa đạt", report.rejected() as i64)
         .counter("Pending", report.pending() as i64)
-        .failure_counter("Lỗi", i64::from(report.defects()))
+        .failure_counter("Số lỗi", i64::from(report.defects()))
         .counter("Mối QC hoàn tất", report.complete_joints() as i64);
     data.notes.period_basis =
         Some("Cơ sở kỳ: ngày kiểm tra; request chưa có kết quả dùng ngày yêu cầu.".to_string());

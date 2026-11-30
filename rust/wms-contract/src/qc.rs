@@ -1,3 +1,4 @@
+use crate::time::{serialize as wire_time, serialize_opt as opt_wire_time};
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -198,6 +199,7 @@ pub struct InspectionDto {
     #[serde(rename = "createdByName")]
     pub created_by_name: Option<String>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -219,6 +221,7 @@ pub struct DefectDto {
     #[serde(rename = "createdByName")]
     pub created_by_name: Option<String>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -254,6 +257,7 @@ pub struct RepairDto {
     #[serde(rename = "createdByName")]
     pub created_by_name: Option<String>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -277,6 +281,7 @@ pub struct HoldDto {
     #[serde(rename = "actorName")]
     pub actor_name: Option<String>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -395,12 +400,14 @@ pub struct JobApprovalDto {
     #[serde(rename = "preparedByName")]
     pub prepared_by_name: Option<String>,
     #[serde(rename = "preparedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub prepared_at: DateTime<Utc>,
     #[serde(rename = "approvedBy")]
     pub approved_by: Option<i64>,
     #[serde(rename = "approvedByName")]
     pub approved_by_name: Option<String>,
     #[serde(rename = "approvedAt")]
+    #[serde(serialize_with = "opt_wire_time")]
     pub approved_at: Option<DateTime<Utc>>,
     #[serde(rename = "decisionNote", skip_serializing_if = "Option::is_none")]
     pub decision_note: Option<String>,

@@ -60,6 +60,10 @@ pub async fn import_certificates(
     result: ParseResult<CertificateImportRow>,
     user: &crate::auth::CurrentUser,
 ) -> ApiResult<Value> {
+    // PeopleService.RequireCompanyPermission(ManagePeople) in .NET: an Operator
+    // may maintain one certificate through a welder, but importing the whole
+    // qualification register is an Admin verb.
+    crate::registers_write::ensure_manage_people(user)?;
     import_failed(&result)?;
     let mut tx = pool.begin().await?;
     let mut created = 0i32;

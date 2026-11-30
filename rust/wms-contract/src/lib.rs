@@ -3,12 +3,14 @@ pub mod client_foundation;
 pub mod field_sets;
 pub mod qc;
 pub mod registers;
+pub mod time;
 pub mod users;
 pub mod workforce;
 
 pub use client_foundation::{ChangeEntry, ChangesResult, MeCapabilities, MeResponse};
 pub use field_sets::{CustomFieldPayload, FieldSetPayload, FieldSetResponse};
 
+use crate::time::{serialize as wire_time, serialize_opt as opt_wire_time};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,8 +37,10 @@ pub struct SessionTokens {
     #[serde(rename = "refreshToken")]
     pub refresh_token: String,
     #[serde(rename = "accessExpiresAt")]
+    #[serde(serialize_with = "wire_time")]
     pub access_expires_at: DateTime<Utc>,
     #[serde(rename = "refreshExpiresAt")]
+    #[serde(serialize_with = "wire_time")]
     pub refresh_expires_at: DateTime<Utc>,
     #[serde(rename = "orgId")]
     pub org_id: i64,
@@ -172,6 +176,7 @@ pub struct JointProductionDto {
     #[serde(rename = "lastActivityDate")]
     pub last_activity_date: Option<NaiveDate>,
     #[serde(rename = "lastRecordedAt")]
+    #[serde(serialize_with = "opt_wire_time")]
     pub last_recorded_at: Option<DateTime<Utc>>,
 }
 
@@ -261,6 +266,7 @@ pub struct ProjectDashboardDto {
     pub location: String,
     pub today: NaiveDate,
     #[serde(rename = "generatedAtUtc")]
+    #[serde(serialize_with = "wire_time")]
     pub generated_at_utc: DateTime<Utc>,
     pub pipeline: DashboardPipelineDto,
     pub alerts: DashboardAlertsDto,
@@ -336,6 +342,7 @@ pub struct ConflictBody {
     #[serde(rename = "changedBy", default, skip_serializing_if = "Option::is_none")]
     pub changed_by: Option<UserRef>,
     #[serde(rename = "changedAt", default, skip_serializing_if = "Option::is_none")]
+    #[serde(serialize_with = "opt_wire_time")]
     pub changed_at: Option<DateTime<Utc>>,
     #[serde(rename = "changedFields", default)]
     pub changed_fields: Vec<String>,
@@ -450,6 +457,7 @@ pub struct WeldMapRowDto {
     pub fabrication_type: String,
     pub extra: Option<Value>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -473,6 +481,7 @@ pub struct WeldMapBatchDto {
     #[serde(rename = "mappingRevision")]
     pub mapping_revision: String,
     #[serde(rename = "importedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub imported_at: DateTime<Utc>,
     #[serde(rename = "createdBy")]
     pub created_by: Option<i64>,
@@ -496,6 +505,7 @@ pub struct QacSourceRowDto {
     pub joint_no: Option<String>,
     pub fields: Value,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 

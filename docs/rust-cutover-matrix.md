@@ -21,16 +21,16 @@ Quy ước:
 | field sets | `Endpoints/FieldSetEndpoints.cs` (`Program.cs:360`) | `field_sets.rs` (GET luôn mount; PUT theo flag `projects`) | route only (chưa nằm `READ_PATHS`) | flag (projects) | read đã mount; write chưa cutover |
 | drawings | `Endpoints/DrawingsEndpoints.cs` (`Program.cs:361`) | `routes.rs:62-65,174-199` | shadow verified | flag (import) | read có thể thay |
 | materials | `Endpoints/MaterialsEndpoints.cs` (`Program.cs:362`) | `routes.rs:58-61,172-186` | shadow verified | flag — **pilot** | read có thể thay; write pilot |
-| weld map + settings | `Endpoints/WeldMapEndpoints.cs`, `WeldMapSettingsEndpoints.cs` (`Program.cs:363-364`) | `routes.rs:40-52,174-199` | shadow verified (rows/batches/settings) | flag (import) | read có thể thay |
-| production joints | `Endpoints/ProductionEndpoints.cs` (`Program.cs:365`), `Features/Production/JointProductionService.cs` | `routes.rs:40-49,200-202` | shadow verified (`joint-production`, `joint-stages:export`) | flag | write cần `JointStageRules` golden |
+| weld map + settings | `Endpoints/WeldMapEndpoints.cs`, `WeldMapSettingsEndpoints.cs` | `routes.rs`, `weldmap.rs::put_settings` | shadow verified (rows/batches/settings) | flag `projects` (PUT + import) | **PUT added**: `materials_write` asserts 403/200/409/validation and `project.weld_map` write; import now reads `weld_map`, không còn `field_sets` |
+| production joints | `Endpoints/ProductionEndpoints.cs` | `routes.rs`, `production.rs` | shadow verified | flag | record trả đủ 7 field `MutationResult` (test `production_write`); `JointStageRules` vẫn là luật dùng chung |
 | QC | `Endpoints/QcEndpoints.cs` (`Program.cs:366`) | `routes.rs:280-320`, `qc.rs` | **shadow live PASS** (inspections + holds); write gate/scope/422 + integration `qc_service` + `wms-qc-smoke` live PASS | flag + module `qc` | read/write smoke đã verify; chưa production cutover |
 | report writers (golden) | `Features/Reports/*` | `wms-file/src/report.rs` | golden XLSX header + PDF margin 30/36 pt + DOCX page/grid/màu theo hằng số .NET | — | chưa byte-level với file do .NET xuất |
-| manager (Members/Roles/Sessions) | `src/WMS.Admin/**` | `wms-manager/ui.rs`, `core/workspace.rs`, `wms-core/manager/access.rs` | parity test: 9 panel permission keys + projection không lộ hash; PostgreSQL workspace round-trip PASS | n/a | UI pages có sẵn; live parity chưa chạy |
+| manager (Members/Roles/Sessions) | `src/WMS.Admin/**` | `wms-manager/ui.rs`, `core/**`, `wms-core/manager/access.rs` | parity test: 9 panel permission keys + projection không lộ hash; PostgreSQL workspace round-trip PASS | n/a | Dashboard gate `dashboard.view`; ExtraArgs allow-list + redaction; audit sign-in `sign-in-failed:*`; vẫn thiếu admin role grants, dashboard stats, machine health, live parity |
 | dashboard | `Endpoints/DashboardEndpoints.cs` (`Program.cs:367`) | `routes.rs:38` | shadow verified (`generatedAtUtc` bị loại khi so) | — | Rust có thể serve |
 | welders | `Endpoints/WeldersEndpoints.cs` (`Program.cs:368`) | `routes.rs:66-78,203-218` | shadow verified (3 path, 2 trang); `welder_detail_contract` PASS (detail/certificates/standing/fence) | flag | read contract đã verify; write chưa cutover |
 | roster export | `Endpoints/RosterExportEndpoints.cs` (`Program.cs:369`) | `register_export::export_welders` (route đã mount) | route only (chưa nằm `READ_PATHS`) | — (GET) | shape đã port theo `ExcelWriter.WriteRoster`; chưa shadow verified |
-| certificates | `Endpoints/CertificatesEndpoints.cs` (`Program.cs:370`) | `routes.rs:79-88,203-247` | shadow verified | flag | read có thể thay |
-| workforce | `Endpoints/WorkforceEndpoints.cs` (`Program.cs:371`) | `routes.rs:89-100,219-240`, `workforce.rs` | **shadow live PASS** (5 read biến thể; readiness đã sửa về 3 nhãn .NET); `workforce_contract` PASS gồm CRUD/overlap/version/audit | flag | read/write contract đã verify; chưa production cutover |
+| certificates | `Endpoints/CertificatesEndpoints.cs` | `routes.rs`, `certificate_import.rs` | shadow verified | flag | import đã có gate `ManagePeople` như .NET |
+| workforce | `Endpoints/WorkforceEndpoints.cs` | `routes.rs`, `workforce.rs` | **shadow live PASS**; `workforce_contract` PASS gồm CRUD/overlap/version/audit | flag | body/path lệch giờ trả 400 `validation_failed` như .NET; chưa production cutover |
 | tasks | `Endpoints/TasksEndpoints.cs` (`Program.cs:372`) | `routes.rs:101-104,206-215`, `tasks.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
 | attachments | `Endpoints/AttachmentsEndpoints.cs` (`Program.cs:373`) | `routes.rs:105-108,216-218`, `attachments.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
 | notifications | `Endpoints/NotificationsEndpoints.cs` (`Program.cs:374`) | `routes.rs:103-106,205`, `notifications.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
@@ -62,3 +62,47 @@ QC có test gate riêng, nhưng chưa mở quyền ghi production.
   byte-level PDF/DOCX so với file .NET xuất.
 - Hành động kế tiếp: giữ .NET làm production write owner; chuẩn bị soak/rollback và
   cutover từng slice, chưa xoá C# cho tới khi traffic production đã chuyển sang Rust.
+
+## Cập nhật parity 30/11/2026 (đợt 2)
+
+- Đã đóng gap write cuối của bảng: PUT /api/v1/projects/{code}/weld-map-settings (version 409, project.weld_map, gate project.edit, validation columns[i]) và nguồn settings của weld-map import. Bằng chứng: cargo test -p wms-server --test materials_write với WMS_TEST_CONNECTION.
+- POST /certificates:import giờ chặn Operator bằng ManagePeople; mọi import POST từ chối file rỗng bằng cùng field/message .NET (QC dùng "Attach the QC workbook.").
+- Record joint-production trả đủ 7 field MutationResult; workforce body/path mismatch trả 400 validation_failed; assertion test được cập nhật theo .NET.
+- Report: header XLSX production khớp row 1-5 (có Ngày xuất, drawing A5 / stage B5, hết panic stage-only); counter QC theo từng format (XLSX "Lỗi", PDF/DOCX "Số lỗi") và bỏ counter line nhân đôi. Chưa có byte-level diff với file .NET xuất.
+- Manager: dashboard.view được dùng đúng; ExtraArgs chỉ cho --urls/--environment/--contentroot (giá trị đỏ trong UI/audit); failed sign-in ghi prefix sign-in-failed:* trên cả hai backend. Các gap lớn (admin role grants, dashboard stats/14-day series, machine health, setup wizard, service mode) vẫn mở — xem plan Phase 4.
+
+## Wire parity: UTC fractional zeroes (đợt 2)
+
+Shadow ban đầu lệch 1/30 path (QC inspections) chỉ vì timestamp: .NET ghi
+`06:02:55.08338Z`, Rust ghi `06:02:55.083380Z` — cùng instant, khác bytes.
+Đã thêm `wms-contract::time` (dùng chung với serializer có sẵn của users/workforce)
+và áp cho các field `DateTime<Utc>` trên wire DTO. Chạy lại `wms-shadow-smoke`
+trên .NET 5232 ↔ Rust 5234 cùng DB: **TOTAL 0 / 30**. Cross-auth, idempotency và
+QC smoke cũng PASS sau khi rebuild.
+
+## Đợt 3 — auth split-brain & P4-S5 (30/11/2026)
+
+Auth (P2-S6a/S6b, partial): Rust giờ ghi audit sign-in, sign-in-failed:*, sign-out với đủ cột diff_json='{}'/actor (trước đó INSERT thiếu diff_json nên mọi lần thất bại bị nuốt); countdown lockout dùng ceil như .NET; refresh giữ device_label và xét revoked trước expired; reuse có tracing::warn. .NET được thêm SessionRepository.TouchLastUsed gọi từ ResolveAsync + guard is_active/org — hai host giờ cùng đẩy last_used_at trên một dòng chia sẻ. Bằng chứng: users_contract (assert 1 audit row, diff '{}', unknown name không có row), auth::tests (ceil), dotnet test AccountServiceTests 29/29 PASS. Chưa xử lý: self-guard (Rust chặt hơn .NET — cần chốt làm chuẩn), rehash-on-sign-in, đồng nhất cột updated_by. Shadow vẫn normalize lastUsedAt vì hai host ghi ở hai thời điểm khác nhau trong cùng một request.
+
+Manager P4-S5 (partial): thêm pure rules zero_fill (oldest-first như StatsRepository.Daily), cpu_percent (>200 ms, clamp 0..100), gib, disk_percent trong wms-core. platform::machine_health giờ gọi GetSystemTimes (hai mẫu) và liệt kê ổ cứng DRIVE_FIXED qua GetDiskFreeSpaceExW; UI dashboard hiển thị CPU/RAM/ổ đầu tiên sau 2 mẫu cách 300 ms. Chưa có 10 counter SQL + 3 biểu đồ 14 ngày + bảng active projects từ StatsRepository.
+
+Manager P4-S4 (rules only): thêm grants_changed và can_grant_superadmin vào wms-core với vector test. Backend CRUD grant, CLI và UI vẫn chưa làm.
+
+Gate đợt 3→7: fmt/check/clippy PASS; cargo test --workspace 564 PASS / 0 fail (manager 49); live smoke 30/30 + cross-auth/idempotency/QC PASS trên binary server cuối. Chưa cutover production / archive C#.
+
+## Đợt 4 — fresh permission fence (30/11/2026)
+
+Backend panel giờ re-read cờ SuperAdmin và union grant keys từ CSDL trên MỖI request (verify_session_live trong core/postgres.rs và core/sqlite.rs), thay vì tin cờ trong session struct. Đây là phần P4-S4 quan trọng nhất: một lần thu quyền có hiệu lực ngay cả khi UI signal perms cũ. Vẫn chưa có grant CRUD/CLI/UI, nên chưa thể tạo admin phi-SuperAdmin từ Rust.
+
+## Đợt 5 — panel grant CRUD (30/11/2026)
+
+P4-S4 giờ có backend + CLI + UI: AdminDb.admin_roles/admin_grants/set_admin_grants trên cả SQLite và PostgreSQL; SQL thay thế role/direct trong MỘT transaction, lọc key qua catalogue 11 của wms-core, ghi audit admin.update detail dạng JSON object (PostgreSQL dùng $4::jsonb, không phải to_jsonb), và revoke session target với reason 'Revoked'. CLI: wms-manager admins roles|grants|set-grants. UI: nút "Grants…" mở dialog checkbox role + panel permission (nhãn tiếng Việt), lưu qua handler dùng chung. Test SQLite: admin_grants_replace_roles_and_direct_keys_and_revoke_sessions PASS (unknown key bị bỏ, token cũ chết, token mới thấy grant qua fresh fence).
+
+## Đợt 6 — dashboard stats backend (30/11/2026)
+
+P4-S5 giờ có AdminDb::stats trên CẢ HAI backend: 10 counter tách biệt (mỗi bảng lỗi chỉ làm một card unavailable), 3 chuỗi 14 ngày zero-filled oldest-first qua wms_core::zero_fill (anchor ngày LOCAL), active projects, recent failed sign-ins (loc "sign-in-failed:%"). PostgreSQL dùng SQL của StatsRepository; SQLite rollback báo rõ bảng nào thiếu thay vì trả số 0 giả. UI dashboard đã có 4 counter + tổng 3 chuỗi + danh sách unavailable. Chưa có biểu đồ SVG/active-project table đầy đủ như .NET TrendChart.
+
+## Đợt 7 — audit paging & rehash (30/11/2026)
+
+- Panel audit: AdminDb.admin_audit_page(actor_id, q, page, size) trên cả hai backend, lọc actor/action/target/actor_name, trả total/page_count; UI có ô tìm + nút Trước/Sau. Test SQLite admin_audit_page_filters_and_pages_with_count PASS.
+- Rehash-on-sign-in: Rust API và .NET API cùng nâng hash PBKDF2 cũ lên DEFAULT_ITERATIONS trong MỘT UPDATE với việc xoá lockout; Rust cũng ghi updated_at như UserRepository.RecordSuccessfulSignIn. dotnet build WMS.Server 0 warning/0 error; test users_contract đang chạy lại.

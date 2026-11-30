@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
 
 /// JSON input whose extractor failures use the API's refusal envelope.
 pub struct ApiJson<T>(pub T);
@@ -193,6 +193,25 @@ pub async fn not_found() -> Response {
 pub struct ApiUpload {
     pub file_name: String,
     pub content: Vec<u8>,
+}
+
+impl ApiUpload {
+    /// The .NET import endpoints refuse an empty upload before the parser sees
+    /// it, with a per-endpoint field message and (except QC) a userMessage.
+    pub fn require_nonempty(
+        &self,
+        field_message: &str,
+        user_message: Option<&str>,
+    ) -> ApiResult<()> {
+        if self.content.is_empty() {
+            let mut error = ApiError::invalid("file", field_message);
+            if let Some(message) = user_message {
+                error.message = message.into();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for ApiUpload {

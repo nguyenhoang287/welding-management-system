@@ -74,6 +74,30 @@ pub fn should_lock(failed_attempts: u32) -> bool {
     failed_attempts >= MAX_FAILED_ATTEMPTS
 }
 
+/// A grant change is an access change: every session of that admin must be
+/// revoked so a token minted under the old grant set cannot keep using it.
+/// Mirrors AdminUsersService.SameSet + accessChanged in the panel.
+pub fn grants_changed(
+    disabling: bool,
+    dropping_super: bool,
+    previous_roles: &std::collections::BTreeSet<i64>,
+    next_roles: &std::collections::BTreeSet<i64>,
+    previous_direct: &std::collections::BTreeSet<String>,
+    next_direct: &std::collections::BTreeSet<String>,
+) -> bool {
+    disabling || dropping_super || previous_roles != next_roles || previous_direct != next_direct
+}
+
+/// Only a SuperAdmin may mint another SuperAdmin. Dropping the flag is covered
+/// by can_drop_superadmin and the last-active guard, not by this decision.
+pub fn can_grant_superadmin(
+    actor_is_superadmin: bool,
+    target_is_superadmin: bool,
+    next_is_superadmin: bool,
+) -> bool {
+    next_is_superadmin && !target_is_superadmin && actor_is_superadmin
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +185,37 @@ mod tests {
         assert!(!should_lock(4));
         assert!(should_lock(5));
         assert_eq!(LOCKOUT_SECONDS, 15 * 60);
+    }
+    #[test]
+    fn grant_changes_revoke_sessions_but_reordering_does_not() {
+        use std::collections::BTreeSet;
+        let roles: BTreeSet<i64> = [2, 1].into_iter().collect();
+        let direct: BTreeSet<String> = ["servers.view".into()].into_iter().collect();
+        assert!(!grants_changed(
+            false, false, &roles, &roles, &direct, &direct
+        ));
+        let more_roles: BTreeSet<i64> = [1, 2, 3].into_iter().collect();
+        assert!(grants_changed(
+            false,
+            false,
+            &roles,
+            &more_roles,
+            &direct,
+            &direct
+        ));
+        assert!(grants_changed(
+            true, false, &roles, &roles, &direct, &direct
+        ));
+        assert!(grants_changed(
+            false, true, &roles, &roles, &direct, &direct
+        ));
+    }
+
+    #[test]
+    fn only_a_superadmin_mints_another_superadmin() {
+        assert!(can_grant_superadmin(true, false, true));
+        assert!(!can_grant_superadmin(false, false, true));
+        assert!(!can_grant_superadmin(true, true, true));
+        assert!(!can_grant_superadmin(true, false, false));
     }
 }

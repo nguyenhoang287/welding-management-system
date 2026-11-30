@@ -30,7 +30,7 @@ async fn main() {
     let username = std::env::var("WMS_USERNAME").unwrap_or_else(|_| "admin".into());
     let password = std::env::var("WMS_PASSWORD")
         .expect("set WMS_PASSWORD to an authorized test account password");
-    let project = std::env::var("WMS_PROJECT").unwrap_or_else(|_| "SAMPLE-20261108".into());
+    let project = std::env::var("WMS_PROJECT").unwrap_or_else(|_| "SAMPLE-20261130".into());
 
     let api = WmsApi::new(&base).expect("valid API URL");
     api.sign_in(&SignInRequest {

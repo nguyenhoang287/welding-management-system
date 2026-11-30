@@ -5,6 +5,7 @@
 //! either reimplements authorization or hides actions the user is allowed to
 //! take. `MeResponse` keeps the server's answer intact.</para>
 
+use crate::time::serialize as wire_time;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +59,7 @@ pub struct ChangeEntry {
     #[serde(rename = "projectCode")]
     pub project_code: Option<String>,
     #[serde(rename = "updatedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub updated_at: DateTime<Utc>,
     pub deleted: bool,
 }
@@ -67,6 +69,7 @@ pub struct ChangeEntry {
 pub struct ChangesResult {
     pub changes: Vec<ChangeEntry>,
     #[serde(rename = "serverTime")]
+    #[serde(serialize_with = "wire_time")]
     pub server_time: DateTime<Utc>,
     #[serde(rename = "hasMore")]
     pub has_more: bool,

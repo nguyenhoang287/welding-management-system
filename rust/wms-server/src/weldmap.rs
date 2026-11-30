@@ -323,3 +323,105 @@ pub async fn settings(pool: &PgPool, project_id: i64) -> ApiResult<serde_json::V
         "settings": effective,
     }))
 }
+
+/// Per-project Weld Map column configuration is project configuration: the write
+/// races a project name edit on the same version column and must answer the same
+/// 409. It lives in project.weld_map, never in field_sets - the import reads that
+/// column, and replacing the other entity block would hide the change from every
+/// reader of these settings.
+pub async fn put_settings(
+    pool: &PgPool,
+    project_id: i64,
+    org_id: i64,
+    settings: &wms_contract::WeldMapSettings,
+    expected_version: i32,
+    user_id: i64,
+) -> ApiResult<serde_json::Value> {
+    let errors = wms_core::project_control::validate(settings);
+    if !errors.is_empty() {
+        let fields = errors
+            .into_iter()
+            .enumerate()
+            .map(|(index, message)| (format!("columns[{index}]"), message))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut error = ApiError::validation(fields);
+        error.message = "The column configuration has problems.".into();
+        return Err(error);
+    }
+    let json = serde_json::to_value(settings).map_err(|error| {
+        ApiError::new_internal(format!("cannot store Weld Map settings: {error}"))
+    })?;
+    let written = crate::db::query(
+        "UPDATE project
+         SET weld_map = $1::jsonb,
+             updated_at = now(),
+             updated_by = COALESCE($2, updated_by),
+             version = version + 1
+         WHERE id = $3 AND org_id = $4 AND version = $5 AND deleted_at IS NULL
+         RETURNING version",
+    )
+    .bind(&json)
+    .bind(user_id)
+    .bind(project_id)
+    .bind(org_id)
+    .bind(expected_version)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(written) = written else {
+        let fresh = crate::db::query(
+            "SELECT version, updated_by, updated_at, code, name
+             FROM project WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(project_id)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such project."))?;
+        let current_version: i32 = fresh.get("version");
+        let changed_by_id = fresh.get::<Option<i64>, _>("updated_by");
+        let changed_by = match changed_by_id {
+            Some(id) => crate::db::query("SELECT id, display_name FROM app_user WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?
+                .map(|row| wms_contract::UserRef {
+                    user_id: row.get("id"),
+                    display_name: row.get("display_name"),
+                }),
+            None => None,
+        };
+        let who = changed_by
+            .as_ref()
+            .map(|user| user.display_name.clone())
+            .unwrap_or_else(|| "somebody else".into());
+        let body = wms_contract::ConflictBody {
+            resource: "project".into(),
+            id: project_id,
+            expected_version,
+            current_version,
+            changed_by,
+            changed_at: fresh.get("updated_at"),
+            changed_fields: vec![],
+            current: Some(serde_json::json!({
+                "code": fresh.get::<String, _>("code"),
+                "version": current_version,
+            })),
+        };
+        return Err(ApiError::conflict(
+            format!("This project was changed by {who} while you were editing it."),
+            body,
+        ));
+    };
+
+    let row = crate::db::query("SELECT weld_map, version FROM project WHERE id = $1")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
+    let stored: Option<serde_json::Value> = row.get("weld_map");
+    let parsed = wms_core::project_control::parse_stored(stored.as_ref());
+    Ok(serde_json::json!({
+        "version": written.get::<i32, _>("version"),
+        "settings": wms_core::project_control::effective_settings(parsed.as_ref()),
+    }))
+}

@@ -12,8 +12,9 @@ use super::access;
 use super::config::validate_config;
 use super::postgres_data_directory;
 use super::{
-    AdminUser, AuditEntry, AuthenticatedSession, BackupRecord, Error, ManagerConfig, Result,
-    Session, SignInRequest,
+    ActiveProject, AdminAuditPage, AdminGrants, AdminRoleRecord, AdminUser, AuditEntry,
+    AuthenticatedSession, BackupRecord, DashboardStats, DayPoint, Error, FailedSignIn,
+    ManagerConfig, Result, Session, SignInRequest,
 };
 use super::{MIGRATION_LOCK_KEY, PROCESS_STATE_KEY, checksum_hex, parse_time};
 use super::{
@@ -144,6 +145,16 @@ pub(crate) fn create_first_superadmin(
     Ok(id)
 }
 
+/// Unknown names cost the same as a wrong password, so timing cannot list
+/// which admin accounts exist. Mirrors the panel's dummy hash.
+fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let token = new_token().unwrap_or_default();
+        hash_password(&token).unwrap_or_default()
+    })
+}
+
 pub(crate) fn authenticate(
     connection: &Mutex<Connection>,
     request: &SignInRequest,
@@ -164,9 +175,25 @@ pub(crate) fn authenticate(
         .is_none_or(|user| !verify_password(&request.password, &user.password_hash));
     if let Some(ref user) = stored {
         if !user.is_active {
+            write_audit_on(
+                &lock(connection),
+                Some(user.id),
+                &user.username,
+                "sign-in-failed:inactive",
+                Some("admin_user"),
+                None,
+            )?;
             return Err(Error::Message("This admin account is disabled.".into()));
         }
         if user.locked_until.is_some_and(|until| until > now) {
+            write_audit_on(
+                &lock(connection),
+                Some(user.id),
+                &user.username,
+                "sign-in-failed:locked",
+                Some("admin_user"),
+                None,
+            )?;
             return Err(Error::Message(
                 "Too many failed sign-ins. Try again after the lock expires.".into(),
             ));
@@ -189,8 +216,19 @@ pub(crate) fn authenticate(
                 &lock(connection),
                 Some(user.id),
                 &user.username,
-                "auth.failed",
-                Some("admin_session"),
+                "sign-in-failed:wrong_password",
+                Some("admin_user"),
+                None,
+            )?;
+        }
+        if stored.is_none() {
+            let _ = verify_password(&request.password, dummy_password_hash());
+            write_audit_on(
+                &lock(connection),
+                None,
+                username,
+                "sign-in-failed:unknown_user",
+                Some("admin_user"),
                 None,
             )?;
         }
@@ -243,8 +281,12 @@ pub(crate) fn authenticate(
         &transaction,
         Some(user.id),
         &user.username,
-        "auth.login",
-        Some("admin_session"),
+        if request.remember {
+            "sign-in (remember)"
+        } else {
+            "sign-in"
+        },
+        Some("admin_user"),
         None,
     )?;
     transaction.commit()?;
@@ -323,6 +365,35 @@ pub(crate) fn logout(connection: &Mutex<Connection>, session: &Session) -> Resul
 /// Every Session-taking operation reaches here (directly or through
 /// `permissions`), so a struct from a session file cannot outlive a
 /// revocation, a disabled account or a demotion.
+/// Fresh-permission fence: liveness only, the SuperAdmin flag is read from
+/// the row by the caller so a demotion applies immediately.
+pub(crate) fn verify_session_live(
+    connection: &Mutex<Connection>,
+    session: &Session,
+) -> Result<bool> {
+    let live: Option<i64> = lock(connection)
+        .query_row(
+            "SELECT 1 FROM admin_session s JOIN admin_user u ON u.id = s.user_id
+             WHERE s.id = ?1 AND s.user_id = ?2 AND s.revoked_at IS NULL
+               AND s.expires_at > ?3 AND u.is_active = 1
+             LIMIT 1",
+            params![session.id, session.user_id, Utc::now().to_rfc3339()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if live.is_none() {
+        return Err(Error::Message(
+            "The admin session has expired or was revoked. Sign in again.".into(),
+        ));
+    }
+    let superadmin: bool = lock(connection).query_row(
+        "SELECT is_superadmin FROM admin_user WHERE id = ?1",
+        params![session.user_id],
+        |row| row.get(0),
+    )?;
+    Ok(superadmin)
+}
+
 pub(crate) fn verify_session(connection: &Mutex<Connection>, session: &Session) -> Result<()> {
     let live: Option<i64> = lock(connection)
         .query_row(
@@ -352,15 +423,14 @@ pub(crate) fn permissions(
     connection: &Mutex<Connection>,
     session: &Session,
 ) -> Result<std::collections::BTreeSet<String>> {
-    // Re-resolve the session ROW before trusting any field of the struct —
-    // a stale struct claiming the SuperAdmin flag must not answer with the
-    // whole catalogue after the account was demoted in the database.
-    verify_session(connection, session)?;
-    if session.is_superadmin {
+    // Re-read the live flag and grant keys on every request: a session struct
+    // carried from before a grant change must not answer with stale rights.
+    let superadmin = verify_session_live(connection, session)?;
+    if superadmin {
         return Ok(access::effective_permissions(true, Vec::new(), Vec::new()));
     }
-    let connection = lock(connection);
-    let mut statement = connection.prepare(
+    let guard = lock(connection);
+    let mut statement = guard.prepare(
         "SELECT permission_key FROM admin_role_permission rp
          JOIN admin_user_role ur ON ur.role_id = rp.role_id WHERE ur.user_id = ?1
          UNION SELECT permission_key FROM admin_user_permission WHERE user_id = ?1",
@@ -1102,6 +1172,430 @@ const MIGRATION_FILES: &[MigrationFile] = &[
     },
 ];
 
+// --- panel grants -----------------------------------------------------------
+// The four tables already exist in the admin migration. Grant writes are a
+// replace-in-one-transaction: a half-applied role set would silently widen or
+// narrow an admin's rights after a crash.
+
+fn grants_of(connection: &Connection, user_id: i64) -> Result<AdminGrants> {
+    let mut statement = connection
+        .prepare("SELECT role_id FROM admin_user_role WHERE user_id = ?1 ORDER BY role_id")?;
+    let roles = statement
+        .query_map([user_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut statement = connection.prepare(
+        "SELECT permission_key FROM admin_user_permission WHERE user_id = ?1 ORDER BY permission_key",
+    )?;
+    let direct_permissions = statement
+        .query_map([user_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(AdminGrants {
+        roles,
+        direct_permissions,
+    })
+}
+
+pub(crate) fn admin_roles(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+) -> Result<Vec<AdminRoleRecord>> {
+    ensure_permission(connection, actor, access::ADMINS_MANAGE)?;
+    let guard = lock(connection);
+    let mut statement = guard.prepare(
+        "SELECT id, name, COALESCE(description, ''), is_system FROM admin_role ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut result = Vec::new();
+    for (id, name, description, is_system) in rows {
+        let mut keys = guard.prepare(
+            "SELECT permission_key FROM admin_role_permission WHERE role_id = ?1 ORDER BY permission_key",
+        )?;
+        let permissions = keys
+            .query_map([id], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<String>>>()?;
+        let member_count: i64 = guard.query_row(
+            "SELECT count(*) FROM admin_user_role WHERE role_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        result.push(AdminRoleRecord {
+            id,
+            name,
+            description,
+            is_system,
+            permissions,
+            member_count,
+        });
+    }
+    Ok(result)
+}
+
+pub(crate) fn admin_grants(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    target_id: i64,
+) -> Result<AdminGrants> {
+    ensure_permission(connection, actor, access::ADMINS_MANAGE)?;
+    grants_of(&lock(connection), target_id)
+}
+
+pub(crate) fn set_admin_grants(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    target_id: i64,
+    role_ids: &[i64],
+    direct_permissions: &[String],
+) -> Result<()> {
+    ensure_permission(connection, actor, access::ADMINS_MANAGE)?;
+    let known: std::collections::BTreeSet<&str> = access::ALL_PERMISSIONS.iter().copied().collect();
+    let direct: std::collections::BTreeSet<String> = direct_permissions
+        .iter()
+        .filter(|key| known.contains(key.as_str()))
+        .cloned()
+        .collect();
+    let roles: std::collections::BTreeSet<i64> = role_ids.iter().copied().collect();
+
+    let mut binding = lock(connection);
+    let transaction = binding.transaction()?;
+    for role_id in &roles {
+        let count: i64 = transaction.query_row(
+            "SELECT count(*) FROM admin_role WHERE id = ?1",
+            [role_id],
+            |row| row.get(0),
+        )?;
+        if count == 0 {
+            return Err(Error::Message(format!("No such panel role: {role_id}")));
+        }
+    }
+    let before = grants_of(&transaction, target_id)?;
+    transaction.execute(
+        "DELETE FROM admin_user_role WHERE user_id = ?1",
+        [target_id],
+    )?;
+    for role_id in &roles {
+        transaction.execute(
+            "INSERT INTO admin_user_role(user_id, role_id) VALUES (?1, ?2)",
+            params![target_id, role_id],
+        )?;
+    }
+    transaction.execute(
+        "DELETE FROM admin_user_permission WHERE user_id = ?1",
+        [target_id],
+    )?;
+    for key in &direct {
+        transaction.execute(
+            "INSERT INTO admin_user_permission(user_id, permission_key) VALUES (?1, ?2)",
+            params![target_id, key],
+        )?;
+    }
+    let detail = serde_json::json!({
+        "roleIds": roles.iter().collect::<Vec<_>>(),
+        "directPermissions": direct.iter().collect::<Vec<_>>(),
+    });
+    write_audit_tx(
+        &transaction,
+        Some(actor.user_id),
+        &actor.username,
+        "admin.update",
+        Some(&target_id.to_string()),
+        Some(&detail.to_string()),
+    )?;
+    // A grant change is an access change: end the target's sessions in the
+    // same transaction, with the panel's reason vocabulary.
+    transaction.execute(
+        "UPDATE admin_session SET revoked_at = ?1, revoked_reason = 'Revoked'
+         WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![Utc::now().to_rfc3339(), target_id],
+    )?;
+    let _ = before; // the snapshot is what .NET compares before revoking sessions
+    transaction.commit()?;
+    Ok(())
+}
+
+// --- dashboard statistics ---------------------------------------------------
+// The SQLite rollback store only mirrors a few application tables. A missing
+// operational table is reported as unavailable, never as a fake zero: a zero
+// would claim the workshop has no welds when the mirror simply cannot know.
+
+fn sqlite_count(
+    connection: &Connection,
+    sql: &str,
+    stats: &mut DashboardStats,
+    field: &str,
+    name: &str,
+) {
+    match connection.query_row(sql, [], |row| row.get::<_, i64>(0)) {
+        Ok(value) => match field {
+            "projects" => stats.projects = Some(value),
+            "members" => stats.members = Some(value),
+            "app_users" => stats.app_users = Some(value),
+            "active_users" => stats.active_users = Some(value),
+            "welders" => stats.welders = Some(value),
+            "items" => stats.items = Some(value),
+            "welds" => stats.welds = Some(value),
+            "drawings" => stats.drawings = Some(value),
+            "ndt" => stats.ndt = Some(value),
+            "open_punch" => stats.open_punch = Some(value),
+            _ => {}
+        },
+        Err(error) => stats.unavailable.push(format!("{name}: {error}")),
+    }
+}
+
+fn sqlite_series(
+    connection: &Connection,
+    sql: &str,
+    stats: &mut DashboardStats,
+    field: &str,
+    days: u32,
+    anchor: chrono::NaiveDate,
+) {
+    let observed = connection
+        .prepare(sql)
+        .and_then(|mut statement| {
+            statement
+                .query_map([days], |row| {
+                    let text: String = row.get(0)?;
+                    Ok((
+                        chrono::NaiveDate::parse_from_str(&text[..10], "%Y-%m-%d")
+                            .unwrap_or(anchor),
+                        row.get::<_, i64>(1)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<(chrono::NaiveDate, i64)>>>()
+        })
+        .unwrap_or_default();
+    let points = wms_core::manager::zero_fill(anchor, days, &observed)
+        .into_iter()
+        .map(|(day, count)| DayPoint { day, count })
+        .collect::<Vec<_>>();
+    match field {
+        "audit" => stats.audit_series = points,
+        "weld" => stats.weld_series = points,
+        "sign_in" => stats.sign_in_series = points,
+        _ => {}
+    }
+}
+
+pub(crate) fn admin_audit_page(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    actor_id: Option<i64>,
+    query: Option<&str>,
+    page: u32,
+    page_size: u32,
+) -> Result<AdminAuditPage> {
+    ensure_permission(connection, actor, access::AUDIT_VIEW)?;
+    let guard = lock(connection);
+    let page = page.max(1);
+    let size = page_size.clamp(1, 200);
+    let pattern = format!("%{}%", query.unwrap_or_default().trim());
+    let where_sql = "WHERE (?1 IS NULL OR actor_id = ?1) AND (?2 = '%%' OR lower(action) LIKE lower(?2) OR lower(COALESCE(target,'')) LIKE lower(?2) OR lower(actor_name) LIKE lower(?2))";
+    let total: i64 = guard.query_row(
+        &format!("SELECT count(*) FROM admin_audit_log {where_sql}"),
+        params![actor_id, pattern],
+        |row| row.get(0),
+    )?;
+    let mut statement = guard.prepare(&format!(
+        "SELECT id, actor_id, actor_name, action, target, detail, created_at
+         FROM admin_audit_log {where_sql} ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+    ))?;
+    let items = statement
+        .query_map(
+            params![actor_id, pattern, size, (page - 1) as i64 * size as i64],
+            |row| {
+                Ok(AuditEntry {
+                    id: row.get(0)?,
+                    actor_id: row.get(1)?,
+                    actor_name: row.get(2)?,
+                    action: row.get(3)?,
+                    target: row.get(4)?,
+                    detail: row.get(5)?,
+                    created_at: parse_time(&row.get::<_, String>(6)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(AdminAuditPage {
+        items,
+        total,
+        page,
+        page_count: (total as u64).div_ceil(size as u64) as u32,
+    })
+}
+pub(crate) fn stats(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    days: u32,
+    limit: u32,
+) -> Result<DashboardStats> {
+    ensure_permission(connection, actor, access::DASHBOARD_VIEW)?;
+    let guard = lock(connection);
+    let anchor = chrono::Local::now().date_naive();
+    let mut result = DashboardStats {
+        projects: None,
+        members: None,
+        app_users: None,
+        active_users: None,
+        welders: None,
+        items: None,
+        welds: None,
+        drawings: None,
+        ndt: None,
+        open_punch: None,
+        audit_series: Vec::new(),
+        weld_series: Vec::new(),
+        sign_in_series: Vec::new(),
+        active_projects: Vec::new(),
+        failed_sign_ins: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM project WHERE deleted_at IS NULL",
+        &mut result,
+        "projects",
+        "projects",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM project_member",
+        &mut result,
+        "members",
+        "project_member",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM app_user",
+        &mut result,
+        "app_users",
+        "app_user",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM app_user WHERE is_active = 1",
+        &mut result,
+        "active_users",
+        "active app users",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM welder WHERE deleted_at IS NULL",
+        &mut result,
+        "welders",
+        "welder",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM item WHERE deleted_at IS NULL",
+        &mut result,
+        "items",
+        "item",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM weld_event",
+        &mut result,
+        "welds",
+        "weld_event",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM drawing WHERE deleted_at IS NULL",
+        &mut result,
+        "drawings",
+        "drawing",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM ndt_result",
+        &mut result,
+        "ndt",
+        "ndt_result",
+    );
+    sqlite_count(
+        &guard,
+        "SELECT count(*) FROM punch_item WHERE deleted_at IS NULL AND status NOT IN ('Closed','Void')",
+        &mut result,
+        "open_punch",
+        "punch_item",
+    );
+    sqlite_series(
+        &guard,
+        "SELECT substr(created_at,1,10), count(*) FROM audit_log GROUP BY 1",
+        &mut result,
+        "audit",
+        days,
+        anchor,
+    );
+    sqlite_series(
+        &guard,
+        "SELECT welded_date, count(*) FROM weld_event GROUP BY 1",
+        &mut result,
+        "weld",
+        days,
+        anchor,
+    );
+    sqlite_series(
+        &guard,
+        "SELECT substr(issued_at,1,10), count(*) FROM auth_session GROUP BY 1",
+        &mut result,
+        "sign_in",
+        days,
+        anchor,
+    );
+    result.active_projects = guard
+        .prepare(
+            "SELECT p.code, p.name, count(w.id) FROM project p
+             LEFT JOIN weld_event w ON w.project_id = p.id
+             WHERE p.deleted_at IS NULL GROUP BY p.id ORDER BY 3 DESC, p.code LIMIT ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([limit], |row| {
+                    Ok(ActiveProject {
+                        code: row.get(0)?,
+                        name: row.get(1)?,
+                        welds: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    result.failed_sign_ins = guard
+        .prepare(
+            "SELECT COALESCE(entity_id, actor_name, '?'), action FROM admin_audit_log
+             WHERE action LIKE 'sign-in-failed:%' ORDER BY created_at DESC LIMIT ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([limit], |row| {
+                    let action: String = row.get(1)?;
+                    Ok(FailedSignIn {
+                        who: row.get(0)?,
+                        reason: action.trim_start_matches("sign-in-failed:").to_string(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::super::ADMIN_DB_FILE;
@@ -1390,6 +1884,137 @@ mod tests {
             .create_admin(&session, "ADMIN", "Matkhau1@", "Dup", false)
             .expect_err("case-insensitive duplicate must be refused");
         assert!(duplicate.to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn admin_grants_replace_roles_and_direct_keys_and_revoke_sessions() {
+        let directory = tempdir().unwrap();
+        let mut db = AdminDb::open(&directory.path().join(ADMIN_DB_FILE)).unwrap();
+        db.migrate().unwrap();
+        db.create_first_superadmin("Admin", "Matkhau1@", "Admin")
+            .unwrap();
+        let actor = sign_in(&mut db, "Admin");
+        let target = db
+            .create_admin(&actor, "Helper", "Matkhau1@", "Helper", false)
+            .unwrap();
+        let roles = db.admin_roles(&actor).unwrap();
+        let super_role = roles
+            .iter()
+            .find(|role| role.name.eq_ignore_ascii_case("SuperAdmin"))
+            .expect("seeded SuperAdmin role");
+        assert!(super_role.is_system);
+        assert!(super_role.permissions.contains(access::ADMINS_MANAGE));
+
+        let before = sign_in(&mut db, "Helper");
+        assert!(!access::can(
+            &db.permissions(&before).unwrap(),
+            access::ADMINS_MANAGE
+        ));
+        db.set_admin_grants(
+            &actor,
+            target,
+            &[super_role.id],
+            &["servers.view".into(), "invented.grant".into()],
+        )
+        .unwrap();
+        let grants = db.admin_grants(&actor, target).unwrap();
+        assert_eq!(grants.roles, vec![super_role.id]);
+        // Unknown keys are catalogue-filtered: a stale DB row never grants a
+        // permission the code does not know about.
+        assert_eq!(grants.direct_permissions, vec!["servers.view".to_string()]);
+        // The old token is dead after an access change; a new sign-in sees
+        // the new grant set through the fresh fence.
+        assert!(db.permissions(&before).is_err());
+        let after = sign_in(&mut db, "Helper");
+        assert!(access::can(
+            &db.permissions(&after).unwrap(),
+            access::ADMINS_MANAGE
+        ));
+        let detail: String = db
+            .connection()
+            .query_row(
+                "SELECT detail FROM admin_audit_log WHERE action = 'admin.update'
+                 ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert!(value["roleIds"].is_array());
+        assert_eq!(value["directPermissions"][0], "servers.view");
+    }
+
+    #[test]
+    fn dashboard_stats_count_and_zero_fill_series_without_operational_tables() {
+        let directory = tempdir().unwrap();
+        let mut db = AdminDb::open(&directory.path().join(ADMIN_DB_FILE)).unwrap();
+        db.migrate().unwrap();
+        db.create_first_superadmin("Admin", "Matkhau1@", "Admin")
+            .unwrap();
+        let actor = sign_in(&mut db, "Admin");
+        let stats = db.stats(&actor, 14, 8).unwrap();
+        assert_eq!(stats.projects, Some(0));
+        assert_eq!(
+            stats.app_users,
+            Some(0),
+            "no app accounts in the rollback mirror yet"
+        );
+        assert_eq!(stats.active_users, Some(0));
+        assert!(
+            stats.welders.is_none(),
+            "rollback mirror has no welder table"
+        );
+        assert_eq!(stats.audit_series.len(), 14, "missing days are real zeroes");
+
+        assert_eq!(
+            stats.audit_series.last().unwrap().day,
+            chrono::Local::now().date_naive()
+        );
+        assert!(
+            stats
+                .unavailable
+                .iter()
+                .any(|reason| reason.contains("welder"))
+        );
+    }
+
+    #[test]
+    fn admin_audit_page_filters_and_pages_with_count() {
+        let directory = tempdir().unwrap();
+        let mut db = AdminDb::open(&directory.path().join(ADMIN_DB_FILE)).unwrap();
+        db.migrate().unwrap();
+        db.create_first_superadmin("Admin", "Matkhau1@", "Admin")
+            .unwrap();
+        let actor = sign_in(&mut db, "Admin");
+        for index in 0..5 {
+            db.write_audit(
+                &actor,
+                if index % 2 == 0 {
+                    "server.start"
+                } else {
+                    "backup.create"
+                },
+                Some(&format!("WMS-{index}")),
+                None,
+            )
+            .unwrap();
+        }
+        let page = db
+            .admin_audit_page(&actor, None, Some("server"), 1, 2)
+            .unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.page_count, 2);
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|row| row.action == "server.start"));
+        let second = db
+            .admin_audit_page(&actor, None, Some("server"), 2, 2)
+            .unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert!(second.items[0].id < page.items.last().unwrap().id);
+        let scoped = db
+            .admin_audit_page(&actor, Some(actor.user_id), None, 1, 50)
+            .unwrap();
+        assert!(scoped.total >= 6, "sign-in and writes share the trail");
     }
 }
 

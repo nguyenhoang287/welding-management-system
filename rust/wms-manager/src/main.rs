@@ -204,6 +204,23 @@ enum AdminAction {
         #[arg(long)]
         superadmin: Option<bool>,
     },
+    /// List the panel role catalogue with its keys and holder counts.
+    Roles,
+    /// Show one admin's role ids and direct permission keys.
+    Grants {
+        #[arg(long)]
+        id: i64,
+    },
+    /// Replace one admin's grants. Unknown permission keys are ignored, as in
+    /// the .NET panel: a stale row can never grant a key the code does not know.
+    SetGrants {
+        #[arg(long)]
+        id: i64,
+        #[arg(long)]
+        role: Vec<i64>,
+        #[arg(long)]
+        permission: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -440,6 +457,18 @@ async fn run() -> core::Result<()> {
                             superadmin.unwrap_or(current.is_superadmin),
                         )?;
                         output.success("admin.update", serde_json::json!({ "id": id }))
+                    }
+                    AdminAction::Roles => output.success("admin.roles", db.admin_roles(&session)?),
+                    AdminAction::Grants { id } => {
+                        output.success("admin.grants", db.admin_grants(&session, id)?)
+                    }
+                    AdminAction::SetGrants {
+                        id,
+                        role,
+                        permission,
+                    } => {
+                        db.set_admin_grants(&session, id, &role, &permission)?;
+                        output.success("admin.grants.set", serde_json::json!({ "id": id }))
                     }
                 },
                 _ => unreachable!(),

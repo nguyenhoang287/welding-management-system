@@ -471,6 +471,105 @@ async fn verify_users_contract(pool: &PgPool, database_url: &str) -> Result<(), 
         fixture.other_org,
         "the foreign fixture really belongs to the other organisation"
     );
+    // A stale PBKDF2 hash is upgraded on the next successful sign-in, on
+    // both hosts, in the same statement that clears the lockout.
+    db::query("UPDATE app_user SET password_hash = $1 WHERE id = $2")
+        .bind(wms_server::security::hash_password(
+            &fixture.admin_password,
+            1_000,
+        ))
+        .bind(fixture.admin_id)
+        .execute(pool)
+        .await
+        .expect("downgrade the stored hash");
+    let rehash_username: String =
+        db::query_scalar("SELECT username::text FROM app_user WHERE id = $1")
+            .bind(fixture.admin_id)
+            .fetch_one(pool)
+            .await
+            .expect("fixture username");
+    assert!(
+        Sessions::new(pool)
+            .sign_in(&rehash_username, &fixture.admin_password, None)
+            .await
+            .is_ok()
+    );
+    let upgraded: String =
+        db::query_scalar("SELECT password_hash::text FROM app_user WHERE id = $1")
+            .bind(fixture.admin_id)
+            .fetch_one(pool)
+            .await
+            .expect("upgraded hash");
+    assert_eq!(
+        wms_server::security::iterations_in(&upgraded),
+        Some(wms_server::security::DEFAULT_ITERATIONS)
+    );
+
+    // The parity fixture below asserts one session per account; the extra
+    // rehash sign-in is a test artefact, so remove it now that it proved the
+    // upgrade. Keep the fixture's original token alive.
+    db::query(
+        "DELETE FROM auth_session WHERE user_id = $1 AND id NOT IN
+         (SELECT id FROM auth_session WHERE user_id = $1 ORDER BY id LIMIT 1)",
+    )
+    .bind(fixture.admin_id)
+    .execute(pool)
+    .await
+    .expect("remove the test-only rehash session");
+
+    // Auth events are facts in the same audit trail as admin writes. The old
+    // bare INSERT omitted diff_json (NOT NULL), so every failed sign-in was
+    // silently swallowed; .NET writes one row with diff '{}' per attempt.
+    assert_eq!(
+        audit_count(pool, fixture.admin_id, "sign-in").await,
+        2,
+        "every successful sign-in writes an audit fact"
+    );
+    let admin_username: String =
+        db::query_scalar("SELECT username::text FROM app_user WHERE id = $1")
+            .bind(fixture.admin_id)
+            .fetch_one(pool)
+            .await
+            .expect("fixture username");
+    let failed_before = audit_count(pool, fixture.admin_id, "sign-in-failed:wrong_password").await;
+    assert!(
+        Sessions::new(pool)
+            .sign_in(&admin_username, "definitely-not-the-password", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        audit_count(pool, fixture.admin_id, "sign-in-failed:wrong_password").await,
+        failed_before + 1
+    );
+    let diff: String = db::query_scalar(
+        "SELECT diff_json::text FROM audit_log
+         WHERE entity = 'app_user' AND entity_id = $1::text
+           AND action = 'sign-in-failed:wrong_password'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(fixture.admin_id)
+    .fetch_one(pool)
+    .await
+    .expect("failed sign-in audit row");
+    assert_eq!(diff, "{}");
+    assert!(
+        Sessions::new(pool)
+            .sign_in("no-such-user-for-audit", "x", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE entity_id = 'no-such-user-for-audit'"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap(),
+        0,
+        "an unknown name has no trustworthy org to attribute an audit row to"
+    );
+
     let test_app = app(pool.clone(), database_url, true);
 
     // Authentication and Admin-only management fences use the common envelope.

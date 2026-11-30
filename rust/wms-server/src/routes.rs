@@ -265,6 +265,14 @@ pub(crate) fn router_with_modules(state: AppState, modules: crate::config::Write
                 .route(
                     "/api/v1/projects/{code}/field-sets/{entity}",
                     put(crate::field_sets::put),
+                )
+                // Weld Map columns are project configuration too, but they live
+                // in project.weld_map - the column the import reads. Mounting a
+                // field-sets PUT alone would leave this settings editor dead on
+                // the Rust server while .NET serves it.
+                .route(
+                    "/api/v1/projects/{code}/weld-map-settings",
+                    put(put_weld_map_settings),
                 );
         } // end projects
 
@@ -1208,6 +1216,35 @@ async fn get_weld_map_settings(
     ))
 }
 
+/// PUT /api/v1/projects/{code}/weld-map-settings. The org-scoped project lookup
+/// runs before the permission gate; a stale project version answers 409 just as
+/// a name or field-set edit does.
+async fn put_weld_map_settings(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiJson(payload): ApiJson<wms_contract::WeldMapSettingsEnvelope>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::PROJECT_EDIT)?;
+    let settings = payload
+        .settings
+        .unwrap_or_else(wms_core::project_control::default_settings);
+    Ok(Json(
+        crate::weldmap::put_settings(
+            &state.pool,
+            project.id,
+            user.org_id,
+            &settings,
+            payload.version,
+            user.id,
+        )
+        .await?,
+    ))
+}
+
 async fn list_weld_map_rows(
     State(state): State<AppState>,
     ApiPath(code): ApiPath<String>,
@@ -1370,7 +1407,7 @@ async fn record_joint_stage(
     ApiJson(request): ApiJson<wms_contract::RecordStageRequest>,
 ) -> ApiResult<(
     StatusCode,
-    Json<wms_contract::MutationResult<wms_contract::JointProductionDto>>,
+    Json<crate::materials::MutationBody<wms_contract::JointProductionDto>>,
 )> {
     let user = require_user(user.map(axum::Extension))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
@@ -1574,6 +1611,7 @@ async fn import_weldmap_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(
         &user,
@@ -1601,11 +1639,10 @@ async fn import_weldmap_file(
 fn project_control_settings(
     project: &crate::materials::ProjectRef,
 ) -> wms_contract::WeldMapSettings {
-    project
-        .field_sets
-        .as_ref()
-        .and_then(|sets| sets.get("WeldMap"))
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
+    // .NET's WeldMapImportService reads settings from project.weld_map. Reading
+    // field_sets here parsed a different block, so a project with custom Weld Map
+    // columns imported the same workbook under two different header sets.
+    wms_core::project_control::parse_stored(project.weld_map.as_ref())
         .unwrap_or_else(wms_core::project_control::default_settings)
 }
 
@@ -1617,6 +1654,7 @@ async fn import_stages_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(
         &user,
@@ -1646,6 +1684,7 @@ async fn import_qc_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the QC workbook.", None)?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_EDIT)?;
     let grid =
@@ -1678,6 +1717,7 @@ async fn import_materials_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(
         &user,
@@ -1702,6 +1742,7 @@ async fn import_drawings_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::DRAWING_EDIT)?;
     let grid = wms_file::read_sheet(&upload.content, None)
@@ -1719,6 +1760,7 @@ async fn import_certificates_file(
     upload: ApiUpload,
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let grid = wms_file::read_sheet(&upload.content, None)
         .map_err(|error| ApiError::invalid("file", error.to_string()))?;
     let parsed = wms_core::imports::parse_certificates(&grid);

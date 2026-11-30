@@ -1066,7 +1066,12 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             None,
         )
         .await;
-        assert_eq!(response.0, StatusCode::NOT_FOUND, "{path}: {response:?}");
+        assert_eq!(response.0, StatusCode::BAD_REQUEST, "{path}: {response:?}");
+        assert_eq!(response.1["error"]["code"], "validation_failed");
+        assert_eq!(
+            response.1["error"]["fieldErrors"]["welderId"],
+            "The welder in the body must be the welder in the path."
+        );
     }
     let (foreign_employment, foreign_availability, foreign_training) = fixture.other_child;
     for path in [

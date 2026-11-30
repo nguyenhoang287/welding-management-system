@@ -9,11 +9,16 @@ pub mod backup;
 pub mod config;
 pub mod path;
 pub mod process;
+pub mod stats;
 
-pub use access::{can, can_deactivate, can_drop_superadmin, effective_permissions, should_lock};
+pub use access::{
+    can, can_deactivate, can_drop_superadmin, can_grant_superadmin, effective_permissions,
+    grants_changed, should_lock,
+};
 pub use backup::{
     BackupDecision, BackupRequest, PRODUCTION_DATABASE, RESTORE_DATABASE_PREFIX, RestoreDecision,
     RestoreRequest, decide_backup, decide_restore,
 };
 pub use config::{ConfigError, ManagerConfig, validate_config};
 pub use process::{ProcessObservation, StartDecision, StartStatus, decide_start, decide_stop};
+pub use stats::{CpuSample, cpu_percent, disk_percent, gib, zero_fill};

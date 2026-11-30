@@ -993,7 +993,14 @@ async fn require_child_welder(
 ) -> ApiResult<WelderRow> {
     let welder = require_welder(pool, path_welder_id, user).await?;
     if child_welder_id != path_welder_id {
-        return Err(ApiError::not_found("No such welder."));
+        // WorkforceEndpoints validates body-vs-path before it touches any child
+        // row: two ways of naming the welder are two ways to disagree, and the
+        // caller can fix a field. It is 400 validation_failed, never a 404 that
+        // would suggest the welder does not exist.
+        return Err(ApiError::invalid(
+            "welderId",
+            "The welder in the body must be the welder in the path.",
+        ));
     }
     Ok(welder)
 }

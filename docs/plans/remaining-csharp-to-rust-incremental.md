@@ -200,11 +200,11 @@ Không embed mật khẩu: dùng `WMS_PASSWORD` / biến môi trường.
 
 | Phase | Slice | Trạng thái |
 |---|---|---|
-| 0 | P0-S1 ma trận route, P0-S2 baseline build | P0-S1 có ma trận + shadow live 30/30; P0-S2 build baseline **xanh 29/11/2026** |
+| 0 | P0-S1 ma trận route, P0-S2 baseline build | P0-S1 có ma trận + shadow live 30/30; P0-S2 build baseline **xanh 29/11/2026**; P0-S1 được cập nhật cùng commit với mỗi gap đóng |
 | 1 | P1-S1 flag theo module | **đã có** `WriteModules` + test gate; master thiếu/sai = read-only, list rỗng khi master bật = all để tương thích |
-| 2 | P2-S1…P2-S9 | code/contract cho tasks/notifications/registers/workforce/users/QC đã có; full workspace 550 PASS (`wms-server` 165), cross-auth + QC smoke live PASS; **chưa module nào production cutover** |
-| 3 | P3-S1…P3-S4 | goldens XLSX/PDF/DOCX và report parity một phần đã có; byte-level so file .NET và round-trip import/export chưa xong |
-| 4 | P4-S1…P4-S5 | pure-rule/projection parity, PostgreSQL workspace round-trip và UI skeleton đã có; manager live parity, dashboard/machine health chưa xong |
+| 2 | P2-S1…P2-S9 | code/contract cho tasks/notifications/registers/workforce/users/QC đã có; **đã đóng** PUT weld-map-settings, nguồn settings import, envelope production 7 field, gate ManagePeople trên certificates:import, 400 body/path workforce, empty-file validation + auth audit/refresh/lockout parity; full workspace 550 PASS (`wms-server` 165) trước đợt sửa; cross-auth + QC smoke live PASS; **chưa module nào production cutover** |
+| 3 | P3-S1…P3-S4 | goldens XLSX/PDF/DOCX và report parity một phần đã có; **đã sửa** header XLSX production (row 1-5, hết panic stage-only) và counter QC theo từng format; byte-level so file .NET và round-trip import/export chưa xong |
+| 4 | P4-S1…P4-S5 | pure-rule/projection parity, PostgreSQL workspace round-trip đã có; **đã thêm** ExtraArgs allow-list + redaction, gate `dashboard.view`, audit `sign-in-failed:*` cả hai backend; vẫn thiếu backend grant CRUD, dashboard SQL stats/3 series, audit paging, live parity; đã thêm pure grant rules + zero_fill/cpu/disk + machine health wiring |
 | 5 | P5-S1…P5-S3 (cutover + archive) | chưa bắt đầu, P5-S3 cần lệnh riêng |
 
 Bản kế hoạch này không tự bật write production hay xoá .NET. Mỗi slice chỉ được ghi là

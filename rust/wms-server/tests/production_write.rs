@@ -305,6 +305,14 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .await;
     assert_eq!(created.0, StatusCode::CREATED, "{created:?}");
     assert_eq!(created.1["outcome"], "Committed");
+    // The .NET MutationResult leaves its nullable members on the wire as null.
+    // Presence is part of the contract: shadow compares shapes, not just values.
+    assert_eq!(created.1.as_object().unwrap().len(), 7, "{created:?}");
+    assert!(created.1["fieldErrors"].is_object());
+    assert!(created.1["fieldErrors"].as_object().unwrap().is_empty());
+    assert_eq!(created.1["warnings"], json!([]));
+    assert!(created.1["recoveryAction"].is_null());
+    assert!(created.1["userMessage"].is_null());
     assert_eq!(created.1["data"]["currentStage"], "Dimension");
     assert_eq!(created.1["data"]["allPassed"], false);
     assert_eq!(created.1["data"]["stages"][0]["stage"], "Cutting");

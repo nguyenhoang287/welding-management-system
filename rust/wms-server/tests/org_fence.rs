@@ -513,9 +513,21 @@ async fn verify_org_fence(pool: &PgPool, database_url: &str) -> Result<(), Strin
         "membership alone must not replace project.view"
     );
 
+    // Sign-in facts now live in the same trail; the fence must show the
+    // owner only its OWN auth rows, never the other organisation business row.
     let audit = json_response(&app, &fixture.owner_token, "/api/v1/audit").await;
-    assert_eq!(audit["total"], 0);
-    assert!(audit["items"].as_array().unwrap().is_empty());
+    let items = audit["items"].as_array().expect("audit items");
+    assert!(items.iter().all(|item| {
+        item["entity"] == "app_user"
+            && item["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("sign-in"))
+    }));
+    assert!(
+        items
+            .iter()
+            .all(|item| item["id"].as_i64() != Some(fixture.other_audit_id))
+    );
     assert_eq!(
         send(
             &app,

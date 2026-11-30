@@ -572,7 +572,7 @@ pub async fn update(
 
     crate::db::query(
         "UPDATE app_user
-         SET display_name = $3, role = $4, is_active = $5, updated_at = now(), updated_by = $6
+         SET display_name = $3, role = $4, is_active = $5, updated_at = now()
          WHERE id = $1 AND org_id = $2
          RETURNING to_jsonb(app_user)::text AS after_doc",
     )
@@ -581,7 +581,6 @@ pub async fn update(
     .bind(&display_name)
     .bind(role.as_str())
     .bind(is_active)
-    .bind(user.id)
     .fetch_one(tx.as_mut())
     .await?;
     if request.project_codes.is_some() {
@@ -696,13 +695,12 @@ pub async fn change_password(
     crate::db::query(
         "UPDATE app_user
          SET password_hash = $3, failed_attempts = 0, locked_until = NULL,
-             updated_at = now(), updated_by = $4
+             updated_at = now()
          WHERE id = $1 AND org_id = $2",
     )
     .bind(id)
     .bind(user.org_id)
     .bind(&new_hash)
-    .bind(user.id)
     .execute(tx.as_mut())
     .await?;
     crate::db::query(REVOKE_ALL_SESSIONS_SQL)

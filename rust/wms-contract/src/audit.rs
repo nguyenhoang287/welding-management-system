@@ -4,6 +4,7 @@
 //! established wire contract. Turning them into `serde_json::Value` would change
 //! formatting and force every screen to decode the same documents again.</para>
 
+use crate::time::serialize as wire_time;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -27,10 +28,12 @@ pub struct AuditDto {
     #[serde(rename = "actorId")]
     pub actor_id: Option<i64>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
     #[serde(rename = "createdBy")]
     pub created_by: Option<i64>,
     #[serde(rename = "updatedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub updated_at: DateTime<Utc>,
     #[serde(rename = "updatedBy")]
     pub updated_by: Option<i64>,

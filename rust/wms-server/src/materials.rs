@@ -267,12 +267,14 @@ pub struct ProjectRef {
     /// row so the extra values of one request are checked against the set that
     /// governs them without a second lookup that could disagree.
     pub field_sets: Option<Value>,
+    /// The Weld Map column block the import matches workbook headers against.
+    pub weld_map: Option<Value>,
 }
 
 pub async fn find_project_by_code(pool: &PgPool, code: &str, org_id: i64) -> ApiResult<ProjectRef> {
     let trimmed = code.trim();
     crate::db::query(
-        "SELECT id, org_id, code, name, client, location, field_sets
+        "SELECT id, org_id, code, name, client, location, field_sets, weld_map
          FROM project
          WHERE code = $1 AND org_id = $2 AND deleted_at IS NULL",
     )
@@ -293,7 +295,7 @@ pub async fn find_project_by_id(
     org_id: i64,
 ) -> ApiResult<ProjectRef> {
     crate::db::query(
-        "SELECT id, org_id, code, name, client, location, field_sets
+        "SELECT id, org_id, code, name, client, location, field_sets, weld_map
          FROM project
          WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
     )
@@ -314,6 +316,7 @@ fn project_ref(row: crate::db::PgRow) -> ProjectRef {
         client: row.get("client"),
         location: row.get("location"),
         field_sets: row.get("field_sets"),
+        weld_map: row.get("weld_map"),
     }
 }
 

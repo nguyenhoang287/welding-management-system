@@ -471,21 +471,55 @@ impl ReportData {
         } else {
             lines.push(format!("Dự án: {}", self.project_code));
         }
-        if !self.is_qc() {
-            if let Some(client) = self.client.as_deref().filter(|c| !c.trim().is_empty()) {
-                lines.push(format!("Chủ đầu tư: {client}"));
-            }
+        if self.is_qc() {
+            // QcReportDocx.WriteReport writes exactly five header paragraphs and
+            // does not echo the ad-hoc filters the report builder attaches for
+            // XLSX/PDF. Keep that shape here instead of appending it twice from
+            // the format-specific adapters.
+            let rule = self
+                .filters
+                .iter()
+                .find(|filter| filter.label == "Rule")
+                .map(|filter| filter.value.as_str())
+                .unwrap_or_default();
+            lines.push(format!(
+                "Ngày xuất: {} UTC · Rule: {rule}",
+                self.generated_at_utc.format("%d-%m-%Y %H:%M")
+            ));
+            lines.push(format!(
+                "Kỳ: {} (ngày kiểm tra; request chưa có kết quả dùng ngày yêu cầu)",
+                qc_period(self)
+            ));
+            let counter = |label: &str| {
+                self.counters
+                    .iter()
+                    .find(|counter| counter.label == label)
+                    .map(|counter| counter.value)
+                    .unwrap_or(0)
+            };
+            lines.push(format!(
+                "Accept: {} · Chưa đạt: {} · Pending: {} · Số lỗi: {} · Mối QC hoàn tất: {}",
+                counter("Accept"),
+                counter("Chưa đạt"),
+                counter("Pending"),
+                counter("Số lỗi"),
+                counter("Mối QC hoàn tất")
+            ));
+            return lines;
+        }
+        if let Some(client) = self.client.as_deref().filter(|c| !c.trim().is_empty()) {
+            lines.push(format!("Chủ đầu tư: {client}"));
         }
         let mut generated = format!(
             "Ngày xuất: {} UTC",
             self.generated_at_utc.format("%d-%m-%Y %H:%M")
         );
         for filter in &self.filters {
-            if self.is_production() {
-                generated.push_str("   ·   ");
+            generated.push_str(if self.is_production() {
+                "   ·   "
             } else {
-                generated.push(' ');
-            }
+                " "
+            });
             generated.push_str(&filter.label);
             generated.push_str(": ");
             generated.push_str(&filter.value);
@@ -508,6 +542,18 @@ impl ReportData {
         }
         lines
     }
+}
+
+/// QC report ký hiệu kỳ: the same value QcReportPdf/QcReportDocx print. The
+/// builder also attaches drawing/joint/method/result filters for the XLSX
+/// register only; they are not part of the QC report header.
+fn qc_period(report: &ReportData) -> String {
+    report
+        .filters
+        .iter()
+        .find(|filter| filter.label == "Kỳ")
+        .map(|filter| filter.value.clone())
+        .unwrap_or_else(|| "Đầu kỳ — Hiện tại".to_string())
 }
 
 fn sheet_name(report: &ReportData) -> Cow<'_, str> {
@@ -572,6 +618,11 @@ fn xlsx_header_lines(report: &ReportData) -> Vec<String> {
         report.generated_at_utc.format("%d-%m-%Y %H:%M")
     );
     if report.is_production() {
+        // JointProductionReportXlsx writes a fixed title block: row 1 title,
+        // row 2 project, row 3 client, row 4 "Ngày xuất", row 5 drawing in A and
+        // stage in B. Keeping the two filters in separate cells matters: a file
+        // forwarded by email must stay filterable, and concatenating them into A5
+        // also made a stage-only export index past the end of the header list.
         let mut lines = vec![
             report.title.clone(),
             format!("Dự án: {} ({})", report.project_name, report.project_code),
@@ -579,23 +630,13 @@ fn xlsx_header_lines(report: &ReportData) -> Vec<String> {
         if let Some(client) = report.client.as_deref().filter(|c| !c.trim().is_empty()) {
             lines.push(format!("Chủ đầu tư: {client}"));
         }
-        let mut drawing_filter = None;
-        let mut stage_filter = None;
-        for filter in &report.filters {
-            match filter.label.as_str() {
-                "Bản vẽ" => {
-                    lines.push(format!("Bản vẽ: {}", filter.value));
-                    drawing_filter = Some(filter.value.as_str());
-                }
-                "Bước" => {
-                    stage_filter = Some(filter.value.as_str());
-                }
-                _ => {}
-            }
-        }
-        if let Some(stage) = stage_filter {
-            let index = lines.len() - if drawing_filter.is_some() { 1 } else { 0 };
-            lines[index].push_str(&format!("   ·   Bước: {stage}"));
+        lines.push(generated);
+        if let Some(drawing) = report
+            .filters
+            .iter()
+            .find(|filter| filter.label == "Bản vẽ")
+        {
+            lines.push(format!("Bản vẽ: {}", drawing.value));
         }
         return lines;
     }
@@ -605,26 +646,27 @@ fn xlsx_header_lines(report: &ReportData) -> Vec<String> {
             generated_qc.push_str(&format!(" · Chủ đầu tư: {client}"));
         }
     }
-    for filter in &report.filters {
-        if filter.label == "Kỳ" {
-            continue;
-        }
-        generated_qc.push_str(&format!(" · {}", filter.label));
-        if !filter.value.is_empty() {
-            generated_qc.push_str(": ");
-            generated_qc.push_str(&filter.value);
-        }
+    // QcReportXlsx.WriteReport prints only the rule version on row 3. The
+    // drawing/joint/method/result filters belong to the register export, not
+    // to this report; echoing them here made the counter row drift off row 5.
+    if let Some(rule) = report.filters.iter().find(|filter| filter.label == "Rule") {
+        generated_qc.push_str(&format!(" · Rule: {}", rule.value));
     }
-    let period = report
-        .filters
-        .iter()
-        .find(|filter| filter.label == "Kỳ")
-        .map(|filter| filter.value.as_str())
-        .unwrap_or("Đầu kỳ — Hiện tại");
+    let period = qc_period(report);
     let counters = report
         .counters
         .iter()
-        .map(|counter| format!("{}: {}", counter.label, counter.value))
+        .map(|counter| {
+            // ClosedXML's report writer spells the defect count "Lỗi"; the PDF
+            // and DOCX writers spell it "Số lỗi". The wire model keeps one
+            // label and each adapter renders its own spelling.
+            let label = if counter.label == "Số lỗi" {
+                "Lỗi"
+            } else {
+                counter.label.as_str()
+            };
+            format!("{label}: {}", counter.value)
+        })
         .collect::<Vec<_>>()
         .join(" · ");
     vec![
@@ -654,10 +696,21 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
     sheet
         .write_string_with_format(0, 0, &report.title, &title_format)
         .map_err(xlsx_error)?;
-    for (offset, line) in xlsx_header_lines(report).iter().enumerate().skip(1) {
+    // The first line is the title written above. Every following line occupies
+    // the matching 0-based row, so row 2 of the workbook is never left blank
+    // (ClosedXML writes the project there) and the table header stays on row 7.
+    for (row, line) in xlsx_header_lines(report).iter().enumerate().skip(1) {
         sheet
-            .write_string((offset + 1) as u32, 0, line)
+            .write_string(row as u32, 0, line)
             .map_err(xlsx_error)?;
+    }
+    if report.is_production() {
+        // The stage filter is column B of Excel row 5, next to the drawing.
+        if let Some(stage) = report.filters.iter().find(|filter| filter.label == "Bước") {
+            sheet
+                .write_string(4, 1, format!("Bước: {}", stage.value))
+                .map_err(xlsx_error)?;
+        }
     }
     // The .NET writers reserve rows 1-6 for the title/filter/counter block and
     // place the table header on Excel row 7, including when optional lines are absent.
@@ -1143,23 +1196,53 @@ fn draw_pdf_header(
     height: f32,
     width: f32,
 ) -> Result<(), ReportError> {
-    let lines = report.header_lines();
-    let mut header_parts = lines.clone();
-    if report.is_qc() {
-        let pdf_counters = report
-            .counters
+    let header_parts = if report.is_qc() {
+        // QcReportPdf prints five lines: title, project, generated + rule, the
+        // four quality counters with the period, and one combined note line.
+        // The XLSX counter spelling ("Lỗi") and the register counters
+        // ("Số lượt", "Mối QC hoàn tất") must not leak into this printout.
+        let counter = |label: &str| {
+            report
+                .counters
+                .iter()
+                .find(|counter| counter.label == label)
+                .map(|counter| counter.value)
+                .unwrap_or(0)
+        };
+        let rule = report
+            .filters
             .iter()
-            .filter(|counter| {
-                counter.label != "Số lượt"
-                    && counter.label != "Mối QC hoàn tất"
-                    && counter.label != "Số lỗi"
-            })
-            .map(|counter| format!("{}: {}", counter.label, counter.value))
-            .collect::<Vec<_>>();
-        if !pdf_counters.is_empty() {
-            header_parts.push(pdf_counters.join("   ·   "));
-        }
-    }
+            .find(|filter| filter.label == "Rule")
+            .map(|filter| filter.value.as_str())
+            .unwrap_or_default();
+        let note = [
+            report.notes.period_basis.as_deref(),
+            report.notes.qualification_rule.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        vec![
+            report.title.clone(),
+            format!("Dự án: {} ({})", report.project_name, report.project_code),
+            format!(
+                "Ngày xuất: {} UTC · Rule: {rule}",
+                report.generated_at_utc.format("%d-%m-%Y %H:%M")
+            ),
+            format!(
+                "Kỳ: {} · Accept: {} · Chưa đạt: {} · Pending: {} · Số lỗi: {}",
+                qc_period(report),
+                counter("Accept"),
+                counter("Chưa đạt"),
+                counter("Pending"),
+                counter("Số lỗi")
+            ),
+            note,
+        ]
+    } else {
+        report.header_lines()
+    };
     let mut wrapped = Vec::new();
     for (index, line) in header_parts.iter().enumerate() {
         let prefix = format!("{line} ");
@@ -1595,21 +1678,7 @@ fn docx_table(report: &ReportData) -> Table {
 }
 
 fn docx_header_lines(report: &ReportData) -> Vec<String> {
-    let mut lines = report.header_lines();
-    if report.is_qc() {
-        let _ = report;
-        lines.retain(|line| !line.starts_with("NotJudged không được tính là đủ năng lực."));
-        let counters = report
-            .counters
-            .iter()
-            .filter(|counter| counter.label != "Số lượt" && counter.label != "Số lỗi")
-            .map(|counter| format!("{}: {}", counter.label, counter.value))
-            .collect::<Vec<_>>();
-        if !counters.is_empty() {
-            lines.push(counters.join("   ·   "));
-        }
-    }
-    lines
+    report.header_lines()
 }
 
 fn write_structured_docx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
@@ -1992,9 +2061,17 @@ mod tests {
         let grid = read_sheet(&rendered.content, None).unwrap();
         assert_eq!(grid.sheet_name, "Tien do");
         assert_eq!(
-            grid.rows[4].cells[0].as_deref(),
-            Some("Bản vẽ: WM-001   ·   Bước: Hàn")
+            grid.rows[1].cells[0].as_deref(),
+            Some("Dự án: Dự án mẫu tiếng Việt (W2M-DEMO)")
         );
+        assert!(
+            grid.rows[3].cells[0]
+                .as_deref()
+                .unwrap()
+                .starts_with("Ngày xuất: ")
+        );
+        assert_eq!(grid.rows[4].cells[0].as_deref(), Some("Bản vẽ: WM-001"));
+        assert_eq!(grid.rows[4].cells[1].as_deref(), Some("Bước: Hàn"));
         assert_eq!(grid.rows[6].cells[11].as_deref(), Some("Trạng thái"));
         assert_eq!(grid.rows[7].cells[8].as_deref(), Some("Hỏng 04-11-2026"));
     }

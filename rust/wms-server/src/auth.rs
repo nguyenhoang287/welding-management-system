@@ -39,7 +39,11 @@ pub fn is_locked(locked_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> boo
 /// verbatim; it never recomputes the countdown from its own clock.
 pub fn seconds_remaining(locked_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> i64 {
     match locked_until {
-        Some(until) if now < until => (until - now).num_seconds().max(0),
+        Some(until) if now < until => {
+            // .NET AccountLockout uses Math.Ceiling: a 60.4 s lock still says 61.
+            let millis = (until - now).num_milliseconds().max(0);
+            (millis + 999) / 1000
+        }
         _ => 0,
     }
 }
@@ -92,6 +96,9 @@ pub struct SessionRow {
     pub refresh_expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub revoked_reason: Option<String>,
+    /// The device name chosen at sign-in survives refresh; the .NET session
+    /// rotation carries it from the old row into the new one.
+    pub device_label: Option<String>,
 }
 
 /// Why a session was revoked. The vocabulary lives here so the two halves cannot
@@ -176,8 +183,7 @@ impl<'a> Sessions<'a> {
         let Some(user) = user else {
             // Burn the same time a real verification would.
             let _ = security::verify_password(password, DUMMY_HASH);
-            self.record_sign_in_failure(None, username, "unknown_user")
-                .await;
+            self.record_sign_in_failure(None, "unknown_user").await;
             return Err(ApiError::sign_in_refused(
                 "sign_in_failed",
                 "Sign-in failed.",
@@ -187,8 +193,7 @@ impl<'a> Sessions<'a> {
         let now = Utc::now();
         if is_locked(user.locked_until, now) {
             let remaining = seconds_remaining(user.locked_until, now);
-            self.record_sign_in_failure(Some(user.id), username, "locked")
-                .await;
+            self.record_sign_in_failure(Some(&user), "locked").await;
             return Err(ApiError::sign_in_refused(
                 "locked",
                 format!("This account is locked for another {remaining} second(s)."),
@@ -196,8 +201,7 @@ impl<'a> Sessions<'a> {
         }
 
         if !user.is_active {
-            self.record_sign_in_failure(Some(user.id), username, "inactive")
-                .await;
+            self.record_sign_in_failure(Some(&user), "inactive").await;
             return Err(ApiError::sign_in_refused(
                 "inactive",
                 "This account is not active.",
@@ -207,7 +211,7 @@ impl<'a> Sessions<'a> {
         let Some(hash) = user.password_hash.as_deref().filter(|h| !h.is_empty()) else {
             // An account with no local password signs in through Windows or the
             // identity provider. Saying so is more useful than "wrong password".
-            self.record_sign_in_failure(Some(user.id), username, "no_local_password")
+            self.record_sign_in_failure(Some(&user), "no_local_password")
                 .await;
             return Err(ApiError::sign_in_refused(
                 "no_local_password",
@@ -217,7 +221,7 @@ impl<'a> Sessions<'a> {
 
         if !security::verify_password(password, hash) {
             self.count_failed_attempt(&user).await?;
-            self.record_sign_in_failure(Some(user.id), username, "wrong_password")
+            self.record_sign_in_failure(Some(&user), "wrong_password")
                 .await;
             return Err(ApiError::sign_in_refused(
                 "sign_in_failed",
@@ -225,16 +229,31 @@ impl<'a> Sessions<'a> {
             ));
         }
 
+        // A successful sign-in upgrades a stale PBKDF2 hash in the same
+        // statement that clears the lockout. The manager already does this;
+        // leaving the API server behind would keep old hashes alive forever.
+        let rehashed = (security::iterations_in(hash)
+            .is_none_or(|iterations| iterations < security::DEFAULT_ITERATIONS))
+        .then(|| security::hash_password(password, security::DEFAULT_ITERATIONS));
         crate::db::query(
-            "UPDATE app_user SET last_login_at = now(), failed_attempts = 0, locked_until = NULL
+            "UPDATE app_user
+             SET last_login_at = now(), failed_attempts = 0, locked_until = NULL,
+                 updated_at = now(),
+                 password_hash = COALESCE($3, password_hash)
              WHERE id = $1 AND org_id = $2",
         )
         .bind(user.id)
         .bind(user.org_id)
+        .bind(rehashed)
         .execute(self.pool)
         .await?;
 
-        self.open_session(user.id, user.org_id, device_label).await
+        let tokens = self
+            .open_session(user.id, user.org_id, device_label)
+            .await?;
+        self.write_audit(user.org_id, &user.id.to_string(), "sign-in", Some(user.id))
+            .await;
+        Ok(tokens)
     }
 
     /// Counts a wrong password and locks the account when the allowance is used up,
@@ -255,22 +274,33 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
-    async fn record_sign_in_failure(&self, user_id: Option<i64>, username: &str, failure: &str) {
-        // Best-effort: a failed audit write must not turn a 401 into a 500, but it is
-        // logged so silence is not mistaken for "nothing happened".
-        let entity_id = user_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| username.to_string());
-        if let Err(error) = crate::db::query(
-            "INSERT INTO audit_log (org_id, entity, entity_id, action)
-             SELECT org_id, 'app_user', $1, $2 FROM app_user WHERE id = $3",
+    /// An unknown account has no trustworthy organisation to attribute an
+    /// audit row to; .NET also writes nothing in that case. Known accounts get
+    /// exactly one row with the full column set audit_log requires - the old
+    /// bare INSERT omitted diff_json (NOT NULL) and silently failed every time.
+    async fn record_sign_in_failure(&self, user: Option<&UserRow>, failure: &str) {
+        let Some(user) = user else { return };
+        let entity_id = user.id.to_string();
+        let action = format!("sign-in-failed:{failure}");
+        self.write_audit(user.org_id, &entity_id, &action, Some(user.id))
+            .await;
+    }
+
+    async fn write_audit(&self, org_id: i64, entity_id: &str, action: &str, actor_id: Option<i64>) {
+        let entity_id = entity_id.to_string();
+        let action = action.to_string();
+        let result = crate::db::query(
+            "INSERT INTO audit_log
+                (org_id, entity, entity_id, action, diff_json, actor_id, created_by, updated_by)
+             VALUES ($1, 'app_user', $2, $3, '{}'::jsonb, $4, $4, $4)",
         )
-        .bind(&entity_id)
-        .bind(format!("sign-in-failed:{failure}"))
-        .bind(user_id)
+        .bind(org_id)
+        .bind(entity_id)
+        .bind(action)
+        .bind(actor_id)
         .execute(self.pool)
-        .await
-        {
+        .await;
+        if let Err(error) = result {
             tracing::warn!(error = %error, "could not write the sign-in audit row");
         }
     }
@@ -354,7 +384,7 @@ impl<'a> Sessions<'a> {
         }
         let session = crate::db::query(
             "SELECT id, org_id, user_id, access_expires_at, refresh_expires_at,
-                    revoked_at, revoked_reason
+                    revoked_at, revoked_reason, device_label
              FROM auth_session WHERE access_token_hash = $1",
         )
         .bind(security::hash_token(access_token))
@@ -441,6 +471,10 @@ impl<'a> Sessions<'a> {
         };
 
         if should_revoke_all_sessions(Some(&session)) {
+            tracing::warn!(
+                user_id = session.user_id,
+                "refresh token reuse detected; every session of this account was revoked"
+            );
             // Two holders of one token: end every session of this person.
             crate::db::query(
                 "UPDATE auth_session SET revoked_at = now(), revoked_reason = $2
@@ -457,13 +491,20 @@ impl<'a> Sessions<'a> {
         }
 
         let now = Utc::now();
-        if session.revoked_at.is_some() || is_expired(session.refresh_expires_at, now) {
-            let (code, message) = if is_expired(session.refresh_expires_at, now) {
-                ("expired_refresh", "The session has expired. Sign in again.")
-            } else {
-                ("invalid_refresh", "The session is no longer valid.")
-            };
-            return Err(ApiError::sign_in_refused(code, message));
+        // .NET AccountService checks reuse, then RevokedAt, then expiry: a token
+        // that was logged out and LATER expired is invalid_refresh, not
+        // expired_refresh. The order is part of the wire contract.
+        if session.revoked_at.is_some() {
+            return Err(ApiError::sign_in_refused(
+                "invalid_refresh",
+                "The session is no longer valid.",
+            ));
+        }
+        if is_expired(session.refresh_expires_at, now) {
+            return Err(ApiError::sign_in_refused(
+                "expired_refresh",
+                "The session has expired. Sign in again.",
+            ));
         }
 
         // The .NET reference ends a disabled account's sessions during refresh. Do
@@ -515,7 +556,13 @@ impl<'a> Sessions<'a> {
         .bind(security::hash_token(&refresh))
         .bind(access_expires_at)
         .bind(refresh_expires_at)
-        .bind(device_label.map(str::trim).filter(|l| !l.is_empty()))
+        .bind(
+            device_label
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .or_else(|| session.device_label.clone()),
+        )
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -547,6 +594,12 @@ impl<'a> Sessions<'a> {
     /// gone is a success, because the state asked for ("this token cannot be used") is
     /// the state that holds.</para>
     pub async fn logout(&self, access_token: &str) -> Result<(), ApiError> {
+        let identity: Option<(i64, i64)> = crate::db::query_as(
+            "SELECT user_id, org_id FROM auth_session WHERE access_token_hash = $1",
+        )
+        .bind(security::hash_token(access_token))
+        .fetch_optional(self.pool)
+        .await?;
         crate::db::query(
             "UPDATE auth_session SET revoked_at = now(), revoked_reason = $2
              WHERE access_token_hash = $1 AND revoked_at IS NULL",
@@ -555,6 +608,10 @@ impl<'a> Sessions<'a> {
         .bind(reasons::LOGOUT)
         .execute(self.pool)
         .await?;
+        if let Some((user_id, org_id)) = identity {
+            self.write_audit(org_id, &user_id.to_string(), "sign-out", Some(user_id))
+                .await;
+        }
         Ok(())
     }
 }
@@ -582,7 +639,7 @@ async fn lookup_refresh_session(
 ) -> Result<Option<SessionRow>, ApiError> {
     Ok(crate::db::query(
         "SELECT id, org_id, user_id, access_expires_at, refresh_expires_at,
-                revoked_at, revoked_reason
+                revoked_at, revoked_reason, device_label
          FROM auth_session WHERE refresh_token_hash = $1",
     )
     .bind(security::hash_token(refresh_token))
@@ -601,6 +658,7 @@ fn session_row(row: crate::db::PgRow) -> SessionRow {
         refresh_expires_at: row.get("refresh_expires_at"),
         revoked_at: row.get("revoked_at"),
         revoked_reason: row.get("revoked_reason"),
+        device_label: row.get("device_label"),
     }
 }
 
@@ -651,6 +709,14 @@ mod tests {
     }
 
     #[test]
+    fn lockout_countdown_rounds_up_like_dotnet() {
+        let now = Utc::now();
+        let until = now + chrono::Duration::milliseconds(60_400);
+        assert_eq!(seconds_remaining(Some(until), now), 61);
+        assert_eq!(seconds_remaining(Some(now), now), 0);
+    }
+
+    #[test]
     fn reuse_is_detected_only_after_a_rotation() {
         let row = |reason: Option<&str>| SessionRow {
             id: 1,
@@ -660,6 +726,7 @@ mod tests {
             refresh_expires_at: Utc::now(),
             revoked_at: Some(Utc::now()),
             revoked_reason: reason.map(str::to_string),
+            device_label: None,
         };
         // Rotated-and-reused is theft: two holders, so end every session.
         assert!(should_revoke_all_sessions(Some(&row(Some(

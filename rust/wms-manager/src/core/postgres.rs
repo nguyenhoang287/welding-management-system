@@ -34,10 +34,12 @@ use sqlx_core::row::Row;
 use sqlx_postgres::{PgConnectOptions, PgConnection, PgRow, Postgres};
 
 use super::{
-    AdminUser, AuditEntry, AuthenticatedSession, BackupRecord, Error, MIGRATION_LOCK_KEY,
-    ManagerConfig, PROCESS_STATE_KEY, Result, Session, SignInRequest, TEST_PASSWORD_ITERATIONS,
-    access, checksum_hex, hash_password, hash_password_with_iterations, hash_token, needs_rehash,
-    new_token, postgres_data_directory, validate_credentials, verify_password,
+    ActiveProject, AdminAuditPage, AdminGrants, AdminRoleRecord, AdminUser, AuditEntry,
+    AuthenticatedSession, BackupRecord, DashboardStats, DayPoint, Error, FailedSignIn,
+    MIGRATION_LOCK_KEY, ManagerConfig, PROCESS_STATE_KEY, Result, Session, SignInRequest,
+    TEST_PASSWORD_ITERATIONS, access, checksum_hex, hash_password, hash_password_with_iterations,
+    hash_token, needs_rehash, new_token, postgres_data_directory, validate_credentials,
+    verify_password,
 };
 use crate::platform::ProcessState;
 use wms_core::manager::config::validate_config;
@@ -368,6 +370,30 @@ impl PgAdminStore {
         })
     }
 
+    /// The panel's failed-sign-in audit names use the prefix
+    /// "sign-in-failed:" so the dashboard's RecentFailedSignIns query can see
+    /// them. "auth.failed" was invisible there and hid a real security signal.
+    fn write_sign_in_audit(
+        &self,
+        actor_id: Option<i64>,
+        actor_name: &str,
+        action: &str,
+    ) -> Result<()> {
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            write_audit(
+                &mut *connection,
+                actor_id,
+                actor_name,
+                action,
+                Some("admin_user"),
+                None,
+            )
+            .await
+        })
+    }
+
     pub(crate) fn authenticate(&self, request: &SignInRequest) -> Result<AuthenticatedSession> {
         let username = request.username.trim();
         // Session lifetime comes from the config store, which locks the same
@@ -406,9 +432,11 @@ impl PgAdminStore {
             .is_none_or(|user| !verify_password(&request.password, &user.password_hash));
         if let Some(ref user) = stored {
             if !user.is_active {
+                self.write_sign_in_audit(Some(user.id), &user.username, "sign-in-failed:inactive")?;
                 return Err(Error::Message("This admin account is disabled.".into()));
             }
             if user.locked_until.is_some_and(|until| until > now) {
+                self.write_sign_in_audit(Some(user.id), &user.username, "sign-in-failed:locked")?;
                 return Err(Error::Message(
                     "Too many failed sign-ins. Try again after the lock expires.".into(),
                 ));
@@ -435,13 +463,20 @@ impl PgAdminStore {
                         &mut *connection,
                         Some(user.id),
                         &user.username,
-                        "auth.failed",
-                        Some("admin_session"),
+                        "sign-in-failed:wrong_password",
+                        Some("admin_user"),
                         None,
                     )
                     .await?;
                     Ok::<_, Error>(())
                 })?;
+            }
+            if stored.is_none() {
+                // Verify against a throwaway hash so an unknown name costs about
+                // as much as a wrong password; the panel does the same. The audit
+                // names the attempted account without creating one.
+                let _ = verify_password(&request.password, dummy_password_hash());
+                self.write_sign_in_audit(None, &request.username, "sign-in-failed:unknown_user")?;
             }
             return Err(Error::Message("Invalid username or password.".into()));
         }
@@ -492,8 +527,12 @@ impl PgAdminStore {
                     &mut *tx,
                     Some(user.id),
                     &user.username,
-                    "auth.login",
-                    Some("admin_session"),
+                    if request.remember {
+                        "sign-in (remember)"
+                    } else {
+                        "sign-in"
+                    },
+                    Some("admin_user"),
                     None,
                 )
                 .await?;
@@ -586,18 +625,335 @@ impl PgAdminStore {
         })
     }
 
+    pub(crate) fn stats(&self, actor: &Session, days: u32, limit: u32) -> Result<DashboardStats> {
+        self.ensure_permission(actor, access::DASHBOARD_VIEW)?;
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        let anchor = chrono::Local::now().date_naive();
+        let mut result = DashboardStats {
+            projects: None,
+            members: None,
+            app_users: None,
+            active_users: None,
+            welders: None,
+            items: None,
+            welds: None,
+            drawings: None,
+            ndt: None,
+            open_punch: None,
+            audit_series: Vec::new(),
+            weld_series: Vec::new(),
+            sign_in_series: Vec::new(),
+            active_projects: Vec::new(),
+            failed_sign_ins: Vec::new(),
+            unavailable: Vec::new(),
+        };
+        let counters: [(&str, &str); 10] = [
+            (
+                "projects",
+                "SELECT count(*) FROM project WHERE deleted_at IS NULL",
+            ),
+            ("members", "SELECT count(*) FROM project_member"),
+            ("app_users", "SELECT count(*) FROM app_user"),
+            (
+                "active_users",
+                "SELECT count(*) FROM app_user WHERE is_active = TRUE",
+            ),
+            (
+                "welders",
+                "SELECT count(*) FROM welder WHERE deleted_at IS NULL",
+            ),
+            (
+                "items",
+                "SELECT count(*) FROM item WHERE deleted_at IS NULL",
+            ),
+            ("welds", "SELECT count(*) FROM weld_event"),
+            (
+                "drawings",
+                "SELECT count(*) FROM drawing WHERE deleted_at IS NULL",
+            ),
+            ("ndt", "SELECT count(*) FROM ndt_result"),
+            (
+                "open_punch",
+                "SELECT count(*) FROM punch_item WHERE deleted_at IS NULL AND status NOT IN ('Closed','Void')",
+            ),
+        ];
+        self.block_on(async {
+            for (field, sql) in counters {
+                match sqlx_core::query::query(sql)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .and_then(|row| row.try_get::<i64, _>(0))
+                {
+                    Ok(value) => match field {
+                        "projects" => result.projects = Some(value),
+                        "members" => result.members = Some(value),
+                        "app_users" => result.app_users = Some(value),
+                        "active_users" => result.active_users = Some(value),
+                        "welders" => result.welders = Some(value),
+                        "items" => result.items = Some(value),
+                        "welds" => result.welds = Some(value),
+                        "drawings" => result.drawings = Some(value),
+                        "ndt" => result.ndt = Some(value),
+                        "open_punch" => result.open_punch = Some(value),
+                        _ => {}
+                    },
+                    Err(error) => result.unavailable.push(format!("{field}: {error}")),
+                }
+            }
+            let series: [(&str, &str); 3] = [
+                ("audit", "SELECT (created_at AT TIME ZONE 'UTC')::date::text AS day, count(*)::bigint AS n FROM audit_log GROUP BY 1"),
+                ("weld", "SELECT welded_date::text AS day, count(*)::bigint AS n FROM weld_event GROUP BY 1"),
+                ("sign_in", "SELECT (issued_at AT TIME ZONE 'UTC')::date::text AS day, count(*)::bigint AS n FROM auth_session GROUP BY 1"),
+            ];
+            for (field, sql) in series {
+                let rows = sqlx_core::query::query(sql)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .unwrap_or_default();
+                let observed = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let text: String = row.get::<String, _>("day");
+                        Some((
+                            chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()?,
+                            row.get::<i64, _>("n"),
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let points = wms_core::manager::zero_fill(anchor, days, &observed)
+                    .into_iter()
+                    .map(|(day, count)| DayPoint { day, count })
+                    .collect::<Vec<_>>();
+                match field {
+                    "audit" => result.audit_series = points,
+                    "weld" => result.weld_series = points,
+                    "sign_in" => result.sign_in_series = points,
+                    _ => {}
+                }
+            }
+            let rows = sqlx_core::query::query(
+                "SELECT p.code::text AS code, p.name, count(w.id)::bigint AS welds
+                 FROM project p LEFT JOIN weld_event w ON w.project_id = p.id
+                 WHERE p.deleted_at IS NULL GROUP BY p.id ORDER BY 3 DESC, p.code LIMIT $1",
+            )
+            .bind(limit as i64)
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap_or_default();
+            result.active_projects = rows
+                .iter()
+                .map(|row| ActiveProject {
+                    code: row.get("code"),
+                    name: row.get("name"),
+                    welds: row.get("welds"),
+                })
+                .collect();
+            let rows = sqlx_core::query::query(
+                "SELECT COALESCE(entity_id, actor_name, '?') AS who, action
+                 FROM admin_audit_log WHERE action LIKE 'sign-in-failed:%'
+                 ORDER BY created_at DESC LIMIT $1",
+            )
+            .bind(limit as i64)
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap_or_default();
+            result.failed_sign_ins = rows
+                .iter()
+                .map(|row| FailedSignIn {
+                    who: row.get("who"),
+                    reason: row
+                        .get::<String, _>("action")
+                        .trim_start_matches("sign-in-failed:")
+                        .to_string(),
+                })
+                .collect();
+            Ok::<_, Error>(())
+        })?;
+        Ok(result)
+    }
+
+    pub(crate) fn admin_roles(&self, actor: &Session) -> Result<Vec<AdminRoleRecord>> {
+        self.ensure_permission(actor, access::ADMINS_MANAGE)?;
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            let rows = sqlx_core::query::query(
+                "SELECT id, name::text, COALESCE(description, ''), is_system
+                 FROM admin_role ORDER BY name",
+            )
+            .fetch_all(&mut *connection)
+            .await?;
+            let mut result = Vec::new();
+            for row in rows {
+                let id: i64 = row.try_get(0)?;
+                let key_rows = sqlx_core::query::query(
+                    "SELECT permission_key FROM admin_role_permission WHERE role_id = $1
+                     ORDER BY permission_key",
+                )
+                .bind(id)
+                .fetch_all(&mut *connection)
+                .await?;
+                let mut permissions = std::collections::BTreeSet::new();
+                for key in key_rows {
+                    permissions.insert(key.try_get::<String, _>(0)?);
+                }
+                let member_count: i64 = sqlx_core::query::query(
+                    "SELECT count(*) FROM admin_user_role WHERE role_id = $1",
+                )
+                .bind(id)
+                .fetch_one(&mut *connection)
+                .await?
+                .try_get(0)?;
+                result.push(AdminRoleRecord {
+                    id,
+                    name: row.try_get(1)?,
+                    description: row.try_get(2)?,
+                    is_system: row.try_get(3)?,
+                    permissions,
+                    member_count,
+                });
+            }
+            Ok::<_, Error>(result)
+        })
+    }
+
+    pub(crate) fn admin_grants(&self, actor: &Session, target_id: i64) -> Result<AdminGrants> {
+        self.ensure_permission(actor, access::ADMINS_MANAGE)?;
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            let role_rows = sqlx_core::query::query(
+                "SELECT role_id FROM admin_user_role WHERE user_id = $1 ORDER BY role_id",
+            )
+            .bind(target_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let mut roles = Vec::new();
+            for row in role_rows {
+                roles.push(row.try_get::<i64, _>(0)?);
+            }
+            let key_rows = sqlx_core::query::query(
+                "SELECT permission_key FROM admin_user_permission WHERE user_id = $1
+                 ORDER BY permission_key",
+            )
+            .bind(target_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            let mut direct_permissions = Vec::new();
+            for row in key_rows {
+                direct_permissions.push(row.try_get::<String, _>(0)?);
+            }
+            Ok::<_, Error>(AdminGrants {
+                roles,
+                direct_permissions,
+            })
+        })
+    }
+
+    pub(crate) fn set_admin_grants(
+        &self,
+        actor: &Session,
+        target_id: i64,
+        role_ids: &[i64],
+        direct_permissions: &[String],
+    ) -> Result<()> {
+        self.ensure_permission(actor, access::ADMINS_MANAGE)?;
+        let known: std::collections::BTreeSet<&str> =
+            access::ALL_PERMISSIONS.iter().copied().collect();
+        let direct: std::collections::BTreeSet<String> = direct_permissions
+            .iter()
+            .filter(|key| known.contains(key.as_str()))
+            .cloned()
+            .collect();
+        let roles: std::collections::BTreeSet<i64> = role_ids.iter().copied().collect();
+        let roles_vec: Vec<i64> = roles.iter().copied().collect();
+        let direct_vec: Vec<String> = direct.iter().cloned().collect();
+        let role_ids_owned = roles_vec.clone();
+        let direct_owned = direct_vec.clone();
+        let detail = serde_json::json!({
+            "roleIds": roles_vec,
+            "directPermissions": direct_vec,
+        })
+        .to_string();
+
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            let mut tx = connection.begin().await?;
+            for role_id in &role_ids_owned {
+                let count: i64 = sqlx_core::query::query(
+                    "SELECT count(*) FROM admin_role WHERE id = $1",
+                )
+                .bind(role_id)
+                .fetch_one(&mut *tx)
+                .await?
+                .try_get(0)?;
+                if count == 0 {
+                    return Err(Error::Message(format!("No such panel role: {role_id}")));
+                }
+            }
+            sqlx_core::query::query("DELETE FROM admin_user_role WHERE user_id = $1")
+                .bind(target_id)
+                .execute(&mut *tx)
+                .await?;
+            for role_id in &role_ids_owned {
+                sqlx_core::query::query(
+                    "INSERT INTO admin_user_role(user_id, role_id) VALUES ($1, $2)",
+                )
+                .bind(target_id)
+                .bind(role_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            sqlx_core::query::query("DELETE FROM admin_user_permission WHERE user_id = $1")
+                .bind(target_id)
+                .execute(&mut *tx)
+                .await?;
+            for key in &direct_owned {
+                sqlx_core::query::query(
+                    "INSERT INTO admin_user_permission(user_id, permission_key) VALUES ($1, $2)",
+                )
+                .bind(target_id)
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // The panel stores an OBJECT in detail; to_jsonb would store this
+            // JSON text as a string scalar and break the Audit page reader.
+            sqlx_core::query::query(
+                "INSERT INTO admin_audit_log(actor_id, actor_name, action, target, detail, created_at)
+                 VALUES ($1, $2, 'admin.update', $3, $4::jsonb, $5)",
+            )
+            .bind(actor.user_id)
+            .bind(&actor.username)
+            .bind(target_id.to_string())
+            .bind(detail)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await?;
+            sqlx_core::query::query(
+                "UPDATE admin_session SET revoked_at = now(), revoked_reason = 'Revoked'
+                 WHERE user_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(())
+        })
+    }
+
     pub(crate) fn permissions(&self, session: &Session) -> Result<BTreeSet<String>> {
         let mut connection = self.lock();
         self.ensure_connected(&mut connection)?;
-        // Re-resolve the session ROW before trusting any field of the struct:
-        // the caller may hold a stale copy from a session file while the
-        // database has already revoked it, disabled the account or demoted
-        // its SuperAdmin flag (that flag check is what stops a demoted
-        // admin's old struct from answering with the whole catalogue).
-        let keys = self.block_on(async {
-            verify_session_on(&mut *connection, session).await?;
-            if session.is_superadmin {
-                return Ok::<_, Error>(Vec::new());
+        // The caller may hold a session struct from before a grant change.
+        // Re-read the live flag and keys so a demotion applies on the NEXT
+        // request, with no UI reload and no sign-out (PanelGuard freshness).
+        let (superadmin, keys) = self.block_on(async {
+            let superadmin = verify_session_live(&mut *connection, session).await?;
+            if superadmin {
+                return Ok::<_, Error>((true, Vec::new()));
             }
             let rows = sqlx_core::query::query(
                 "SELECT permission_key FROM admin_role_permission rp
@@ -610,14 +966,11 @@ impl PgAdminStore {
             let keys = rows
                 .iter()
                 .map(|row| row.try_get::<String, _>(0))
-                .collect::<std::result::Result<Vec<String>, _>>()?;
-            Ok::<_, Error>(keys)
+                .collect::<std::result::Result<Vec<String>, _>>()
+                .map_err(Error::from)?;
+            Ok::<_, Error>((false, keys))
         })?;
-        Ok(access::effective_permissions(
-            session.is_superadmin,
-            keys,
-            Vec::new(),
-        ))
+        Ok(access::effective_permissions(superadmin, keys, Vec::new()))
     }
 
     pub(crate) fn ensure_permission(&self, session: &Session, permission: &str) -> Result<()> {
@@ -784,6 +1137,72 @@ impl PgAdminStore {
             .await?;
             tx.commit().await?;
             Ok::<_, Error>(())
+        })
+    }
+
+    pub(crate) fn admin_audit_page(
+        &self,
+        actor: &Session,
+        actor_id: Option<i64>,
+        query: Option<&str>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<AdminAuditPage> {
+        self.ensure_permission(actor, access::AUDIT_VIEW)?;
+        let page = page.max(1);
+        let size = page_size.clamp(1, 200);
+        let pattern = query.unwrap_or_default().trim().to_string();
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        let (total, rows) = self.block_on(async {
+            let total: i64 = sqlx_core::query::query(
+                "SELECT count(*) FROM admin_audit_log
+                 WHERE ($1::bigint IS NULL OR actor_id = $1)
+                   AND ($2 = '' OR action ILIKE '%' || $2 || '%'
+                        OR COALESCE(target, '') ILIKE '%' || $2 || '%'
+                        OR actor_name ILIKE '%' || $2 || '%')",
+            )
+            .bind(actor_id)
+            .bind(&pattern)
+            .fetch_one(&mut *connection)
+            .await?
+            .try_get(0)?;
+            let rows = sqlx_core::query::query(
+                "SELECT id, actor_id, actor_name, action, target, detail::text, created_at
+                 FROM admin_audit_log
+                 WHERE ($1::bigint IS NULL OR actor_id = $1)
+                   AND ($2 = '' OR action ILIKE '%' || $2 || '%'
+                        OR COALESCE(target, '') ILIKE '%' || $2 || '%'
+                        OR actor_name ILIKE '%' || $2 || '%')
+                 ORDER BY id DESC LIMIT $3 OFFSET $4",
+            )
+            .bind(actor_id)
+            .bind(&pattern)
+            .bind(size as i64)
+            .bind((page - 1) as i64 * size as i64)
+            .fetch_all(&mut *connection)
+            .await?;
+            Ok::<_, Error>((total, rows))
+        })?;
+        let items = rows
+            .iter()
+            .map(|row| {
+                Ok(AuditEntry {
+                    id: row.try_get(0)?,
+                    actor_id: row.try_get(1)?,
+                    actor_name: row.try_get(2)?,
+                    action: row.try_get(3)?,
+                    target: row.try_get(4)?,
+                    detail: unwrap_json_detail(row.try_get(5)?),
+                    created_at: row.try_get(6)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(AdminAuditPage {
+            items,
+            total,
+            page,
+            page_count: (total as u64).div_ceil(size as u64) as u32,
         })
     }
 
@@ -1098,6 +1517,30 @@ async fn active_superadmin_count(executor: &mut PgConnection) -> Result<u32> {
 /// unchanged. Every Session-taking operation goes through here (directly or
 /// via `permissions`), so a struct carried over from a session file cannot
 /// outlive a revocation, a disabled account or a demotion.
+/// Fresh-permission fence: the session must still be live, but its SuperAdmin
+/// flag is RE-READ from the row. .NET AdminContext does the same on every
+/// request; refusing a demoted actor outright would hide the new grant set
+/// behind a session error instead of answering with the rights it now has.
+async fn verify_session_live(executor: &mut PgConnection, session: &Session) -> Result<bool> {
+    let row = sqlx_core::query::query(
+        "SELECT u.is_superadmin FROM admin_session s JOIN admin_user u ON u.id = s.user_id
+         WHERE s.id = $1 AND s.user_id = $2 AND s.revoked_at IS NULL
+           AND s.expires_at > $3 AND u.is_active
+         LIMIT 1",
+    )
+    .bind(session.id)
+    .bind(session.user_id)
+    .bind(Utc::now())
+    .fetch_optional(executor)
+    .await?;
+    match row {
+        Some(row) => Ok(row.try_get::<bool, _>(0)?),
+        None => Err(Error::Message(
+            "The admin session has expired or was revoked. Sign in again.".into(),
+        )),
+    }
+}
+
 async fn verify_session_on(executor: &mut PgConnection, session: &Session) -> Result<()> {
     let live = sqlx_core::query::query(
         "SELECT 1 FROM admin_session s JOIN admin_user u ON u.id = s.user_id
@@ -1174,6 +1617,17 @@ where
         ));
     }
     Ok(id)
+}
+
+/// One throwaway hash for unknown usernames, generated once. Hashing a random
+/// token costs the same as a real verification, so timing cannot enumerate
+/// which admin names exist.
+fn dummy_password_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let token = new_token().unwrap_or_default();
+        hash_password(&token).unwrap_or_default()
+    })
 }
 
 async fn write_audit(
@@ -1564,6 +2018,29 @@ mod tests {
             1,
             "a failed sign-in counts the attempt"
         );
+        assert_eq!(
+            scratch_text(
+                &reader,
+                "SELECT action FROM admin_audit_log ORDER BY id DESC LIMIT 1"
+            ),
+            "sign-in-failed:wrong_password",
+            "the dashboard's RecentFailedSignIns filters on this prefix"
+        );
+        assert!(
+            db.authenticate(&SignInRequest {
+                username: "no-such-admin".into(),
+                password: "irrelevant".into(),
+                remember: false,
+            })
+            .is_err()
+        );
+        assert_eq!(
+            scratch_text(
+                &reader,
+                "SELECT action FROM admin_audit_log ORDER BY id DESC LIMIT 1"
+            ),
+            "sign-in-failed:unknown_user"
+        );
         let authenticated = db
             .authenticate(&SignInRequest {
                 username: "wmsmgrtestadmin".into(), // citext: any casing signs in
@@ -1662,7 +2139,7 @@ mod tests {
         let entries = db.audit(&session, 100).unwrap();
         let actions: Vec<&str> = entries.iter().map(|entry| entry.action.as_str()).collect();
         assert!(actions.contains(&"admin.create"));
-        assert!(actions.contains(&"auth.login"));
+        assert!(actions.contains(&"sign-in"));
         assert!(actions.contains(&"server.start"));
         assert!(
             actions.first() == Some(&"server.start"),
@@ -1954,6 +2431,18 @@ mod tests {
             .unwrap();
     }
 
+    fn scratch_text(store: &PgAdminStore, sql: &str) -> String {
+        let mut connection = store.lock();
+        store.ensure_connected(&mut connection).unwrap();
+        store
+            .block_on(async {
+                let row = sqlx_core::query::query(sql)
+                    .fetch_one(&mut *connection)
+                    .await?;
+                Ok::<_, Error>(row.try_get::<String, _>(0)?)
+            })
+            .unwrap()
+    }
     fn scratch_scalar(store: &PgAdminStore, sql: &str) -> i64 {
         let mut connection = store.lock();
         store.ensure_connected(&mut connection).unwrap();

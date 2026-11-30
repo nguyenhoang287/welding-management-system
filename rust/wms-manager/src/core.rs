@@ -43,6 +43,25 @@ pub struct AdminUser {
     pub created_at: DateTime<Utc>,
 }
 
+/// A panel role as the AdminUsers form needs it: the catalogue row plus the
+/// keys it grants and how many admins currently hold it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminRoleRecord {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub is_system: bool,
+    pub permissions: std::collections::BTreeSet<String>,
+    pub member_count: i64,
+}
+
+/// The grant set of one admin, for the editor form.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminGrants {
+    pub roles: Vec<i64>,
+    pub direct_permissions: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Session {
     pub id: i64,
@@ -61,6 +80,58 @@ pub struct AuditEntry {
     pub target: Option<String>,
     pub detail: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// One day of a dashboard trend series. Oldest first, with missing days
+/// inserted as zero by wms_core::manager::zero_fill.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DayPoint {
+    pub day: chrono::NaiveDate,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveProject {
+    pub code: String,
+    pub name: String,
+    pub welds: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdminAuditPage {
+    pub items: Vec<AuditEntry>,
+    pub total: i64,
+    pub page: u32,
+    pub page_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedSignIn {
+    pub who: String,
+    pub reason: String,
+}
+
+/// The panel dashboard reads the SAME live database as the .NET panel. Each
+/// counter has its own Option: one missing or broken operational table blanks
+/// one card, never the whole page (Dashboard.razor's per-card isolation).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DashboardStats {
+    pub projects: Option<i64>,
+    pub members: Option<i64>,
+    pub app_users: Option<i64>,
+    pub active_users: Option<i64>,
+    pub welders: Option<i64>,
+    pub items: Option<i64>,
+    pub welds: Option<i64>,
+    pub drawings: Option<i64>,
+    pub ndt: Option<i64>,
+    pub open_punch: Option<i64>,
+    pub audit_series: Vec<DayPoint>,
+    pub weld_series: Vec<DayPoint>,
+    pub sign_in_series: Vec<DayPoint>,
+    pub active_projects: Vec<ActiveProject>,
+    pub failed_sign_ins: Vec<FailedSignIn>,
+    pub unavailable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -345,6 +416,64 @@ impl AdminDb {
             }
             Backend::Postgres(store) => {
                 store.update_admin(actor, target_id, is_active, is_superadmin)
+            }
+        }
+    }
+
+    pub fn stats(&self, actor: &Session, days: u32, limit: u32) -> Result<DashboardStats> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => sqlite::stats(connection, actor, days, limit),
+            Backend::Postgres(store) => store.stats(actor, days, limit),
+        }
+    }
+
+    pub fn admin_roles(&self, actor: &Session) -> Result<Vec<AdminRoleRecord>> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => sqlite::admin_roles(connection, actor),
+            Backend::Postgres(store) => store.admin_roles(actor),
+        }
+    }
+
+    pub fn admin_grants(&self, actor: &Session, target_id: i64) -> Result<AdminGrants> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => sqlite::admin_grants(connection, actor, target_id),
+            Backend::Postgres(store) => store.admin_grants(actor, target_id),
+        }
+    }
+
+    /// Replace an admin's role/direct grants. Access changes revoke that
+    /// admin's sessions so a token minted under the old grant set dies here.
+    pub fn set_admin_grants(
+        &mut self,
+        actor: &Session,
+        target_id: i64,
+        role_ids: &[i64],
+        direct_permissions: &[String],
+    ) -> Result<()> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => {
+                sqlite::set_admin_grants(connection, actor, target_id, role_ids, direct_permissions)
+            }
+            Backend::Postgres(store) => {
+                store.set_admin_grants(actor, target_id, role_ids, direct_permissions)
+            }
+        }
+    }
+
+    pub fn admin_audit_page(
+        &self,
+        actor: &Session,
+        actor_id: Option<i64>,
+        query: Option<&str>,
+        page: u32,
+        page_size: u32,
+    ) -> Result<AdminAuditPage> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => {
+                sqlite::admin_audit_page(connection, actor, actor_id, query, page, page_size)
+            }
+            Backend::Postgres(store) => {
+                store.admin_audit_page(actor, actor_id, query, page, page_size)
             }
         }
     }

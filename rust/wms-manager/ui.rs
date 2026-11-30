@@ -33,7 +33,7 @@ use dioxus::prelude::*;
 use wms_core::manager::access;
 use wms_core::manager::config::{
     BackupConfig, ManagerConfig, PostgresConfig, SecurityConfig, ServerConfig, default_data_dir,
-    validate_config,
+    describe_extra_args, parse_extra_args, validate_config,
 };
 // The project-permission catalogue is CODE in wms-core, exactly like the .NET
 // panel reads WMS.Domain.Security.ProjectPermissions: the roles screen renders
@@ -46,7 +46,10 @@ use wms_ui::{
     ToastItem, ToastStack, all_css,
 };
 
-use crate::core::{self, AdminDb, AuthenticatedSession, BackupOptions, SignInRequest};
+use crate::core::{
+    self, AdminDb, AdminGrants, AdminRoleRecord, AuthenticatedSession, BackupOptions, SignInRequest,
+};
+use crate::platform::{self, MachineHealth};
 use crate::service::ManagerService;
 
 /// How many audit rows the log page asks for. The CLI default, kept identical
@@ -150,6 +153,15 @@ async fn block_health(config: ManagerConfig) -> (bool, Option<u128>) {
     ManagerService::probe_health(&config).await
 }
 
+/// Machine health reads Windows counters on a blocking thread; the first call
+/// only primes the CPU sampler, so refresh takes a second reading 300 ms later
+/// exactly like the .NET dashboard does.
+async fn block_machine() -> MachineHealth {
+    tokio::task::spawn_blocking(platform::machine_health)
+        .await
+        .unwrap_or_else(|_| platform::machine_health())
+}
+
 async fn block_perms(manager: ManagerService) -> Result<BTreeSet<String>, String> {
     tokio::task::spawn_blocking(move || {
         manager
@@ -161,11 +173,51 @@ async fn block_perms(manager: ManagerService) -> Result<BTreeSet<String>, String
     .map_err(|join| format!("Permission task failed: {join}"))?
 }
 
-async fn block_audit(manager: ManagerService) -> Result<Vec<core::AuditEntry>, String> {
+async fn block_stats(manager: ManagerService) -> Result<core::DashboardStats, String> {
     tokio::task::spawn_blocking(move || {
         manager
             .db()
-            .audit(manager.session(), AUDIT_LIMIT)
+            .stats(manager.session(), 14, 8)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|join| format!("Stats task failed: {join}"))?
+}
+
+async fn block_admin_roles(manager: ManagerService) -> Result<Vec<AdminRoleRecord>, String> {
+    tokio::task::spawn_blocking(move || {
+        manager
+            .db()
+            .admin_roles(manager.session())
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|join| format!("Role task failed: {join}"))?
+}
+
+async fn block_admin_grants(
+    manager: ManagerService,
+    target_id: i64,
+) -> Result<AdminGrants, String> {
+    tokio::task::spawn_blocking(move || {
+        manager
+            .db()
+            .admin_grants(manager.session(), target_id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|join| format!("Grant task failed: {join}"))?
+}
+
+async fn block_audit_page(
+    manager: ManagerService,
+    query: String,
+    page: u32,
+) -> Result<core::AdminAuditPage, String> {
+    tokio::task::spawn_blocking(move || {
+        manager
+            .db()
+            .admin_audit_page(manager.session(), None, Some(&query), page, 50)
             .map_err(|error| error.to_string())
     })
     .await
@@ -683,10 +735,17 @@ pub fn App() -> Element {
     // Signed-in data.
     let mut status = use_signal(|| None::<core::StatusOutput>);
     let mut health = use_signal(|| None::<(bool, Option<u128>)>);
+    let mut machine = use_signal(|| None::<MachineHealth>);
+    let mut stats = use_signal(|| None::<core::DashboardStats>);
     let mut audit_entries = use_signal(Vec::<core::AuditEntry>::new);
     let mut audit_loaded = use_signal(|| false);
+    let mut audit_query = use_signal(String::new);
+    let mut audit_page_no = use_signal(|| 1u32);
+    let mut audit_page = use_signal(|| None::<core::AdminAuditPage>);
     let mut admins = use_signal(Vec::<core::AdminUser>::new);
     let mut admins_loaded = use_signal(|| false);
+    let mut admin_roles = use_signal(Vec::<AdminRoleRecord>::new);
+    let mut grants_editor = use_signal(|| None::<(i64, Vec<i64>, Vec<String>)>);
     let mut backups = use_signal(Vec::<core::BackupRecord>::new);
     let mut backups_loaded = use_signal(|| false);
     let mut confirm = use_signal(|| None::<AppConfirm>);
@@ -755,7 +814,21 @@ pub fn App() -> Element {
                 Ok(value) => status.set(Some(value)),
                 Err(message) => push_toast(message, true),
             }
+            let for_stats = manager.clone();
+            spawn(async move {
+                match block_stats(for_stats).await {
+                    Ok(value) => stats.set(Some(value)),
+                    Err(message) => push_toast(message, true),
+                }
+            });
             health.set(Some(block_health(config).await));
+            let first = block_machine().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let second = block_machine().await;
+            machine.set(Some(MachineHealth {
+                cpu_percent: second.cpu_percent.or(first.cpu_percent),
+                ..second
+            }));
         });
     };
 
@@ -763,10 +836,13 @@ pub fn App() -> Element {
         let Some(manager) = service.read().clone() else {
             return;
         };
+        let query = audit_query();
+        let page_no = audit_page_no();
         spawn(async move {
-            match block_audit(manager).await {
-                Ok(entries) => {
-                    audit_entries.set(entries);
+            match block_audit_page(manager, query, page_no).await {
+                Ok(page) => {
+                    audit_entries.set(page.items.clone());
+                    audit_page.set(Some(page));
                     audit_loaded.set(true);
                 }
                 Err(message) => {
@@ -793,6 +869,15 @@ pub fn App() -> Element {
                 }
             }
         });
+        let for_roles = service.read().clone();
+        if let Some(manager) = for_roles {
+            spawn(async move {
+                match block_admin_roles(manager).await {
+                    Ok(roles) => admin_roles.set(roles),
+                    Err(message) => push_toast(message, true),
+                }
+            });
+        }
     };
 
     let load_backups_now = move || {
@@ -1373,12 +1458,52 @@ pub fn App() -> Element {
     };
 
     let on_reload_backups = move |_| load_backups_now();
+    let on_search_audit = move |(query, page): (String, u32)| {
+        audit_query.set(query);
+        audit_page_no.set(page);
+        load_audit_now();
+    };
+
     let on_reload_audit = move |_| load_audit_now();
     let on_reload_admins = move |_| load_admins_now();
     let on_reload_ws_audit = move |_| load_ws_audit_now();
     let on_reload_roles = move |_| load_roles_now();
     let on_reload_users = move |_| load_users_now();
     let on_reload_sessions = move |_| load_sessions_now();
+
+    let on_close_grants_handler = move |_| grants_editor.set(None);
+
+    let on_open_grants = move |target_id: i64| {
+        let Some(manager) = service.read().clone() else {
+            return;
+        };
+        spawn(async move {
+            match block_admin_grants(manager, target_id).await {
+                Ok(grants) => {
+                    grants_editor.set(Some((target_id, grants.roles, grants.direct_permissions)))
+                }
+                Err(message) => push_toast(message, true),
+            }
+        });
+    };
+
+    let on_save_grants = move |(target_id, roles, permissions): (i64, Vec<i64>, Vec<String>)| {
+        run(
+            "admins.grants",
+            Box::new(move |manager: ManagerService| {
+                let mut db = manager.db().clone();
+                let result = db
+                    .set_admin_grants(manager.session(), target_id, &roles, &permissions)
+                    .map(|()| format!("Admin #{target_id} grants updated."))
+                    .map_err(|error| error.to_string());
+                let mut outcome = WorkOutcome::from_result(result);
+                if !outcome.is_error {
+                    outcome.reload_admins = true;
+                }
+                (manager, outcome)
+            }),
+        );
+    };
 
     let on_create_admin =
         move |(name, pass, display, superadmin): (String, String, String, bool)| {
@@ -1891,7 +2016,9 @@ pub fn App() -> Element {
                             status: status(),
                             config: view.manager.config().clone(),
                             health: health(),
-                            can_view: view.granted.contains(access::SERVERS_VIEW),
+                            machine: machine.read().clone(),
+                            stats: stats.read().clone(),
+                            can_view: view.granted.contains(access::DASHBOARD_VIEW),
                             can_control: view.granted.contains(access::SERVERS_CONTROL),
                             busy: busy(),
                             on_refresh,
@@ -1924,7 +2051,9 @@ pub fn App() -> Element {
                     Route::Audit => rsx! {
                         AuditPage {
                             entries: audit_entries(),
+                            audit_page: audit_page(),
                             loaded: audit_loaded(),
+                            on_search_audit,
                             can_view: view.granted.contains(access::AUDIT_VIEW),
                             on_reload: on_reload_audit,
                             is_sqlite: on_sqlite,
@@ -1944,6 +2073,11 @@ pub fn App() -> Element {
                             on_create: on_create_admin,
                             on_set_active: on_set_admin_active,
                             on_set_super: on_set_admin_super,
+                            roles: admin_roles(),
+                            grants_editor: grants_editor(),
+                            on_open_grants,
+                            on_save_grants,
+                            on_close_grants: on_close_grants_handler,
                         }
                     },
                     Route::Members => rsx! {
@@ -2270,6 +2404,8 @@ fn DashboardPage(
     status: Option<core::StatusOutput>,
     config: ManagerConfig,
     health: Option<(bool, Option<u128>)>,
+    machine: Option<MachineHealth>,
+    stats: Option<core::DashboardStats>,
     can_view: bool,
     can_control: bool,
     busy: Option<&'static str>,
@@ -2285,7 +2421,7 @@ fn DashboardPage(
                 sub: Some("Server status and controls".into()),
             }
             Forbidden {
-                title: "This screen needs the servers.view permission.",
+                title: "This screen needs the dashboard.view permission.",
                 detail: Some(
                     "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
                 ),
@@ -2444,6 +2580,51 @@ fn DashboardPage(
             StatCard { label: "Configuration".to_string(), value: cfg_value, pill: cfg_pill, note: Some(cfg_note) }
         }
 
+        div { class: "stats",
+            if let Some(ref health) = machine {
+                StatCard {
+                    label: "CPU".to_string(),
+                    value: health.cpu_percent.map(|value| format!("{value:.1}%")).unwrap_or_else(|| "—".into()),
+                    pill: None,
+                    note: Some("Two samples, 300 ms apart".into()),
+                }
+                StatCard {
+                    label: "Memory".to_string(),
+                    value: match (health.memory_used_bytes, health.memory_total_bytes) {
+                        (Some(used), Some(total)) => format!("{:.1} / {:.1} GiB", wms_core::manager::gib(used), wms_core::manager::gib(total)),
+                        _ => "—".into(),
+                    },
+                    pill: None,
+                    note: Some("Physical memory".into()),
+                }
+                StatCard {
+                    label: "Fixed drives".to_string(),
+                    value: health.disks.len().to_string(),
+                    pill: None,
+                    note: health.disks.first().map(|disk| format!("{}: {:.1}% used", disk.name, disk.percent)),
+                }
+            }
+        }
+
+        if let Some(ref dashboard) = stats {
+            div { class: "stats",
+                StatCard { label: "Projects".to_string(), value: dashboard.projects.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "Members".to_string(), value: dashboard.members.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "Welders".to_string(), value: dashboard.welders.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: Some("Company-wide".into()) }
+                StatCard { label: "Open NDT punch".to_string(), value: dashboard.open_punch.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+            }
+            Card {
+                title: "14-day activity".to_string(),
+                hint: Some("Days with no events are zeroes, not gaps.".into()),
+                p { class: "muted small",
+                    "Audit {dashboard.audit_series.iter().map(|point| point.count).sum::<i64>()} · welds {dashboard.weld_series.iter().map(|point| point.count).sum::<i64>()} · sign-ins {dashboard.sign_in_series.iter().map(|point| point.count).sum::<i64>()}"
+                }
+                if !dashboard.unavailable.is_empty() {
+                    p { class: "muted small", "Some dashboard data is unavailable in this storage mode." }
+                }
+            }
+        }
+
         div { class: "grid2",
             Card {
                 title: "Server control".to_string(),
@@ -2495,7 +2676,7 @@ fn DashboardPage(
                         }
                         if !config.server.extra_args.is_empty() {
                             dt { "Extra arguments" }
-                            dd { "{config.server.extra_args.join(\" \")}" }
+                            dd { "{describe_extra_args(&config.server.extra_args)}" }
                         }
                         dt { "Log path" }
                         dd { "{config.server.log_path.display()}" }
@@ -2874,15 +3055,11 @@ fn build_config(draft: &SettingsDraft, current: &ManagerConfig) -> Result<Manage
         server: ServerConfig {
             executable: PathBuf::from(trimmed(&draft.executable)),
             working_directory: optional_path(&draft.working_directory),
-            // One argv item per whitespace run. An argument that itself
-            // contains a space cannot be expressed here, and the field's hint
-            // says so — the alternative (a JSON editor) is what this form
-            // exists to remove.
-            extra_args: draft
-                .extra_args
-                .split_whitespace()
-                .map(str::to_string)
-                .collect(),
+            // The same allow-list the panel backend enforces on save. Quoted
+            // values stay one argv item, and --migrate/--create-admin/--password
+            // are refused before a process can be launched with them.
+            extra_args: parse_extra_args(&draft.extra_args)
+                .map_err(|error| format!("ExtraArgs: {error}"))?,
             api_url: trimmed(&draft.api_url),
             health_timeout_ms: health_timeout_ms as u64,
             log_path: PathBuf::from(trimmed(&draft.log_path)),
@@ -3201,14 +3378,18 @@ fn BackupsPage(
 #[component]
 fn AuditPage(
     entries: Vec<core::AuditEntry>,
+    audit_page: Option<core::AdminAuditPage>,
     loaded: bool,
     can_view: bool,
     on_reload: EventHandler<()>,
+    on_search_audit: EventHandler<(String, u32)>,
     is_sqlite: bool,
     ws_page: Option<core::WorkspaceAuditPage>,
     ws_loaded: bool,
     on_reload_ws: EventHandler<()>,
 ) -> Element {
+    let mut audit_query_value = use_signal(String::new);
+    let audit_page_no_signal = use_signal(|| 1u32);
     if !can_view {
         return rsx! {
             PageHead {
@@ -3268,6 +3449,9 @@ fn AuditPage(
         })
         .unwrap_or_default();
 
+    let pager = audit_page
+        .clone()
+        .map(|page| (page.page, page.page_count, page.total));
     rsx! {
         PageHead {
             title: "Audit log",
@@ -3278,6 +3462,20 @@ fn AuditPage(
                 class: "btn",
                 onclick: move |_| on_reload.call(()),
                 "Refresh manager audit"
+            }
+        }
+
+        div { class: "inline-form",
+            TextInput {
+                value: "{audit_query_value}",
+                aria_label: Some("Search the panel audit trail".into()),
+                placeholder: Some("Action / target / actor".into()),
+                oninput: move |value| audit_query_value.set(value),
+            }
+            button {
+                class: "btn",
+                onclick: move |_| on_search_audit.call((audit_query_value(), audit_page_no_signal())),
+                "Tìm"
             }
         }
 
@@ -3304,6 +3502,25 @@ fn AuditPage(
                     rows,
                     wide: true,
                 }
+
+            div { class: "btn-row",
+                if let Some((page_current, page_last, total)) = pager {
+                    button {
+                        class: "btn btn-sm",
+                        disabled: page_current <= 1,
+                        onclick: move |_| on_search_audit.call((audit_query_value(), page_current - 1)),
+                        "← Trước"
+                    }
+                    span { class: "muted small", "{total} hành động · trang {page_current}/{page_last}" }
+                    button {
+                        class: "btn btn-sm",
+                        disabled: page_current >= page_last,
+                        onclick: move |_| on_search_audit.call((audit_query_value(), page_current + 1)),
+                        "Sau →"
+                    }
+                }
+            }
+
             }
         }
 
@@ -3373,13 +3590,30 @@ fn AdminsPage(
     on_create: EventHandler<(String, String, String, bool)>,
     on_set_active: EventHandler<(i64, bool, bool)>,
     on_set_super: EventHandler<(i64, bool, bool)>,
+    roles: Vec<AdminRoleRecord>,
+    grants_editor: Option<(i64, Vec<i64>, Vec<String>)>,
+    on_open_grants: EventHandler<i64>,
+    on_save_grants: EventHandler<(i64, Vec<i64>, Vec<String>)>,
+    on_close_grants: EventHandler<()>,
 ) -> Element {
     let mut create_open = use_signal(|| false);
+    let mut grant_role_ids = use_signal(std::collections::BTreeSet::<i64>::new);
+    let mut grant_permissions = use_signal(std::collections::BTreeSet::<String>::new);
     let mut new_username = use_signal(String::new);
     let mut new_display = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let mut new_super = use_signal(|| false);
     let mut create_error = use_signal(|| None::<String>);
+    let mut grant_editor = use_signal(|| grants_editor.clone());
+    let role_list: Vec<(i64, String)> = roles
+        .iter()
+        .map(|role| {
+            (
+                role.id,
+                format!("{} — {} holder(s)", role.name, role.member_count),
+            )
+        })
+        .collect();
     let mut pending = use_signal(|| None::<AdminConfirm>);
 
     if !can_manage {
@@ -3398,6 +3632,8 @@ fn AdminsPage(
     }
 
     let now = Utc::now();
+    let grants_editor_ref = grants_editor.clone();
+    let _roles_for_dialog = roles.clone();
     let rows: Vec<Row> = admins
         .iter()
         .map(|user| {
@@ -3449,8 +3685,23 @@ fn AdminsPage(
                 let for_deactivate = user.clone();
                 let for_activate = user.clone();
                 let for_super = user.clone();
+                let value = grants_editor_ref.clone();
+                let for_grants = user.clone();
                 rsx! {
                     div { class: "card-actions",
+                        button {
+                            class: "btn ghost sm",
+                            disabled: busy.is_some(),
+                            onclick: move |_| {
+                                let existing = value.clone().unwrap_or((
+                                    for_grants.id, Vec::new(), Vec::new()
+                                ));
+                                grant_role_ids.set(existing.1.into_iter().collect());
+                                grant_permissions.set(existing.2.into_iter().collect());
+                                on_open_grants.call(for_grants.id);
+                            },
+                            "Grants…"
+                        }
                         if user.is_active {
                             button {
                                 class: "btn ghost sm",
@@ -3660,6 +3911,53 @@ fn AdminsPage(
                 }),
             }
         }
+
+        if grants_editor.is_some() {
+            Dialog {
+                title: "Panel roles and direct permissions".to_string(),
+                detail: Some("Changing access revokes every manager session of this account. SuperAdmin already has the whole catalogue; the pickers apply to non-SuperAdmin accounts.".into()),
+                on_close: move |_| grant_editor.set(None),
+                children: rsx! {
+                    for (role_id, role_label) in role_list.clone() {
+                        Checkbox {
+                            label: role_label,
+                            checked: grant_editor().as_ref().is_some_and(|entry| entry.1.contains(&role_id)),
+                            onchange: move |checked| {
+                                let Some((id, mut roles, permissions)) = grant_editor() else { return };
+                                if checked { roles.push(role_id); } else { roles.retain(|value| *value != role_id); }
+                                grant_editor.set(Some((id, roles, permissions)));
+                            },
+                        }
+                    }
+                    for key in access::ALL_PERMISSIONS.iter() {
+                        Checkbox {
+                            label: format!("{} — {}", panel_permission_label(key), key),
+                            checked: grant_editor().as_ref().is_some_and(|entry| entry.2.contains(&key.to_string())),
+                            onchange: move |checked| {
+                                let Some((id, roles, mut permissions)) = grant_editor() else { return };
+                                if checked { permissions.push(key.to_string()); } else { permissions.retain(|value| value != *key); }
+                                grant_editor.set(Some((id, roles, permissions)));
+                            },
+                        }
+                    }
+                },
+                footer: Some(rsx! {
+                    button {
+                        class: "btn primary",
+                        disabled: busy.is_some(),
+                        onclick: move |_| {
+                            if let Some((id, roles, permissions)) = grant_editor() {
+                                on_save_grants.call((id, roles, permissions));
+                            }
+                            grant_editor.set(None);
+                            on_close_grants.call(());
+                        },
+                        "Save grants"
+                    }
+                }),
+            }
+        }
+
 
         ConfirmDialog {
             open: confirm_open,
@@ -5400,5 +5698,22 @@ fn MyAccountPage(
                 }),
             }
         }
+    }
+}
+
+fn panel_permission_label(key: &str) -> &'static str {
+    match key {
+        "servers.view" => "Xem máy chủ",
+        "servers.control" => "Điều khiển máy chủ",
+        "admins.manage" => "Quản lý tài khoản quản trị",
+        "roles.manage" => "Quản lý vai trò dự án",
+        "members.manage" => "Quản lý thành viên dự án",
+        "settings.view" => "Xem cấu hình",
+        "settings.update" => "Sửa cấu hình",
+        "backup.manage" => "Sao lưu và khôi phục",
+        "audit.view" => "Xem nhật ký",
+        "dashboard.view" => "Xem bảng điều khiển",
+        "sessions.view" => "Xem phiên đăng nhập",
+        _ => "Quyền không xác định",
     }
 }

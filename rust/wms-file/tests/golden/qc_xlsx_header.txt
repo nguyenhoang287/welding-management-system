@@ -2,4 +2,4 @@ BÁO CÁO KIỂM SOÁT CHẤT LƯỢNG
 Dự án: Dự án mẫu tiếng Việt (W2M-DEMO)
 Ngày xuất: 29-11-2026 08:05 UTC · Rule: QC-RULES-1
 Kỳ: 01-11-2026 — 29-11-2026 (ngày kiểm tra; request chưa có kết quả dùng ngày yêu cầu)
-Số lượt: 2 · Accept: 1 · Chưa đạt: 1 · Pending: 0 · Số lỗi: 3 · Mối QC hoàn tất: 1
+Số lượt: 2 · Accept: 1 · Chưa đạt: 1 · Pending: 0 · Lỗi: 3 · Mối QC hoàn tất: 1

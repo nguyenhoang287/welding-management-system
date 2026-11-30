@@ -466,7 +466,9 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
         "delete stays soft"
     );
 
-    let audit = db::query("SELECT action, actor_id, project_id, before_json::text, after_json::text, diff_json::text FROM audit_log ORDER BY id")
+    // Auth now writes its own facts into the same trail; scope this assertion
+    // to the register rows it is actually checking.
+    let audit = db::query("SELECT action, actor_id, project_id, before_json::text, after_json::text, diff_json::text FROM audit_log WHERE entity = 'material' ORDER BY id")
         .fetch_all(pool)
         .await
         .expect("read audit");
@@ -483,6 +485,73 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
         serde_json::from_str(&audit[1].get::<String, _>("diff_json")).expect("audit diff is JSON");
     assert_eq!(update_diff["fields"]["description"]["after"], "Changed");
     assert_eq!(update_diff["fields"]["extra"]["after"], Value::Null);
+
+    // Weld Map settings are project configuration: the PUT writes project.weld_map,
+    // carries the project version (409 when stale), and needs project.edit - the
+    // material editor deliberately does not have that key.
+    let admin_token = wms_server::auth::Sessions::new(pool)
+        .sign_in("admin", TEST_PASSWORD, Some("weld-map settings parity"))
+        .await
+        .expect("admin signs in")
+        .access_token;
+    let path = "/api/v1/projects/MAT/weld-map-settings";
+    let current = send_json(&app, &admin_token, "GET", path, Value::Null).await;
+    assert_eq!(current.0, StatusCode::OK, "{current:?}");
+    let version = current.1["version"].as_i64().expect("project version") as i32;
+    let mut settings = current.1["settings"].clone();
+
+    // The editor can read the settings but must not be able to change project
+    // configuration; a well-formed body is required so the gate, not the JSON
+    // extractor, makes that decision.
+    let forbidden = send_json(
+        &app,
+        &access_token,
+        "PUT",
+        path,
+        json!({ "version": version, "settings": settings }),
+    )
+    .await;
+    assert_eq!(forbidden.0, StatusCode::FORBIDDEN, "{forbidden:?}");
+
+    settings["columns"][0]["header"] = json!("Project code");
+    let body = json!({ "version": version, "settings": settings });
+    let written = send_json(&app, &admin_token, "PUT", path, body.clone()).await;
+    assert_eq!(written.0, StatusCode::OK, "{written:?}");
+    assert_eq!(written.1["version"], version + 1);
+    assert_eq!(
+        written.1["settings"]["columns"][0]["header"],
+        "Project code"
+    );
+    let stored: Value = db::query_scalar::<_, Value>(
+        "SELECT weld_map FROM project WHERE code = 'MAT' AND org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .expect("weld_map was written on the project row");
+    assert_eq!(stored["columns"][0]["header"], "Project code");
+
+    let stale = send_json(&app, &admin_token, "PUT", path, body).await;
+    assert_eq!(stale.0, StatusCode::CONFLICT, "{stale:?}");
+    assert_eq!(stale.1["error"]["code"], "conflict");
+
+    let mut invalid = settings;
+    invalid["columns"] = json!([{ "field": "X", "header": "X", "order": 0, "hidden": false }]);
+    let rejected = send_json(
+        &app,
+        &admin_token,
+        "PUT",
+        path,
+        json!({ "version": version + 1, "settings": invalid }),
+    )
+    .await;
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST, "{rejected:?}");
+    assert_eq!(rejected.1["error"]["code"], "validation_failed");
+    assert_eq!(
+        rejected.1["error"]["message"],
+        "The column configuration has problems."
+    );
+    assert!(rejected.1["error"]["fieldErrors"]["columns[0]"].is_string());
     Ok(())
 }
 

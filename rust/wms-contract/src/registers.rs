@@ -1,3 +1,4 @@
+use crate::time::serialize as wire_time;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -72,6 +73,7 @@ pub struct ProjectDashboardDto {
     pub location: String,
     pub today: NaiveDate,
     #[serde(rename = "generatedAtUtc")]
+    #[serde(serialize_with = "wire_time")]
     pub generated_at_utc: DateTime<Utc>,
     pub pipeline: DashboardPipelineDto,
     pub alerts: DashboardAlertsDto,
@@ -148,6 +150,7 @@ pub struct WeldMapRowDto {
     pub fabrication_type: String,
     pub extra: Option<serde_json::Value>,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -159,6 +162,7 @@ pub struct ChangeFeedItem {
     pub entity_id: i64,
     pub operation: String,
     #[serde(rename = "changedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub changed_at: DateTime<Utc>,
     #[serde(rename = "projectCode")]
     pub project_code: Option<String>,
@@ -482,10 +486,12 @@ pub struct WelderDto {
     pub notes: Option<String>,
     pub status: String,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
     #[serde(rename = "createdBy")]
     pub created_by: Option<i64>,
     #[serde(rename = "updatedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub updated_at: DateTime<Utc>,
     #[serde(rename = "updatedBy")]
     pub updated_by: Option<i64>,
@@ -533,10 +539,12 @@ pub struct CertificateDto {
     pub superseded_by: Option<i64>,
     pub status: String,
     #[serde(rename = "createdAt")]
+    #[serde(serialize_with = "wire_time")]
     pub created_at: DateTime<Utc>,
     #[serde(rename = "createdBy")]
     pub created_by: Option<i64>,
     #[serde(rename = "updatedAt")]
+    #[serde(serialize_with = "wire_time")]
     pub updated_at: DateTime<Utc>,
     #[serde(rename = "updatedBy")]
     pub updated_by: Option<i64>,
