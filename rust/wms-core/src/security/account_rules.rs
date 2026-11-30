@@ -54,6 +54,19 @@ pub fn can_weaken(
         || active_admin_count > 1
 }
 
+/// A signed-in account may not strip its own ability to sign in. The last-admin
+/// guard covers the COMPANY, this covers the caller: without it an Admin who is
+/// the only remaining active Admin could still demote themselves and leave the
+/// tenant with no administrator able to reverse the change.
+pub fn can_weaken_self(
+    caller_id: i64,
+    target_id: i64,
+    next_is_admin: bool,
+    next_is_active: bool,
+) -> bool {
+    caller_id != target_id || (next_is_admin && next_is_active)
+}
+
 pub fn validate_password(password: &str) -> Result<(), String> {
     let length = password.chars().count();
     if (8..=256).contains(&length) {
@@ -109,6 +122,16 @@ pub fn role_slug(name: &str) -> String {
     } else {
         slug
     }
+}
+
+#[test]
+fn self_weakening_is_refused_even_with_another_admin() {
+    // The rule only knows ids and the NEXT state; another admin makes no
+    // difference to whether the caller may strip their own access.
+    assert!(!can_weaken_self(7, 7, false, true));
+    assert!(!can_weaken_self(7, 7, true, false));
+    assert!(can_weaken_self(7, 7, true, true));
+    assert!(can_weaken_self(7, 8, false, true));
 }
 
 #[cfg(test)]

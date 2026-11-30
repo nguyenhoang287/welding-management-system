@@ -290,13 +290,13 @@ pub async fn stage_sheet(
         rows.push(wms_core::imports::GridRow {
             source_row: 2,
             cells: vec![
-                Some("WM-EXAMPLE".into()),
-                Some("J-1".into()),
+                Some("D-101".into()),
+                Some("J-01".into()),
+                Some("Welding".into()),
+                Some("Passed".into()),
+                Some("2026-01-15".into()),
                 None,
-                None,
-                None,
-                None,
-                None,
+                Some("One verdict per row".into()),
             ],
         });
     } else {

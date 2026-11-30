@@ -256,7 +256,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .await
         .expect("outsider signs in")
         .access_token;
-    let state = |writes: bool| {
+    let state = |writes: bool, logging: bool| {
         wms_server::AppState::new(
             pool.clone(),
             Config {
@@ -264,14 +264,14 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
                 bind: "127.0.0.1:0".into(),
                 migrations_dir: "db/migrations".into(),
                 enable_writes: writes,
-                enable_export_logging: false,
+                enable_export_logging: logging,
             },
         )
     };
-    let app = routes::router(state(true));
+    let app = routes::router(state(true, false));
 
     // The write route is deliberately absent until Rust owns writes.
-    let no_writes = routes::router(state(false));
+    let no_writes = routes::router(state(false, false));
     let request = HttpRequest::builder()
         .method("POST")
         .uri("/api/v1/projects/WM/joint-production:record")
@@ -383,6 +383,58 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_ne!(next.1["operationId"], json!(operation_id));
     assert_eq!(event_count(pool).await, 2);
     assert_eq!(audit_count(pool).await, 2);
+
+    // Report downloads are GETs but append export_log + audit facts when the
+    // capability is enabled. Shadow mode (the default) stays no-commit.
+    async fn count_log(pool: &PgPool) -> i64 {
+        db::query_scalar("SELECT count(*) FROM export_log")
+            .fetch_one(pool)
+            .await
+            .expect("count export log")
+    }
+    async fn count_export_audit(pool: &PgPool) -> i64 {
+        db::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE entity = 'export_log' AND action = 'Exported'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count export audit")
+    }
+    let before_logs = count_log(pool).await;
+    let before_audit = count_export_audit(pool).await;
+    let export_request = HttpRequest::builder()
+        .method("GET")
+        .uri("/api/v1/projects/WM/joint-production:export?format=xlsx")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("export request");
+    let shadow_app = routes::router(state(true, false));
+    let response = shadow_app
+        .oneshot(export_request)
+        .await
+        .expect("export response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        count_log(pool).await,
+        before_logs,
+        "shadow export stays no-commit"
+    );
+    assert_eq!(count_export_audit(pool).await, before_audit);
+
+    let logging_app = routes::router(state(true, true));
+    let export_request = HttpRequest::builder()
+        .method("GET")
+        .uri("/api/v1/projects/WM/joint-production:export?format=xlsx")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("export request");
+    let response = logging_app
+        .oneshot(export_request)
+        .await
+        .expect("export response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(count_log(pool).await, before_logs + 1);
+    assert_eq!(count_export_audit(pool).await, before_audit + 1);
     Ok(())
 }
 

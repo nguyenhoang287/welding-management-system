@@ -106,3 +106,26 @@ P4-S5 giờ có AdminDb::stats trên CẢ HAI backend: 10 counter tách biệt (
 
 - Panel audit: AdminDb.admin_audit_page(actor_id, q, page, size) trên cả hai backend, lọc actor/action/target/actor_name, trả total/page_count; UI có ô tìm + nút Trước/Sau. Test SQLite admin_audit_page_filters_and_pages_with_count PASS.
 - Rehash-on-sign-in: Rust API và .NET API cùng nâng hash PBKDF2 cũ lên DEFAULT_ITERATIONS trong MỘT UPDATE với việc xoá lockout; Rust cũng ghi updated_at như UserRepository.RecordSuccessfulSignIn. dotnet build WMS.Server 0 warning/0 error; test users_contract đang chạy lại.
+
+## Đợt 8 — byte-level golden XLSX (30/11/2026)
+
+5 template export (materials, drawings, certificates, joint-stages, QC register)
+đã so normalized .NET ↔ Rust: cell address/type/value, frozen pane, 2-sheet QC,
+column width (sai 0.0003 do làm tròn giữa ClosedXML và rust_xlsxwriter, nằm trong
+ngưỡng 0.001 của script). Golden .NET lưu tại rust/wms-file/tests/golden/dotnet;
+script scripts/verify-report-golden.py trả "GOLDEN OK: 5 template exports match".
+Rust writer có GridStyle (typed date/number, freeze header, autofit min clamp),
+template lấy đúng giá trị/example của .NET, drawings kể cả custom field "Mã PA".
+Chưa byte-level cho PDF/DOCX report (mới so magic bytes/cấu trúc).
+
+## Đợt 9 — PDF glyph parity & workforce lever (30/11/2026)
+
+- PDF: thay font nhúng WMS-Sans bằng subset Lato Regular (OFL) có U+1EA0–U+1EFF; scripts/verify-doc-golden.py giờ so cả PDF (NFKD + normalize timestamp) → DOC/DOCX GOLDEN OK cho production + QC. Đây là nguyên nhân thật của lệch trích xuất text, không phải printpdf ToUnicode API.
+- Self-guard: đưa rule CanWeakenSelf vào WMS.Domain và wms-core; cả .NET API và Rust API cùng từ chối tự hạ quyền dù còn Admin khác. dotnet AccountServiceTests 30/30 PASS; wms-core rule test PASS.
+- Phát hiện và sửa WORKFORCE rollback lever no-op: employment/availability/training trước đó nằm dưới REGISTERS. Test write_modules::workforce_flag_removes_only_the_workforce_routes PASS (405 khi tắt workforce, register route vẫn 401).
+
+## Đợt 10 — shadow coverage & safeguards (30/11/2026)
+
+- Shadow thêm field-sets GET: TOTAL 0/31 (chạy thật .NET 5232 ↔ Rust 5234).
+- Sửa WORKFORCE rollback lever no-op: employment/availability/training tách khỏi REGISTERS, flag workforce giờ thực sự gỡ POST verb (405) trong khi GET vẫn còn. Test write_modules PASS.
+- Export-log cho production report có test bật/tắt flag: shadow no-commit, bật thì đúng 1 export_log + 1 audit row. Test production_write PASS.

@@ -8,6 +8,7 @@ pub mod project_control;
 pub mod quality;
 pub mod registers;
 pub mod security;
+pub use security::account_rules::can_weaken_self;
 pub mod workforce;
 
 #[derive(Debug, Clone, PartialEq)]

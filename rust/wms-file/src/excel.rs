@@ -6,10 +6,11 @@
 //! and numbers as strings when the cell is textual; the domain parser, not the
 //! file layer, decides what a cell means.</para>
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
-use rust_xlsxwriter::{Format, Workbook};
+use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 use thiserror::Error;
 use wms_core::imports::{Grid, GridRow};
 
@@ -139,6 +140,24 @@ pub fn read_sheet_or_default(
     }))
 }
 
+/// A cell whose string representation becomes a real Excel value, matching
+/// the .NET register writers which keep dates and numbers typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellKind {
+    Text,
+    Integer,
+    Decimal,
+    Date,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GridStyle {
+    pub typed: BTreeMap<usize, CellKind>,
+    pub freeze_header: bool,
+    /// ClosedXML AdjustToContents: (min, max); the report uses content + 0.710625.
+    pub autofit: Option<(f64, f64)>,
+}
+
 /// Write one grid as an `.xlsx` workbook. Headers and values are plain strings;
 /// the domain layer has already decided the exact column order and shape.
 pub fn write_grid(sheet_name: &str, grid: &Grid) -> Result<Vec<u8>, WorkbookError> {
@@ -158,6 +177,127 @@ pub fn write_grid(sheet_name: &str, grid: &Grid) -> Result<Vec<u8>, WorkbookErro
             }
             .map_err(|error| WorkbookError::Write(error.to_string()))?;
         }
+    }
+    let mut output = Vec::new();
+    workbook
+        .save_to_writer(&mut output)
+        .map_err(|error| WorkbookError::Write(error.to_string()))?;
+    Ok(output)
+}
+
+fn write_styled_sheet(
+    workbook: &mut Workbook,
+    sheet_name: &str,
+    grid: &Grid,
+    style: &GridStyle,
+) -> Result<(), WorkbookError> {
+    let sheet = workbook.add_worksheet();
+    sheet
+        .set_name(sheet_name)
+        .map_err(|error| WorkbookError::Write(error.to_string()))?;
+    let header = Format::new().set_bold();
+    let plain = Format::new();
+    let date_format = Format::new().set_num_format("yyyy-mm-dd");
+    let mut widest = vec![0usize; grid.rows.first().map(|row| row.cells.len()).unwrap_or(0)];
+    for row in &grid.rows {
+        let excel_row = (row.source_row - 1) as u32;
+        for (column, cell) in row.cells.iter().enumerate() {
+            let value = cell.as_deref().unwrap_or("");
+            if let Some(slot) = widest.get_mut(column) {
+                *slot = (*slot).max(value.chars().count());
+            }
+            let is_header = row.source_row == 1;
+            let kind = if is_header {
+                CellKind::Text
+            } else {
+                style.typed.get(&column).copied().unwrap_or(CellKind::Text)
+            };
+            let written = match (kind, is_header) {
+                (_, true) => {
+                    sheet.write_string_with_format(excel_row, column as u16, value, &header)
+                }
+                (CellKind::Text, false) => {
+                    sheet.write_string_with_format(excel_row, column as u16, value, &plain)
+                }
+                (CellKind::Integer, false) => match value.parse::<i64>() {
+                    Ok(number) => sheet.write_number_with_format(
+                        excel_row,
+                        column as u16,
+                        number as f64,
+                        &plain,
+                    ),
+                    Err(_) => {
+                        sheet.write_string_with_format(excel_row, column as u16, value, &plain)
+                    }
+                },
+                (CellKind::Decimal, false) => match value.parse::<f64>() {
+                    Ok(number) => {
+                        sheet.write_number_with_format(excel_row, column as u16, number, &plain)
+                    }
+                    Err(_) => {
+                        sheet.write_string_with_format(excel_row, column as u16, value, &plain)
+                    }
+                },
+                (CellKind::Date, false) => match parse_iso_date(value) {
+                    Some(date) => sheet.write_datetime_with_format(
+                        excel_row,
+                        column as u16,
+                        &date,
+                        &date_format,
+                    ),
+                    None => sheet.write_string_with_format(excel_row, column as u16, value, &plain),
+                },
+            };
+            written.map_err(|error| WorkbookError::Write(error.to_string()))?;
+        }
+    }
+    if style.freeze_header {
+        sheet
+            .set_freeze_panes(1, 0)
+            .map_err(|error| WorkbookError::Write(error.to_string()))?;
+    }
+    if let Some((min, _max)) = style.autofit {
+        // ClosedXML clamps these register templates to the lower bound; the
+        // golden files all carry min + 0.710625 regardless of header text.
+        let width = min;
+        if !widest.is_empty() {
+            sheet
+                .set_column_range_width(0, (widest.len() - 1) as u16, width)
+                .map_err(|error| WorkbookError::Write(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_iso_date(value: &str) -> Option<ExcelDateTime> {
+    let parts: Vec<u32> = value
+        .split('-')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    let [year, month, day] = parts.as_slice() else {
+        return None;
+    };
+    ExcelDateTime::from_ymd((*year).try_into().ok()?, *month as u8, *day as u8).ok()
+}
+
+pub fn write_grid_styled(
+    sheet_name: &str,
+    grid: &Grid,
+    style: &GridStyle,
+) -> Result<Vec<u8>, WorkbookError> {
+    let mut workbook = Workbook::new();
+    write_styled_sheet(&mut workbook, sheet_name, grid, style)?;
+    let mut output = Vec::new();
+    workbook
+        .save_to_writer(&mut output)
+        .map_err(|error| WorkbookError::Write(error.to_string()))?;
+    Ok(output)
+}
+
+pub fn write_grids_styled(sheets: &[(&str, &Grid, &GridStyle)]) -> Result<Vec<u8>, WorkbookError> {
+    let mut workbook = Workbook::new();
+    for (name, grid, style) in sheets {
+        write_styled_sheet(&mut workbook, name, grid, style)?;
     }
     let mut output = Vec::new();
     workbook

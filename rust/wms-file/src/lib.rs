@@ -10,7 +10,10 @@ mod report;
 
 pub use wms_core::imports::{Cell, Grid, GridRow};
 
-pub use excel::{WorkbookError, read_sheet, read_sheet_or_default, write_grid};
+pub use excel::{
+    CellKind, GridStyle, WorkbookError, read_sheet, read_sheet_or_default, write_grid,
+    write_grid_styled, write_grids_styled,
+};
 pub use report::{
     DocumentFormat, RenderedReport, ReportCell, ReportCellStyle, ReportColumn, ReportCounter,
     ReportData, ReportError, ReportFilter, ReportNotes, ReportValue, render_data, render_report,

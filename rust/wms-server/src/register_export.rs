@@ -42,6 +42,20 @@ fn bytes(sheet: &str, data: Vec<Vec<Option<String>>>) -> ApiResult<Vec<u8>> {
         .map_err(|error| ApiError::new_internal(error.to_string()))
 }
 
+fn styled_bytes(
+    sheet: &str,
+    data: Vec<Vec<Option<String>>>,
+    typed: &[(usize, wms_file::CellKind)],
+) -> ApiResult<Vec<u8>> {
+    let style = wms_file::GridStyle {
+        typed: typed.iter().cloned().collect(),
+        freeze_header: true,
+        autofit: Some((10.0, 40.0)),
+    };
+    wms_file::write_grid_styled(sheet, &grid(sheet, data), &style)
+        .map_err(|error| ApiError::new_internal(error.to_string()))
+}
+
 pub async fn export_materials(
     pool: &PgPool,
     project_id: i64,
@@ -67,7 +81,14 @@ pub async fn export_materials(
             cell(Some("2026-01-15".into())),
             cell(Some("Yard A".into())),
         ]);
-        return bytes("Materials", data);
+        return styled_bytes(
+            "Materials",
+            data,
+            &[
+                (6, wms_file::CellKind::Decimal),
+                (8, wms_file::CellKind::Date),
+            ],
+        );
     }
     let rows = crate::db::query(
         "SELECT heat_no, mtc_no, description, grade, spec, size, qty, unit,
@@ -96,7 +117,11 @@ pub async fn export_materials(
     bytes("Materials", data)
 }
 
-pub async fn export_drawings(pool: &PgPool, project_id: i64, template: bool) -> ApiResult<Vec<u8>> {
+pub async fn export_drawings(
+    pool: &PgPool,
+    project: &crate::materials::ProjectRef,
+    template: bool,
+) -> ApiResult<Vec<u8>> {
     let columns = wms_core::imports::DRAWING_COLUMNS;
     let mut data = vec![headers(
         &columns
@@ -106,16 +131,32 @@ pub async fn export_drawings(pool: &PgPool, project_id: i64, template: bool) -> 
     )];
     if template {
         data.push(vec![
-            cell(Some("DWG-001".into())),
-            cell(Some("A".into())),
-            cell(Some("General arrangement".into())),
-            cell(Some("Mechanical".into())),
+            cell(Some("D-101".into())),
+            cell(Some("0".into())),
+            cell(Some("Piping general arrangement".into())),
+            cell(Some("Piping".into())),
             cell(Some("Current".into())),
             cell(Some("2026-01-15".into())),
-            cell(Some("2026-01-16".into())),
-            cell(Some("Checked by NV".into())),
+            cell(Some("2026-01-20".into())),
+            cell(Some("Issued for construction".into())),
         ]);
-        return bytes("Drawings", data);
+        // The project's custom Drawing fields are part of the import shape:
+        // .NET appends their labels to the template header and fills the
+        // example row with a text marker so the column is visible in Excel.
+        let custom = crate::materials::field_set_for(project, "Drawing")?;
+        for field in &custom.custom_fields {
+            data[0].push(cell(Some(field.label.clone())));
+        }
+        if let Some(example) = data.get_mut(1) {
+            for _ in &custom.custom_fields {
+                example.push(cell(Some("text".into())));
+            }
+        }
+        return styled_bytes(
+            "Drawings",
+            data,
+            &[(5, wms_file::CellKind::Date), (6, wms_file::CellKind::Date)],
+        );
     }
     let rows = crate::db::query(
         "SELECT number, revision, title, discipline, status,
@@ -124,7 +165,7 @@ pub async fn export_drawings(pool: &PgPool, project_id: i64, template: bool) -> 
          WHERE project_id = $1 AND deleted_at IS NULL
          ORDER BY number, revision",
     )
-    .bind(project_id)
+    .bind(project.id)
     .fetch_all(pool)
     .await?;
     for row in rows {
@@ -152,25 +193,14 @@ pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> 
     )];
     if template {
         let example = vec![
-            "NGUYEN VAN A",
-            "WPS-001",
-            "WPS",
+            "Nguyen Van A",
+            "3G-SMAW-01",
+            "Structural",
             "SMAW",
-            "1G",
+            "3G",
             "New Qualified",
-            "2026-01-01",
-            "2026-06-30",
-            "",
-            "S355",
-            "0-100",
-            "0-50",
-            "Yes",
-            "AWS A5.1",
-            "BV-001",
-            "WQT-001",
-            "W2M",
-            "1G",
-            "Issued by BV",
+            "2026-01-15",
+            "2026-07-14",
         ];
         data.push(
             example
@@ -178,7 +208,11 @@ pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> 
                 .map(|value| cell(Some(value.into())))
                 .collect(),
         );
-        return bytes("Certificates", data);
+        return styled_bytes(
+            "Certificates",
+            data,
+            &[(6, wms_file::CellKind::Date), (7, wms_file::CellKind::Date)],
+        );
     }
     let rows = crate::db::query(
         "SELECT w.name AS welder, c.code, c.discipline, c.process, c.\"position\", c.origin,

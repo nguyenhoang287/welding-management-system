@@ -505,12 +505,12 @@ pub async fn update(
     ensure_manage_users(&user)?;
     // Explicit safeguard beyond the .NET app-account service: a signed-in Admin
     // cannot lock their own account out, even when another Admin remains.
-    if id == user.id
-        && (request.is_active == Some(false)
-            || request
-                .role
-                .is_some_and(|role| role != wms_contract::UserRole::Admin))
-    {
+    let next_is_admin = request
+        .role
+        .is_some_and(|role| role == wms_contract::UserRole::Admin)
+        || (request.role.is_none() && user.is_admin());
+    let next_is_active = request.is_active.unwrap_or(true);
+    if !wms_core::can_weaken_self(user.id, id, next_is_admin, next_is_active) {
         return Err(ApiError::rejected_by_rule(
             "You cannot deactivate or demote your own account.",
         ));

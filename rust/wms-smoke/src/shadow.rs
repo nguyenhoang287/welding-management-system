@@ -52,6 +52,9 @@ const READ_PATHS: &[&str] = &[
     // run is the shape the suspicion was about.
     "/api/v1/audit",
     "/api/v1/audit?pageSize=0",
+    // Field-set configuration is project configuration too; both servers
+    // read the same project.field_sets block and answer the same envelope.
+    "/api/v1/projects/{project}/field-sets/Material",
 ];
 
 #[tokio::main]

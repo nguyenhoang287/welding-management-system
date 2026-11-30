@@ -36,7 +36,7 @@ pub fn router(state: AppState) -> Router {
 /// The same router with an injected module set. Production reads the set once
 /// from the environment; tests use this entry point so a module gate can be
 /// proved without mutating process-global env vars alongside parallel tests.
-pub(crate) fn router_with_modules(state: AppState, modules: crate::config::WriteModules) -> Router {
+pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules) -> Router {
     let mut api = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -226,36 +226,43 @@ pub(crate) fn router_with_modules(state: AppState, modules: crate::config::Write
                     post(create_welder_certificate),
                 )
                 .route(
-                    "/api/v1/welders/{id}/employment",
-                    post(crate::workforce::create_employment_handler),
-                )
-                .route(
-                    "/api/v1/welders/{id}/employment/{periodId}",
-                    patch(crate::workforce::update_employment_handler)
-                        .delete(crate::workforce::delete_employment_handler),
-                )
-                .route(
-                    "/api/v1/welders/{id}/availability",
-                    post(crate::workforce::create_availability_handler),
-                )
-                .route(
-                    "/api/v1/welders/{id}/availability/{blockId}",
-                    patch(crate::workforce::update_availability_handler)
-                        .delete(crate::workforce::delete_availability_handler),
-                )
-                .route(
-                    "/api/v1/welders/{id}/training",
-                    post(crate::workforce::create_training_handler),
-                )
-                .route(
-                    "/api/v1/welders/{id}/training/{trainingId}",
-                    patch(crate::workforce::update_training_handler)
-                        .delete(crate::workforce::delete_training_handler),
-                )
-                .route(
                     "/api/v1/certificates/{id}",
                     patch(update_certificate).delete(delete_certificate),
-                )
+                );
+
+            // Workforce writes have their OWN rollback lever. They used to live
+            // under REGISTERS, which made the workforce flag a no-op — turning it
+            // off left every employment/availability/training route mounted.
+            if modules.allows(crate::config::WriteModules::WORKFORCE) {
+                api = api
+                    .route(
+                        "/api/v1/welders/{id}/employment",
+                        post(crate::workforce::create_employment_handler),
+                    )
+                    .route(
+                        "/api/v1/welders/{id}/employment/{periodId}",
+                        patch(crate::workforce::update_employment_handler)
+                            .delete(crate::workforce::delete_employment_handler),
+                    )
+                    .route(
+                        "/api/v1/welders/{id}/availability",
+                        post(crate::workforce::create_availability_handler),
+                    )
+                    .route(
+                        "/api/v1/welders/{id}/availability/{blockId}",
+                        patch(crate::workforce::update_availability_handler)
+                            .delete(crate::workforce::delete_availability_handler),
+                    )
+                    .route(
+                        "/api/v1/welders/{id}/training",
+                        post(crate::workforce::create_training_handler),
+                    )
+                    .route(
+                        "/api/v1/welders/{id}/training/{trainingId}",
+                        patch(crate::workforce::update_training_handler)
+                            .delete(crate::workforce::delete_training_handler),
+                    )
+            } // end workforce
         } // end registers
 
         if modules.allows(crate::config::WriteModules::PROJECTS) {
@@ -1386,8 +1393,18 @@ async fn export_joint_stages(
         crate::permissions::PRODUCTION_VIEW,
     )?;
     let grid = crate::production_report::stage_sheet(&state.pool, &project, query.template).await?;
-    let content = wms_file::write_grid(&grid.sheet_name, &grid)
-        .map_err(|error| ApiError::new_internal(error.to_string()))?;
+    let content = if query.template {
+        let style = wms_file::GridStyle {
+            typed: [(4, wms_file::CellKind::Date)].into_iter().collect(),
+            freeze_header: true,
+            autofit: Some((10.0, 40.0)),
+        };
+        wms_file::write_grid_styled(&grid.sheet_name, &grid, &style)
+            .map_err(|error| ApiError::new_internal(error.to_string()))?
+    } else {
+        wms_file::write_grid(&grid.sheet_name, &grid)
+            .map_err(|error| ApiError::new_internal(error.to_string()))?
+    };
     let name = if query.template {
         "joint-stages-template.xlsx".to_string()
     } else {
@@ -1548,7 +1565,7 @@ async fn export_drawings_file(
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::DRAWING_VIEW)?;
     let bytes =
-        crate::register_export::export_drawings(&state.pool, project.id, query.template).await?;
+        crate::register_export::export_drawings(&state.pool, &project, query.template).await?;
     let name = if query.template {
         "drawings-template.xlsx".to_string()
     } else {

@@ -3728,18 +3728,18 @@ pub async fn export_register(
                 Some("WM-EXAMPLE".into()),
                 Some("J-1".into()),
                 Some("RT".into()),
-                Some("2026-01-15".into()),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                Some("2026-11-20".into()),
+                Some("REQ-1".into()),
+                Some("Inspector".into()),
+                Some("100".into()),
+                Some("2026-11-21".into()),
+                Some("RT-EXAMPLE".into()),
+                Some("AWS D1.1".into()),
+                Some("6.9".into()),
+                Some("Reject".into()),
+                Some("Inspector".into()),
+                Some("Rejected sample only".into()),
+                Some("Reject detail".into()),
             ],
         });
     } else {
@@ -3794,8 +3794,64 @@ pub async fn export_register(
         sheet_name: wms_core::imports::qc_import::SHEET.to_string(),
         rows,
     };
-    let content = wms_file::write_grid(&grid.sheet_name, &grid)
-        .map_err(|error| ApiError::new_internal(error.to_string()))?;
+    let content = if template {
+        let inspections_style = wms_file::GridStyle {
+            typed: [
+                (3, wms_file::CellKind::Date),
+                (6, wms_file::CellKind::Decimal),
+                (7, wms_file::CellKind::Date),
+            ]
+            .into_iter()
+            .collect(),
+            freeze_header: true,
+            autofit: Some((12.0, 50.0)),
+        };
+        let defect_columns = wms_core::imports::qc_import::DEFECT_COLUMNS;
+        let defect_grid = wms_core::imports::Grid {
+            sheet_name: wms_core::imports::qc_import::DEFECT_SHEET.to_string(),
+            rows: vec![
+                wms_core::imports::GridRow {
+                    source_row: 1,
+                    cells: defect_columns
+                        .iter()
+                        .map(|(_, header)| Some((*header).to_string()))
+                        .collect(),
+                },
+                wms_core::imports::GridRow {
+                    source_row: 2,
+                    cells: vec![
+                        Some("WM-EXAMPLE".into()),
+                        Some("J-1".into()),
+                        Some("RT-EXAMPLE".into()),
+                        Some("Crack".into()),
+                        Some("Root".into()),
+                        Some("1".into()),
+                        Some("12.5".into()),
+                        Some("mm".into()),
+                        Some("Example only".into()),
+                    ],
+                },
+            ],
+        };
+        let defect_style = wms_file::GridStyle {
+            typed: [
+                (5, wms_file::CellKind::Integer),
+                (6, wms_file::CellKind::Decimal),
+            ]
+            .into_iter()
+            .collect(),
+            freeze_header: false,
+            autofit: Some((12.0, 50.0)),
+        };
+        wms_file::write_grids_styled(&[
+            (&grid.sheet_name, &grid, &inspections_style),
+            (&defect_grid.sheet_name, &defect_grid, &defect_style),
+        ])
+        .map_err(|error| ApiError::new_internal(error.to_string()))?
+    } else {
+        wms_file::write_grid(&grid.sheet_name, &grid)
+            .map_err(|error| ApiError::new_internal(error.to_string()))?
+    };
     let file_name = if template {
         "qc-inspections-template.xlsx".to_string()
     } else {
