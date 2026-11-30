@@ -2040,7 +2040,9 @@ mod tests {
         assert_eq!(grid.rows[6].source_row, 7);
         assert_eq!(grid.rows[6].cells.len(), 25);
         assert_eq!(grid.rows[6].cells[0].as_deref(), Some("Bản vẽ"));
-        assert_eq!(grid.rows[7].cells[4].as_deref(), Some("46346"));
+        // The workbook XML keeps the Excel serial, but the Grid handed to the
+        // parser carries the ISO date just like .NET ExcelReader does.
+        assert_eq!(grid.rows[7].cells[4].as_deref(), Some("2026-11-20"));
         assert_eq!(grid.rows[7].cells[6].as_deref(), Some("100"));
         assert_eq!(grid.rows[7].cells[15].as_deref(), None);
         let parts = zip_parts(&rendered.content);

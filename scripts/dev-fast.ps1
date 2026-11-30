@@ -18,6 +18,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# P5-S3 (01/12/2026): the .NET desktop/server are archived. This dev loop is kept
+# for anyone explicitly restoring the rollback source; production now uses the
+# Rust server and Rust desktop (rust/scripts/*).
+$archive = Join-Path (Split-Path -Parent $PSScriptRoot) 'archive\dotnet-20261130'
+if (Test-Path -LiteralPath $archive) {
+    Write-Host 'The .NET source is archived under archive/dotnet-20261130; use the Rust scripts instead.' -ForegroundColor Yellow
+    return
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $dotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }

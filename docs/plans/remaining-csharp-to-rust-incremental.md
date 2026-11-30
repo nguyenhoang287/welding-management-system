@@ -205,7 +205,11 @@ Không embed mật khẩu: dùng `WMS_PASSWORD` / biến môi trường.
 | 2 | P2-S1…P2-S9 | code/contract cho tasks/notifications/registers/workforce/users/QC đã có; **đã đóng** PUT weld-map-settings, nguồn settings import, envelope production 7 field, gate ManagePeople trên certificates:import, 400 body/path workforce, empty-file validation + auth audit/refresh/lockout parity; full workspace 550 PASS (`wms-server` 165) trước đợt sửa; cross-auth + QC smoke live PASS; **chưa module nào production cutover** |
 | 3 | P3-S1…P3-S4 | goldens XLSX/PDF/DOCX và report parity một phần đã có; **đã sửa** header XLSX production (row 1-5, hết panic stage-only) và counter QC theo từng format; byte-level so file .NET và round-trip import/export chưa xong |
 | 4 | P4-S1…P4-S5 | pure-rule/projection parity, PostgreSQL workspace round-trip đã có; **đã thêm** ExtraArgs allow-list + redaction, gate `dashboard.view`, audit `sign-in-failed:*` cả hai backend; vẫn thiếu backend grant CRUD, dashboard SQL stats/3 series, audit paging, live parity; đã thêm pure grant rules + zero_fill/cpu/disk + machine health wiring |
-| 5 | P5-S1…P5-S3 (cutover + archive) | chưa bắt đầu, P5-S3 cần lệnh riêng |
+| 5 | P5-S1…P5-S3 (cutover + archive) | **được user authorize 30/11/2026**; đang chạy gate/freeze trước khi bật traffic |
 
 Bản kế hoạch này không tự bật write production hay xoá .NET. Mỗi slice chỉ được ghi là
 cutover sau khi parity, write test trên DB clone, soak và rollback gate đều xanh.
+
+## Cập nhật đợt 11 (30/11/2026)
+
+P5-S1 đã đóng: 2 endpoint thiếu, 6 import + field-sets PUT có DB test, 3 bug import/rule divergence, shadow 0/33. Manager UI vẫn có gap sản phẩm (xem ma trận); P5-S3 sẽ archive nguồn bằng cách DI CHUYỂN vào `archive/`, không xoá cứng, giữ `dist\server` / `dist\desktop` làm rollback.

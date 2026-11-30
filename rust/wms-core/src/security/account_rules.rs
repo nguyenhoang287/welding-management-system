@@ -67,13 +67,17 @@ pub fn can_weaken_self(
     caller_id != target_id || (next_is_admin && next_is_active)
 }
 
+/// Port of WMS.Domain.Security.PasswordRules.Validate. .NET counts UTF-16
+/// code units and has NO upper bound; an arbitrary 256-char cap here would
+/// refuse a password the panel accepts.
 pub fn validate_password(password: &str) -> Result<(), String> {
-    let length = password.chars().count();
-    if (8..=256).contains(&length) {
-        Ok(())
-    } else {
-        Err("Password must contain 8-256 characters.".into())
+    if password.is_empty() {
+        return Err("Enter a password.".into());
     }
+    if password.encode_utf16().count() < 8 {
+        return Err("Use at least 8 characters.".into());
+    }
+    Ok(())
 }
 
 /// A display name to a stable ASCII key: Vietnamese diacritics fold to their base
@@ -173,7 +177,8 @@ mod tests {
     fn passwords_keep_the_existing_policy() {
         assert!(validate_password("Matkhau1@").is_ok());
         assert!(validate_password("short").is_err());
-        assert!(validate_password(&"p".repeat(257)).is_err());
+        assert!(validate_password(&"p".repeat(257)).is_ok());
+        assert!(validate_password("").is_err());
     }
 
     #[test]

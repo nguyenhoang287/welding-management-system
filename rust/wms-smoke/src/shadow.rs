@@ -55,6 +55,11 @@ const READ_PATHS: &[&str] = &[
     // Field-set configuration is project configuration too; both servers
     // read the same project.field_sets block and answer the same envelope.
     "/api/v1/projects/{project}/field-sets/Material",
+    // Two .NET reads that had no Rust equivalent until the P5 gap audit.
+    // Ids/keys are discovered from the shared lists below so both hosts
+    // answer about the SAME row.
+    "/api/v1/drawings/{drawing}",
+    "/api/v1/projects/{project}/joint-production/events?drawingNo={dn}&jointNo={jn}",
 ];
 
 #[tokio::main]
@@ -90,12 +95,29 @@ async fn main() {
         "the two servers do not see the same first welder"
     );
 
+    let drawing_id = first_drawing_id(&client, &reference, &project, &reference_tokens).await;
+    assert_eq!(
+        drawing_id,
+        first_drawing_id(&client, &rust, &project, &rust_tokens).await,
+        "the two servers do not see the same first drawing"
+    );
+    let (joint_drawing, joint_no) =
+        first_joint_with_events(&client, &reference, &project, &reference_tokens).await;
+    assert_eq!(
+        (joint_drawing.clone(), joint_no.clone()),
+        first_joint_with_events(&client, &rust, &project, &rust_tokens).await,
+        "the two servers do not see the same joint with history"
+    );
+
     let mut failures = 0;
     for template in READ_PATHS {
         let path = template
             .replace("{project}", &project)
             .replace("{welder}", &welder_id.to_string())
-            .replace("{user}", &user_id.to_string());
+            .replace("{user}", &user_id.to_string())
+            .replace("{drawing}", &drawing_id.to_string())
+            .replace("{dn}", &joint_drawing)
+            .replace("{jn}", &joint_no);
         let mut reference_body = get(&client, &reference, &path, &reference_tokens).await;
         let mut rust_body = get(&client, &rust, &path, &rust_tokens).await;
         normalise(&path, &mut reference_body);
@@ -183,6 +205,45 @@ async fn first_welder_id(client: &reqwest::Client, base: &str, tokens: &Value) -
     body["items"][0]["id"]
         .as_i64()
         .expect("a welder is required for the workforce shadow paths")
+}
+
+/// The first drawing id, from the register both hosts read.
+async fn first_drawing_id(
+    client: &reqwest::Client,
+    base: &str,
+    project: &str,
+    tokens: &Value,
+) -> i64 {
+    let path = format!("/api/v1/projects/{project}/drawings?page=1&pageSize=25");
+    let body = get(client, base, &path, tokens).await;
+    body["items"][0]["id"]
+        .as_i64()
+        .expect("a drawing is required for the drawing detail shadow path")
+}
+
+/// A joint that already has stage history, so the events path compares real
+/// rows instead of two empty arrays.
+async fn first_joint_with_events(
+    client: &reqwest::Client,
+    base: &str,
+    project: &str,
+    tokens: &Value,
+) -> (String, String) {
+    let path = format!("/api/v1/projects/{project}/joint-production?page=1&pageSize=25");
+    let body = get(client, base, &path, tokens).await;
+    let items = body["items"].as_array().expect("joint list is an array");
+    for item in items {
+        if item["stages"]
+            .as_array()
+            .is_some_and(|stages| !stages.is_empty())
+        {
+            return (
+                item["weldMapDrawingNo"].as_str().unwrap().to_string(),
+                item["jointNo"].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    panic!("a joint with stage history is required for the events shadow path")
 }
 
 async fn get(client: &reqwest::Client, base: &str, path: &str, tokens: &Value) -> Value {

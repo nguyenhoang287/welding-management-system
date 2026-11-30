@@ -49,6 +49,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
         .route("/api/v1/projects/{code}/dashboard", get(dashboard))
         .route("/api/v1/projects/{code}/joint-production", get(list_joints))
         .route(
+            "/api/v1/projects/{code}/joint-production/events",
+            get(list_joint_events),
+        )
+        .route(
             "/api/v1/projects/{code}/joint-production:export",
             get(export_joint_production),
         )
@@ -85,6 +89,7 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
         )
         .route("/api/v1/materials/{id}", get(get_material))
         .route("/api/v1/projects/{code}/drawings", get(list_drawings))
+        .route("/api/v1/drawings/{id}", get(get_drawing))
         .route(
             "/api/v1/projects/{code}/drawings:export",
             get(export_drawings_file),
@@ -1439,6 +1444,43 @@ async fn record_joint_stage(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StageEventQuery {
+    #[serde(rename = "drawingNo", default)]
+    pub drawing_no: Option<String>,
+    #[serde(rename = "jointNo", default)]
+    pub joint_no: Option<String>,
+}
+
+/// A joint full stage history, oldest first. The same ProductionView gate as
+/// the list endpoint, and the same weld-map 404 for a joint the register does
+/// not carry - never an empty list that could be read as "not started".
+async fn list_joint_events(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<StageEventQuery>,
+) -> ApiResult<Json<Vec<wms_contract::JointStageEventDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(
+        &user,
+        &map,
+        &project.code,
+        crate::permissions::PRODUCTION_VIEW,
+    )?;
+    let drawing = query.drawing_no.unwrap_or_default().trim().to_string();
+    let joint = query.joint_no.unwrap_or_default().trim().to_string();
+    if !crate::production::joint_exists(&state.pool, project.id, &drawing, &joint).await? {
+        return Err(ApiError::not_found(
+            "The joint is not in this project's weld map.",
+        ));
+    }
+    let events = crate::production::list_events(&state.pool, project.id, &drawing, &joint).await?;
+    Ok(Json(events))
+}
+
 async fn list_materials(
     State(state): State<AppState>,
     ApiPath(code): ApiPath<String>,
@@ -1823,6 +1865,25 @@ async fn get_material(
         crate::materials::find_project_by_id(&state.pool, row.project_id, user.org_id).await?;
     crate::materials::ensure_view_permission(&state.pool, &user, &project.code).await?;
     Ok(Json(crate::materials::to_dto(&row)))
+}
+
+/// One drawing by id, with its supersede chain entry. The org fence runs
+/// from the row BEFORE the DrawingView permission gate, so a drawing of
+/// another organisation is indistinguishable from a missing one.
+async fn get_drawing(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+) -> ApiResult<Json<crate::registers_write::DrawingDto>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let row = crate::registers_write::find_drawing(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such drawing."))?;
+    let project =
+        crate::materials::find_project_by_id(&state.pool, row.project_id, user.org_id).await?;
+    let map = crate::materials::load_permission_map(&state.pool, &user, &project.code).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::DRAWING_VIEW)?;
+    Ok(Json(crate::registers_write::to_drawing_dto(&row)))
 }
 
 // ------------------------------------------------------- register writes

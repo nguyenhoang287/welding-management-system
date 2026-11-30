@@ -846,10 +846,9 @@ fn validate_credentials(username: &str, password: &str) -> Result<()> {
             "Username must contain 1-80 non-control characters.".into(),
         ));
     }
-    if password.chars().count() < 8 || password.chars().count() > 256 {
-        return Err(Error::Message(
-            "Password must contain 8-256 characters.".into(),
-        ));
+    // Same rule as WMS.Domain.Security.PasswordRules: UTF-16 length, min only.
+    if password.encode_utf16().count() < 8 {
+        return Err(Error::Message("Use at least 8 characters.".into()));
     }
     Ok(())
 }
@@ -1046,7 +1045,9 @@ mod tests {
         assert!(validate_credentials("bad\nname", "Matkhau1@").is_err());
         assert!(validate_credentials(&"a".repeat(81), "Matkhau1@").is_err());
         assert!(validate_credentials("Admin", "short").is_err());
-        assert!(validate_credentials("Admin", &"p".repeat(257)).is_err());
+        // WMS.Domain PasswordRules has a MINIMUM only; a 257-character
+        // password is accepted by the .NET panel too.
+        assert!(validate_credentials("Admin", &"p".repeat(257)).is_ok());
         assert!(validate_credentials("Admin", "Matkhau1@").is_ok());
     }
 

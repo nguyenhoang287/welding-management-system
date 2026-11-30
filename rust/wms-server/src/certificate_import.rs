@@ -83,7 +83,11 @@ pub async fn import_certificates(
         for candidate in candidates {
             let id: i64 = candidate.get("id");
             let name: String = candidate.get("name");
-            if wms_core::registers::normalize_welder_name(&name) == row.welder {
+            // PeopleService.ImportCertificates matches the roster name with
+            // StringComparer.OrdinalIgnoreCase - NO diacritic folding. Using
+            // the canonical stored name here refused the .NET template row
+            // "Nguyen Van A" against the very welder it was exported from.
+            if name.eq_ignore_ascii_case(&row.welder) {
                 holders.push((id, name));
             }
         }

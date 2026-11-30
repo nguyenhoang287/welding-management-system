@@ -24,6 +24,20 @@ use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 /// <item><description>a DELETE with a stale version is refused, not performed; the
 /// 404-on-DELETE rule means a re-delivered delete counts as done.</description></item>
 /// </list>
+/// The desktop stamps every queued write with the server origin. The smoke
+/// builds entries directly, so give legacy/new entries that same origin before
+/// draining - otherwise the drain refuses to guess where a write belongs.
+async fn set_origins(store: &SqliteStore, api: &WmsApi) -> Result<(), String> {
+    let origin = api.origin();
+    for mut entry in store.pending().await.map_err(|e| e.to_string())? {
+        if entry.origin.is_none() {
+            store.discard(&entry.id).await.map_err(|e| e.to_string())?;
+            entry.origin = Some(origin.clone());
+            store.enqueue(entry).await.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
 #[tokio::main]
 async fn main() {
     let base = std::env::var("WMS_API_URL").unwrap_or_else(|_| "http://127.0.0.1:5233".into());
@@ -50,7 +64,14 @@ async fn main() {
     // 0. Seed the two cache entries a project write must drop. Without seeding
     //    them the invalidation could be a silent no-op and this smoke would pass
     //    while the desktop served a stale register.
-    let project_materials_key = format!("/api/v1/projects/{project}/materials?page=1&pageSize=200");
+    // The API client stores cache keys scoped to the server origin; an
+    // unscoped seed would sit outside every invalidation prefix and the smoke
+    // would report a stale-cache bug that production does not have.
+    let origin = wms_sync::ServerOrigin::parse(&base).expect("valid server origin");
+    let project_materials_key = wms_sync::origin::scoped_cache_key(
+        &origin,
+        &format!("/api/v1/projects/{project}/materials?page=1&pageSize=200"),
+    );
     store
         .cache_put(wms_sync::CachedResponse {
             resource_key: project_materials_key.clone(),
@@ -82,7 +103,12 @@ async fn main() {
         "a BOM row must land on the project's own register"
     );
     store.enqueue(write.to_entry()).await.expect("enqueue heat");
-    let sent = api.drain_outbox(&store).await.expect("drain heat");
+    let sent = {
+        set_origins(&store, &api).await.expect("set outbox origins");
+        api.drain_outbox(&store)
+    }
+    .await
+    .expect("drain heat");
     assert_eq!(sent, 1, "the queued heat must be sent");
 
     // 1b. The project register's cached page must be gone, or the screen would keep
@@ -150,7 +176,15 @@ async fn main() {
         .await
         .expect("re-seed project materials cache");
     store.enqueue(edit.to_entry()).await.expect("enqueue edit");
-    assert_eq!(api.drain_outbox(&store).await.expect("drain edit"), 1);
+    assert_eq!(
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain edit"),
+        1
+    );
     assert!(
         store
             .cache_get(&project_materials_key)
@@ -193,7 +227,15 @@ async fn main() {
         .enqueue(drawing_write.to_entry())
         .await
         .expect("enqueue drawing");
-    assert_eq!(api.drain_outbox(&store).await.expect("drain drawing"), 1);
+    assert_eq!(
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain drawing"),
+        1
+    );
 
     let drawings = api
         .drawings(&project, 1, 1000)
@@ -232,7 +274,12 @@ async fn main() {
         .await
         .expect("enqueue drawing edit");
     assert_eq!(
-        api.drain_outbox(&store).await.expect("drain drawing edit"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain drawing edit"),
         1
     );
 
@@ -288,7 +335,12 @@ async fn main() {
         .await
         .expect("enqueue certificate");
     assert_eq!(
-        api.drain_outbox(&store).await.expect("drain certificate"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain certificate"),
         1,
         "the queued certificate must be sent"
     );
@@ -327,7 +379,12 @@ async fn main() {
         .await
         .expect("enqueue stale delete");
     assert_eq!(
-        api.drain_outbox(&store).await.expect("drain stale delete"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain stale delete"),
         0,
         "a refused delete must not count as sent"
     );
@@ -364,9 +421,12 @@ async fn main() {
         .await
         .expect("enqueue certificate delete");
     assert_eq!(
-        api.drain_outbox(&store)
-            .await
-            .expect("drain certificate delete"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain certificate delete"),
         1
     );
     store
@@ -378,7 +438,12 @@ async fn main() {
         .await
         .expect("enqueue welder delete");
     assert_eq!(
-        api.drain_outbox(&store).await.expect("drain welder delete"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain welder delete"),
         1
     );
 
@@ -408,7 +473,12 @@ async fn main() {
         .await
         .expect("enqueue heat delete");
     assert_eq!(
-        api.drain_outbox(&store).await.expect("drain heat delete"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain heat delete"),
         1
     );
 
@@ -434,9 +504,12 @@ async fn main() {
         .await
         .expect("enqueue drawing delete");
     assert_eq!(
-        api.drain_outbox(&store)
-            .await
-            .expect("drain drawing delete"),
+        {
+            set_origins(&store, &api).await.expect("set outbox origins");
+            api.drain_outbox(&store)
+        }
+        .await
+        .expect("drain drawing delete"),
         1
     );
 
@@ -551,9 +624,12 @@ async fn main() {
             .await
             .expect("enqueue imported heat delete");
         assert_eq!(
-            api.drain_outbox(&store)
-                .await
-                .expect("drain imported heat delete"),
+            {
+                set_origins(&store, &api).await.expect("set outbox origins");
+                api.drain_outbox(&store)
+            }
+            .await
+            .expect("drain imported heat delete"),
             1
         );
     }

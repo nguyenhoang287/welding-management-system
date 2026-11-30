@@ -72,7 +72,7 @@ pub async fn import_weldmap(
     }
 
     let sha256 = hex::encode(Sha256::digest(bytes));
-    let mapping_revision = "weldmap-v1";
+    let mapping_revision = wms_core::project_control::weldmap_default_revision();
     let mut tx = pool.begin().await?;
     let batch_row = crate::db::query(
         "INSERT INTO qac_import_batch (
@@ -155,7 +155,11 @@ pub async fn import_weldmap(
             ) {
                 continue;
             }
-            let column = field.clone();
+            // Custom columns live in extra_json; canonical ones map to real
+            // snake_case SQL identifiers (AFCDrawingNo -> afc_drawing_no).
+            let Some(column) = wms_core::project_control::db_column(field) else {
+                continue;
+            };
             let sql = format!("UPDATE weld_map_row SET {column} = $1 WHERE id = $2");
             crate::db::query(&sql)
                 .bind(value)

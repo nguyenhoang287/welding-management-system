@@ -1,28 +1,28 @@
 # AGENTS.md — WMS (đọc trước khi sửa)
 
 WMS quản lý dự án hàn cho kỹ sư/QC: welder, chứng chỉ, dự án, WPS, NDT, vật liệu, ITP, HSE.
-.NET 10 + PostgreSQL, **desktop-first**: client production là WPF + Blazor WebView; từ 24/11/2026
-chuyển dần sang Rust/Dioxus Desktop. Browser/PWA đã archive ở `legacy/` — không build lại làm
-deliverable. `WMS.Admin` là panel quản trị chạy riêng trên máy chủ (từ 25/10/2026).
+PostgreSQL, **desktop-first**: client, server API và manager production đều là Rust (Dioxus/Axum).
+Sau P5 cutover 01/12/2026, nguồn WPF/Blazor/ASP.NET và browser/PWA nằm trong
+`archive/dotnet-20261130/` — chỉ dùng để khôi phục/rollback, không build làm deliverable.
 
-**Hướng migrate là C# → Rust (strangler), không ngược lại.** .NET vẫn là **production write owner**;
-Rust server mặc định chỉ đọc, ghi chỉ khi bật flag. Chưa có production cutover, chưa xoá C#.
-Shadow = đọc/no-commit; thử ghi chỉ trên DB clone; một entity chỉ có MỘT write owner tại một thời điểm.
+**Hướng migrate là C# → Rust (strangler), không ngược lại.** P5 cutover được authorize 01/12/2026:
+Rust là **production write owner**, bật bằng `WMS_ENABLE_WRITES=true` và danh sách module rõ ràng
+trong `WMS_WRITE_MODULES`. `dist\server` / `dist\desktop` là rollback .NET; `archive/dotnet-20261130/`
+giữ nguồn (không xoá cứng). Shadow = đọc/no-commit; thử ghi chỉ trên DB clone;
+một entity chỉ có MỘT write owner tại một thời điểm.
 Khi docs lệch code, tin working tree/executable — nhiều tài liệu cũ nói "Materials là pilot write
 duy nhất" nhưng `rust/wms-server/src/routes.rs` mount nhiều nhóm write hơn.
 
-Baseline 30/11/2026: `main` tại `2d158f3`; commit local, **không push** trừ khi được yêu cầu.
+Baseline 01/12/2026: sau P5 cutover; commit local, **không push** trừ khi được yêu cầu.
 `.zcode/` và `.agents/` là metadata agent — không đọc như tài liệu dự án, không commit ý nghĩa.
 
 ## Bố cục & sở hữu
 
 ```
-src/WMS.Domain      luật thuần, KHÔNG IO / project reference — test DependencyDirectionTests chặn
-src/WMS.Application contract record/DTO dùng chung server ↔ client
-src/WMS.Server      ASP.NET Core minimal API, owner dữ liệu, nhúng migration SQL
-src/WMS.Web.UI      UI dùng chung; Services/Sync/ = outbox + read cache + change feed (chỉ desktop dùng)
-src/WMS.Desktop     WPF + BlazorWebView — client production hiện tại
-src/WMS.Admin       panel Blazor Server cổng 5240; KHÔNG được reference WMS.Server
+src/WMS.Domain      luật thuần cũ, giữ làm reference parity — KHÔNG IO / project reference
+src/WMS.Application contract record/DTO cũ, chỉ dùng bởi test/reference
+src/WMS.Web.UI      UI cũ; Services/Sync/ = outbox + read cache + change feed (reference)
+archive/dotnet-20261130/   nguồn C# đã archive (Server/Desktop/Admin/tests/legacy) — rollback only
 rust/               11 crate: contract · core · file · api · sync · storage · ui ·
                     desktop · server · manager · smoke
 db/migrations       SQL server, ledger `schema_migration`, tới 0021 (56 bảng)

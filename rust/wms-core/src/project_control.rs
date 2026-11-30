@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 
+use sha2::{Digest, Sha256};
+
 pub mod field_sets;
 
 use wms_contract::{WeldMapColumn, WeldMapSettings, WeldMapTemplate};
@@ -78,6 +80,80 @@ pub const REQUIRED: [&str; 24] = [
     "WPSNo",
 ];
 
+/// Port of WMS.Domain QacDatasetDefaults.Revision for the Weld Map dataset.
+/// The .NET import always hashes the DEFAULT mapping (project dataset edits
+/// are not consulted), so a fixed literal would silently keep the old dedupe
+/// key when the canonical catalogue changes. Deriving it from COLUMNS keeps
+/// the two servers on the same snapshot identity.
+pub fn weldmap_default_revision() -> String {
+    const KEYS: [&str; 4] = ["ProjectCode", "WeldMapDrawingNo", "JointNo", "PieceMarkNo"];
+    const PERCENT: [&str; 6] = [
+        "UTLAMPercent",
+        "UTPercent",
+        "MTPercent",
+        "RTPercent",
+        "PTPercent",
+        "PAUTPercent",
+    ];
+    let mut lines: Vec<String> = COLUMNS
+        .iter()
+        .map(|name| {
+            let value_type = if PERCENT.contains(name) {
+                "Decimal"
+            } else {
+                "Text"
+            };
+            let key = if KEYS.contains(name) { "K" } else { "" };
+            format!("{name}\u{1f}{name}\u{1f}{value_type}\u{1f}{key}")
+        })
+        .collect();
+    lines.sort();
+    let payload = format!("WeldMap\n{}", lines.join("\n"));
+    let digest = Sha256::digest(payload.as_bytes());
+    format!("map-{}", hex::encode(&digest[..6]))
+}
+/// Canonical Weld Map field name to the real `weld_map_row` column. The
+/// workbook field names are display labels, NOT SQL identifiers; using them
+/// verbatim produced a 500 on the first non-snake_case column.
+pub fn db_column(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "ProjectCode" => "project_code",
+        "FacilityCode" => "facility_code",
+        "Priority" => "priority",
+        "AFCDrawingNo" => "afc_drawing_no",
+        "AFCSheet" => "afc_sheet",
+        "AFCRev" => "afc_rev",
+        "WeldMapDrawingNo" => "weld_map_drawing_no",
+        "WMSheet" => "wm_sheet",
+        "WMRev" => "wm_rev",
+        "PieceMarkNo" => "piece_mark_no",
+        "PieceDescription" => "piece_description",
+        "PieceMat" => "piece_mat",
+        "PartCat" => "part_cat",
+        "PieceMarkNo02" => "piece_mark_no02",
+        "PieceDescriptionNo02" => "piece_description_no02",
+        "Piece2Mat" => "piece2_mat",
+        "Piece2Cat" => "piece2_cat",
+        "InspectionLevel" => "inspection_level",
+        "StructuralCategory" => "structural_category",
+        "JointNo" => "joint_no",
+        "WeldType" => "weld_type",
+        "CAT" => "cat",
+        "CATCAL" => "catcal",
+        "UTLAMPercent" => "utlam_percent",
+        "UTPercent" => "ut_percent",
+        "MTPercent" => "mt_percent",
+        "RTPercent" => "rt_percent",
+        "PTPercent" => "pt_percent",
+        "PAUTPercent" => "paut_percent",
+        "LengthWeld" => "length_weld",
+        "ThicknessWeld" => "thickness_weld",
+        "WPSNo" => "wps_no",
+        "Remark" => "remark",
+        "FabricationType" => "fabrication_type",
+        _ => return None,
+    })
+}
 pub const CURRENT_SCHEMA_VERSION: i32 = 1;
 
 pub fn is_canonical(field: &str) -> bool {
@@ -198,6 +274,11 @@ pub fn template(source: &str, sheet: Option<String>) -> WeldMapTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn weldmap_revision_matches_dotnet_default_mapping() {
+        // Reference value from a WeldMap batch written by WMS.Server.
+        assert_eq!(weldmap_default_revision(), "map-a4ebe409d742");
+    }
 
     #[test]
     fn default_columns_cover_the_catalogue_without_duplicates() {

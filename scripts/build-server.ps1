@@ -9,19 +9,20 @@ $ErrorActionPreference = 'Stop'
 $dotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }
 $root = Split-Path -Parent $PSScriptRoot
+$legacy = Join-Path $root 'archive\dotnet-20261130'
 $out = Join-Path $root 'dist\server'
 
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 
 Write-Host '== Step 1/2: publish WMS.Admin (panel - entry duy nhất)...'
-& $dotnet publish (Join-Path $root 'src\WMS.Admin\WMS.Admin.csproj') `
+& $dotnet publish (Join-Path $legacy 'src\WMS.Admin\WMS.Admin.csproj') `
     -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -o $out
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host '== Step 2/2: publish WMS.Server vao wms-server\ (payload do panel dieu khien)...'
-& $dotnet publish (Join-Path $root 'src\WMS.Server\WMS.Server.csproj') `
+& $dotnet publish (Join-Path $legacy 'src\WMS.Server\WMS.Server.csproj') `
     -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -o (Join-Path $out 'wms-server')

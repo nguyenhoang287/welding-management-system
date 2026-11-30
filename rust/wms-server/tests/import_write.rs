@@ -1,0 +1,466 @@
+//! Database-gated write tests for the import routes and the field-sets PUT.
+//!
+//! Each case creates an isolated PostgreSQL database, applies the real
+//! migrations, signs in through the real middleware and sends the exact same
+//! multipart envelope the desktop client sends. Set `WMS_TEST_CONNECTION` to a
+//! .NET-style connection string whose role may create databases.
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request as HttpRequest, StatusCode};
+use futures_util::FutureExt;
+use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tower::util::ServiceExt;
+use wms_server::config::Config;
+use wms_server::db::{self, PgPool};
+use wms_server::routes;
+
+const TEST_PASSWORD: &str = "Matkhau1@";
+
+struct ScratchDatabase {
+    admin: PgPool,
+    name: String,
+}
+
+impl ScratchDatabase {
+    async fn create(base_url: &str) -> Self {
+        Self {
+            admin: db::connect(base_url).await.expect("connect to PostgreSQL"),
+            name: String::new(),
+        }
+    }
+
+    async fn prepare(&mut self, base_url: &str) -> String {
+        self.name = format!(
+            "wms_import_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_millis()
+        );
+        db::query(&format!("CREATE DATABASE {}", self.name))
+            .execute(&self.admin)
+            .await
+            .expect("create scratch database");
+        self.url(base_url)
+    }
+
+    async fn cleanup(&self) {
+        if self.name.is_empty() {
+            return;
+        }
+        let _ = db::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ))
+        .execute(&self.admin)
+        .await;
+    }
+
+    fn url(&self, base_url: &str) -> String {
+        let (prefix, _) = base_url
+            .rsplit_once('/')
+            .expect("PostgreSQL URL has a database path");
+        format!("{prefix}/{}", self.name)
+    }
+}
+
+async fn scratch() -> Option<(String, ScratchDatabase, PgPool)> {
+    let base = std::env::var("WMS_TEST_CONNECTION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let base_url = super_database_url(&base);
+    let mut database = ScratchDatabase::create(&base_url).await;
+    let url = database.prepare(&base_url).await;
+    let pool = db::connect(&url)
+        .await
+        .expect("connect to scratch database");
+    Some((url, database, pool))
+}
+
+fn scratch_migrations() -> Vec<wms_server::migrations::Migration> {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = crate_dir
+        .parent()
+        .expect("parent")
+        .parent()
+        .expect("workspace");
+    wms_server::migrations::load_from_dir(&workspace.join("db/migrations"))
+        .expect("load real migrations")
+}
+
+fn super_database_url(connection: &str) -> String {
+    if connection.contains("://") {
+        let mut url = connection
+            .parse::<url::Url>()
+            .expect("parse WMS_TEST_CONNECTION URL");
+        url.set_path("/postgres");
+        return url.to_string();
+    }
+    let mut host = "localhost".to_string();
+    let mut port = 5432u16;
+    let mut username = String::new();
+    let mut password = String::new();
+    for part in connection.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "host" | "server" => host = value.trim().to_string(),
+            "port" => port = value.trim().parse().expect("port"),
+            "username" | "user id" | "user" | "uid" => username = value.trim().to_string(),
+            "password" | "pwd" => password = value.trim().to_string(),
+            _ => {}
+        }
+    }
+    let userinfo = if password.is_empty() {
+        encode_component(&username)
+    } else {
+        format!(
+            "{}:{}",
+            encode_component(&username),
+            encode_component(&password)
+        )
+    };
+    format!("postgres://{userinfo}@{host}:{port}/postgres")
+}
+
+fn encode_component(text: &str) -> String {
+    let mut result = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            result.push(byte as char);
+        } else {
+            result.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    result
+}
+
+async fn insert_admin(pool: &PgPool, org_id: i64) -> i64 {
+    let hash = wms_server::security::hash_password(TEST_PASSWORD, 600_000);
+    db::query_scalar::<_, i64>(
+        "INSERT INTO app_user(org_id, username, display_name, role, password_hash)
+         VALUES ($1, 'admin', 'Admin', 'Admin', $2) RETURNING id",
+    )
+    .bind(org_id)
+    .bind(hash)
+    .fetch_one(pool)
+    .await
+    .expect("insert admin")
+}
+
+fn multipart(bytes: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "----wmsImportBoundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"book.xlsx\"\r\n",
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        b"Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n",
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+async fn request(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let request = HttpRequest::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", content_type)
+        .header("Idempotency-Key", uuid::Uuid::new_v4().to_string())
+        .body(Body::from(body))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("body");
+    (status, bytes.to_vec())
+}
+
+async fn get_json(app: &axum::Router, token: &str, path: &str) -> (StatusCode, Value) {
+    let (status, bytes) = request(app, token, "GET", path, "application/json", Vec::new()).await;
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_routes_and_field_sets_put_are_database_gated() {
+    let Some((url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let migrations = scratch_migrations();
+    let result = std::panic::AssertUnwindSafe(async {
+        wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("apply real migrations");
+        verify(&pool, &url).await
+    })
+    .catch_unwind()
+    .await;
+    drop(pool);
+    database.cleanup().await;
+    let _ = result.expect("import + field-set write contract");
+}
+
+async fn verify(pool: &PgPool, database_url: &str) -> Result<(), String> {
+    let org_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO org(code, name) VALUES ('IMP', 'Import test') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("insert organisation");
+    let admin_id = insert_admin(pool, org_id).await;
+    let project_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO project(org_id, code, name, field_sets)
+         VALUES ($1, 'IMP', 'Imports', '{}'::jsonb) RETURNING id",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert project");
+    // The stage-import template names D-101/J-01. A joint is defined by the
+    // weld map, never by the event ledger, so seed the register row first.
+    let batch_id: i64 = db::query_scalar(
+        "INSERT INTO qac_import_batch (project_id, dataset_kind, source_name, source_sha256,
+         source_sheet, project_code, row_count, mapping_revision, created_by, updated_by)
+         VALUES ($1, 'WeldMap', 'seed', 'seed', 'Sheet1', 'IMP', 1, 'map-test', $2, $2)
+         RETURNING id",
+    )
+    .bind(project_id)
+    .bind(admin_id)
+    .fetch_one(pool)
+    .await
+    .expect("seed weld map batch");
+    db::query(
+        "INSERT INTO weld_map_row (project_id, weld_map_drawing_no, joint_no, piece_mark_no,
+         batch_id, created_at, updated_at) VALUES ($1, 'D-101', 'J-01', 'P-101', $2, now(), now())",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("seed weld map joint");
+    // The certificate template names Nguyen Van A; a qualification is always
+    // credited to a person in the same organisation.
+    db::query(
+        "INSERT INTO welder (org_id, name, status, created_at, updated_at, version)
+         VALUES ($1, 'Nguyen Van A', 'Active', now(), now(), 1)",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .expect("seed welder for certificate import");
+    // The stage template's example row is a Welding verdict; the append-only
+    // ledger refuses it unless the earlier stages already passed.
+    for stage in ["Cutting", "Dimension", "FitUp"] {
+        db::query(
+            "INSERT INTO joint_stage_event (project_id, weld_map_drawing_no, joint_no, stage,
+             status, event_date, created_at, created_by)
+             VALUES ($1, 'D-101', 'J-01', $2, 'Passed', '2026-01-01', now(), $3)",
+        )
+        .bind(project_id)
+        .bind(stage)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .expect("seed earlier stage");
+    }
+    let tokens = wms_server::auth::Sessions::new(pool)
+        .sign_in("admin", TEST_PASSWORD, None)
+        .await
+        .expect("admin signs in");
+    let state = wms_server::AppState::new(
+        pool.clone(),
+        Config {
+            database_url: database_url.into(),
+            bind: "127.0.0.1:0".into(),
+            migrations_dir: "db/migrations".into(),
+            enable_writes: true,
+            enable_export_logging: false,
+        },
+    );
+    let app = routes::router(state);
+    let token = &tokens.access_token;
+
+    // Field sets: a stale version is a 409, a valid edit bumps the project
+    // version and is visible on the next read.
+    let put = |version: i32| {
+        json!({
+            "version": version,
+            "hiddenColumns": [],
+            "customFields": [
+                { "key": "batch", "label": "Batch", "type": "Text", "order": 1 },
+            ],
+        })
+    };
+    for (version, expected) in [(1, StatusCode::OK), (1, StatusCode::CONFLICT)] {
+        let body = serde_json::to_vec(&put(version)).expect("serialize");
+        let (status, bytes) = request(
+            &app,
+            token,
+            "PUT",
+            "/api/v1/projects/IMP/field-sets/Material",
+            "application/json",
+            body,
+        )
+        .await;
+        assert_eq!(status, expected, "field-set PUT version {version}");
+        let value: Value = serde_json::from_slice(&bytes).expect("JSON");
+        if expected == StatusCode::OK {
+            assert_eq!(value["version"], json!(2));
+            assert_eq!(value["customFields"][0]["key"], "batch");
+        } else {
+            assert_eq!(value["error"]["code"], "conflict");
+        }
+    }
+    let (status, current) = get_json(&app, token, "/api/v1/projects/IMP/field-sets/Material").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["customFields"][0]["key"], "batch");
+
+    // Every import starts from the server's OWN template: the same bytes the
+    // desktop downloads, fed back through the multipart write path.
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            "/api/v1/projects/IMP/materials:export?template=true",
+            "/api/v1/projects/IMP/materials:import",
+            "material_item",
+        ),
+        (
+            "/api/v1/projects/IMP/drawings:export?template=true",
+            "/api/v1/projects/IMP/drawings:import",
+            "drawing",
+        ),
+        (
+            "/api/v1/projects/IMP/joint-stages:export?template=true",
+            "/api/v1/projects/IMP/joint-stages:import",
+            "joint_stage_event",
+        ),
+        (
+            "/api/v1/certificates:export?template=true",
+            "/api/v1/certificates:import",
+            "certificate",
+        ),
+        (
+            "/api/v1/projects/IMP/qc/inspections:export?template=true",
+            "/api/v1/projects/IMP/qc/inspections:import",
+            "qc_inspection",
+        ),
+    ];
+    for (export_path, import_path, table) in cases {
+        let (status, template) = request(
+            &app,
+            token,
+            "GET",
+            export_path,
+            "application/json",
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "template {export_path}");
+        let (content_type, body) = multipart(&template);
+        let (status, bytes) = request(&app, token, "POST", import_path, &content_type, body).await;
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(status, StatusCode::OK, "{import_path}: {answer}");
+        // QC evidence import reports facts/requests; register imports report
+        // rowCount. Both must say that at least one row was committed.
+        let rows = answer["rowCount"]
+            .as_i64()
+            .or_else(|| answer["rows"].as_i64())
+            .unwrap_or(0);
+        assert!(rows > 0, "{import_path}: {answer}");
+        let stored: i64 = db::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .expect("count imported rows");
+        assert!(stored > 0, "{import_path} wrote no {table} row");
+    }
+    // Weld Map has no export template: build the canonical header and one
+    // complete row with the same Grid shape the parser sees from a workbook.
+    let required = [
+        ("ProjectCode", "IMP"),
+        ("FacilityCode", "FAC"),
+        ("AFCDrawingNo", "AFC-1"),
+        ("AFCSheet", "1"),
+        ("AFCRev", "A"),
+        ("WeldMapDrawingNo", "WM-1"),
+        ("WMSheet", "1"),
+        ("WMRev", "A"),
+        ("PieceMarkNo", "P-1"),
+        ("PieceDescription", "Plate"),
+        ("PieceMat", "S355"),
+        ("PieceMarkNo02", "P-2"),
+        ("PieceDescriptionNo02", "Plate 2"),
+        ("Piece2Mat", "S355"),
+        ("Piece2Cat", "C"),
+        ("JointNo", "J-9"),
+        ("WeldType", "BW"),
+        ("UTLAMPercent", "100"),
+        ("UTPercent", "100"),
+        ("MTPercent", "0"),
+        ("RTPercent", "0"),
+        ("PTPercent", "0"),
+        ("PAUTPercent", "0"),
+        ("WPSNo", "WPS-1"),
+    ];
+    let values: std::collections::BTreeMap<&str, &str> = required.into_iter().collect();
+    let header: Vec<Option<String>> = wms_core::project_control::COLUMNS
+        .iter()
+        .map(|name| Some((*name).to_string()))
+        .collect();
+    let row: Vec<Option<String>> = wms_core::project_control::COLUMNS
+        .iter()
+        .map(|name| values.get(name).map(|value| (*value).to_string()))
+        .collect();
+    let grid = wms_core::imports::Grid {
+        sheet_name: "Weld Map".to_string(),
+        rows: vec![
+            wms_core::imports::GridRow {
+                source_row: 1,
+                cells: header,
+            },
+            wms_core::imports::GridRow {
+                source_row: 2,
+                cells: row,
+            },
+        ],
+    };
+    let workbook = wms_file::write_grid(&grid.sheet_name, &grid).expect("weld map workbook");
+    let (content_type, body) = multipart(&workbook);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/IMP/weld-map-rows:import",
+        &content_type,
+        body,
+    )
+    .await;
+    let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "weld map import: {answer}");
+    let batches: i64 = db::query_scalar(
+        "SELECT count(*) FROM qac_import_batch WHERE dataset_kind = 'WeldMap' AND project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .expect("count weld map batches");
+    assert_eq!(batches, 2, "the seed batch plus the imported one");
+    Ok(())
+}

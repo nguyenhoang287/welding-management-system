@@ -15,12 +15,13 @@ $ErrorActionPreference = 'Stop'
 $dotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
 if (-not (Test-Path $dotnet)) { $dotnet = 'dotnet' }
 $root = Split-Path -Parent $PSScriptRoot
+$legacy = Join-Path $root 'archive\dotnet-20261130'
 $out = Join-Path $root 'dist\desktop'
 # Publish vào một thư mục còn nguyên file cũ là để file tồn đọng lẫn vào zip
 # bên dưới — build-server.ps1 dọn trước khi publish vì cùng lý do.
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 
-& $dotnet publish (Join-Path $root 'src\WMS.Desktop\WMS.Desktop.csproj') -c Release `
+& $dotnet publish (Join-Path $legacy 'src\WMS.Desktop\WMS.Desktop.csproj') -c Release `
     -r win-x64 --self-contained true `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `

@@ -196,6 +196,23 @@ pub struct RecordStageRequest {
     pub notes: Option<String>,
 }
 
+/// One row of a joint stage history, oldest first. Mirrors the .NET
+/// later repair overcame, so this is NOT the derived pipeline state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JointStageEventDto {
+    pub id: i64,
+    pub stage: String,
+    pub status: String,
+    #[serde(rename = "eventDate")]
+    pub event_date: NaiveDate,
+    #[serde(rename = "welderName")]
+    pub welder_name: Option<String>,
+    pub notes: Option<String>,
+    #[serde(rename = "createdAt", serialize_with = "wire_time")]
+    pub created_at: DateTime<Utc>,
+    #[serde(rename = "createdByName")]
+    pub created_by_name: Option<String>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DashboardStageDto {
     pub stage: JointStage,

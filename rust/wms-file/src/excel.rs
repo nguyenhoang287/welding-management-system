@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
+use chrono::{Duration, NaiveDate};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 use thiserror::Error;
 use wms_core::imports::{Grid, GridRow};
@@ -47,13 +48,35 @@ fn cell_text(value: &Data) -> String {
             }
         }
         Data::Bool(value) => value.to_string(),
-        Data::DateTime(value) => value.as_f64().to_string(),
+        Data::DateTime(value) => {
+            excel_serial_to_iso(value.as_f64()).unwrap_or_else(|| value.as_f64().to_string())
+        }
         Data::DateTimeIso(text) => text.clone(),
         Data::DurationIso(text) => text.clone(),
         Data::Error(code) => format!("#{code:?}"),
     }
 }
 
+/// ClosedXML writes a date cell as an Excel serial with a date number format;
+/// calamine exposes that as `Data::DateTime`. The .NET `ExcelGrid` hands the
+/// parser an ISO string, so the Rust file layer must do the same conversion -
+/// otherwise a template exported by this server cannot be imported by it.
+fn excel_serial_to_iso(serial: f64) -> Option<String> {
+    if serial.fract() != 0.0 || !(0.0..=3_000_000.0).contains(&serial) {
+        return None;
+    }
+    let days = serial as i64;
+    // Excel believes 1900 was a leap year. Serials before 61 use the following
+    // day as their epoch so the fictitious 1900-02-29 is skipped.
+    let epoch = if days >= 61 {
+        NaiveDate::from_ymd_opt(1899, 12, 30)?
+    } else {
+        NaiveDate::from_ymd_opt(1899, 12, 31)?
+    };
+    epoch
+        .checked_add_signed(Duration::days(days))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+}
 fn used_range_end(sheet: &calamine::Range<Data>) -> (usize, usize) {
     let height = sheet.height().max(1);
     if height > MAX_USED_ROWS {

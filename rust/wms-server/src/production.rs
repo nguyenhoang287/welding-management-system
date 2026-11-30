@@ -8,7 +8,8 @@
 
 use chrono::{DateTime, NaiveDate, Utc};
 use wms_contract::{
-    JointProductionDto, JointStage, JointStageStateDto, JointStageStatus, RecordStageRequest,
+    JointProductionDto, JointStage, JointStageEventDto, JointStageStateDto, JointStageStatus,
+    RecordStageRequest,
 };
 
 use crate::db::{PgConnection, PgPool, Row};
@@ -35,6 +36,44 @@ pub async fn joint_exists(
     .map_err(ApiError::from)
 }
 
+/// Full append-only history of ONE joint, oldest first. The handler checks the
+/// weld map BEFORE this is called: an empty history is a valid claim, a missing
+/// register row is not.
+pub async fn list_events(
+    pool: &PgPool,
+    project_id: i64,
+    drawing_no: &str,
+    joint_no: &str,
+) -> ApiResult<Vec<JointStageEventDto>> {
+    let rows = crate::db::query(
+        "SELECT e.id, e.stage, e.status, e.event_date, w.name AS welder_name,
+                e.notes, e.created_at, u.display_name AS created_by_name
+         FROM joint_stage_event e
+         LEFT JOIN welder w ON w.id = e.welder_id
+         LEFT JOIN app_user u ON u.id = e.created_by
+         WHERE e.project_id = $1 AND e.weld_map_drawing_no = $2::citext
+           AND e.joint_no = $3::citext
+         ORDER BY e.id",
+    )
+    .bind(project_id)
+    .bind(drawing_no)
+    .bind(joint_no)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| JointStageEventDto {
+            id: row.get("id"),
+            stage: row.get("stage"),
+            status: row.get("status"),
+            event_date: row.get("event_date"),
+            welder_name: row.get("welder_name"),
+            notes: row.get("notes"),
+            created_at: row.get("created_at"),
+            created_by_name: row.get("created_by_name"),
+        })
+        .collect())
+}
 async fn load_state(
     executor: &mut PgConnection,
     project_id: i64,

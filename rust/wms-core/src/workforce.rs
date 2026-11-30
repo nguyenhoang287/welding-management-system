@@ -23,8 +23,19 @@ impl TaskDueRules {
         if text.is_empty() {
             return None;
         }
-        if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-            return Some(date);
+        // TryParseExact("yyyy-MM-dd") refuses 2026-9-26; chrono %Y-%m-%d does
+        // not. Enforce the padded shape before handing it to chrono.
+        let padded = text.len() == 10
+            && text.as_bytes()[4] == b'-'
+            && text.as_bytes()[7] == b'-'
+            && text
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
+        if padded {
+            if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+                return Some(date);
+            }
         }
         // DateOnly's `d`/`M` accept both one- and two-digit components.
         for format in ["%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"] {
@@ -281,6 +292,12 @@ pub fn clean(value: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn iso_due_date_requires_padded_month_and_day() {
+        assert!(TaskDueRules::try_parse_due_date(Some("2026-09-26")).is_some());
+        assert!(TaskDueRules::try_parse_due_date(Some("2026-9-26")).is_none());
+        assert!(TaskDueRules::try_parse_due_date(Some("26/09/2026")).is_some());
+    }
 
     fn date(day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 11, day).unwrap()

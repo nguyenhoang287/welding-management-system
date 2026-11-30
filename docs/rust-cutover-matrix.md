@@ -18,7 +18,7 @@ Quy ước:
 | users | `Endpoints/UsersEndpoints.cs` (`Program.cs:357`), `Features/Accounts/AccountService.cs` | `routes.rs:129-135`, `users.rs` | **shadow live PASS** (list + sessions; `lastUsedAt` normalize vì server activity); integration `users_contract` PASS gồm CRUD/password/revoke/audit | flag | read/write contract đã verify; chưa production cutover |
 | projects | `Endpoints/ProjectsEndpoints.cs` (`Program.cs:358`), `Features/Projects/ProjectsService.cs` | `routes.rs:36-39,241-243` | shadow verified (`/api/v1/projects`, `/{code}`) | flag | read có thể thay; write chưa |
 | changes | `Endpoints/ChangesEndpoints.cs` (`Program.cs:359`) | `routes.rs:53-57`, `changes.rs` | **shadow live PASS** (company + project; `serverTime`/`nextCursor` loại, cursor byte parity có unit test) | — | read có thể thay |
-| field sets | `Endpoints/FieldSetEndpoints.cs` (`Program.cs:360`) | `field_sets.rs` (GET luôn mount; PUT theo flag `projects`) | route only (chưa nằm `READ_PATHS`) | flag (projects) | read đã mount; write chưa cutover |
+| field sets | `Endpoints/FieldSetEndpoints.cs` (`Program.cs:360`) | `field_sets.rs` (GET luôn mount; PUT theo flag `projects`) | shadow verified (`/field-sets/Material`) | flag (projects), DB test `import_write` | read/write contract đã verify; chưa production cutover |
 | drawings | `Endpoints/DrawingsEndpoints.cs` (`Program.cs:361`) | `routes.rs:62-65,174-199` | shadow verified | flag (import) | read có thể thay |
 | materials | `Endpoints/MaterialsEndpoints.cs` (`Program.cs:362`) | `routes.rs:58-61,172-186` | shadow verified | flag — **pilot** | read có thể thay; write pilot |
 | weld map + settings | `Endpoints/WeldMapEndpoints.cs`, `WeldMapSettingsEndpoints.cs` | `routes.rs`, `weldmap.rs::put_settings` | shadow verified (rows/batches/settings) | flag `projects` (PUT + import) | **PUT added**: `materials_write` asserts 403/200/409/validation and `project.weld_map` write; import now reads `weld_map`, không còn `field_sets` |
@@ -38,7 +38,7 @@ Quy ước:
 
 ## Ranh giới "chuyển đến đâu thì xoá C# đến đó"
 
-**30/30 read path đã shadow live PASS ngày 30/11/2026** (`shadow.rs` READ_PATHS, .NET 5232 ↔ Rust 5233, cùng DB 5433):
+**33/33 read path đã shadow live PASS ngày 30/11/2026** (`shadow.rs` READ_PATHS, .NET 5232 ↔ Rust 5233, cùng DB 5433):
 `/api/v1/me`, `/api/v1/users`, `/api/v1/users/{id}/sessions`, `/api/v1/changes`, `/api/v1/projects/{code}/changes`,
 `/api/v1/projects`, `/api/v1/projects/{code}`, `.../dashboard`,
 `.../joint-production`, `.../materials`, `.../drawings`, `/api/v1/welders` (trang 1 + 2),
@@ -126,6 +126,15 @@ Chưa byte-level cho PDF/DOCX report (mới so magic bytes/cấu trúc).
 
 ## Đợt 10 — shadow coverage & safeguards (30/11/2026)
 
-- Shadow thêm field-sets GET: TOTAL 0/31 (chạy thật .NET 5232 ↔ Rust 5234).
+- Shadow thêm field-sets GET: TOTAL 0/33 (chạy thật .NET 5232 ↔ Rust 5234).
 - Sửa WORKFORCE rollback lever no-op: employment/availability/training tách khỏi REGISTERS, flag workforce giờ thực sự gỡ POST verb (405) trong khi GET vẫn còn. Test write_modules PASS.
 - Export-log cho production report có test bật/tắt flag: shadow no-commit, bật thì đúng 1 export_log + 1 audit row. Test production_write PASS.
+
+## Đợt 11 — P5 gate gaps: endpoint parity, import write-tests, rule divergences (30/11/2026)
+
+- **2 endpoint .NET bị thiếu ở Rust đã port**: `GET /api/v1/drawings/{id}` (org fence → DrawingView) và `GET /api/v1/projects/{code}/joint-production/events` (ProductionView + weld-map 404). Shadow nâng lên **0/33** chạy thật .NET 5232 ↔ Rust 5234.
+- **6 route import + PUT field-sets có test DB-gated** (`rust/wms-server/tests/import_write.rs`): scratch DB + migration thật + multipart thật + template do chính server xuất. Kiểm tra rowCount/rows và số dòng trong DB.
+- Sửa 3 lỗi thật phát hiện bởi test mới: (1) `wms-file::cell_text` trả serial Excel `46037` thay vì `2026-01-15` ⇒ import template của chính Rust bị 422; (2) certificate import so tên sau chuẩn hoá, trong khi .NET so tên thô không phân biệt hoa/thường ⇒ template bị 422; (3) weld-map import dùng tên field làm tên cột SQL `afcdrawingno` ⇒ 500; giờ có mapping `wms_core::project_control::db_column` và custom field đi `extra_json`.
+- **QAC mapping revision**: thay literal `"weldmap-v1"` bằng pure rule `wms_core::project_control::weldmap_default_revision()`; khớp `map-a4ebe409d742` lấy từ batch do .NET ghi.
+- **Divergence rule**: `PasswordRules.Validate` giờ đúng `Length` UTF-16, chỉ min 8, không cap 256 (cả `wms-core` và `wms-manager`); `TaskDueRules` chặn `2026-9-26` như `TryParseExact("yyyy-MM-dd")`. Có unit test cho cả hai.
+- Chưa đóng: manager UI thiếu 3 chart/5 counter/2 table, reset/unlock admin, điều khiển PG service, tab Members-theo-user, filter entity trên Audit; đây là gap sản phẩm riêng, không chặn API cutover nhưng cần chốt trước khi coi P4 hoàn tất.
