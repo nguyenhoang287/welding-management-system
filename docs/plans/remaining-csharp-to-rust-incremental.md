@@ -1,6 +1,7 @@
 # Kế hoạch chuyển nốt phần .NET (C#) sang Rust — từng slice nhỏ, an toàn
 
-**Ngày:** 29/11/2026 · **Trạng thái:** bản kế hoạch, CHƯA thực hiện · **Không sửa code trong bước này.**
+**Ngày gốc:** 29/11/2026 · **Cập nhật trạng thái:** 30/11/2026 · **Đang thực hiện.**
+Trạng thái thực tế theo route xem [`docs/rust-cutover-matrix.md`](../rust-cutover-matrix.md); bảng tiến độ ở §8 được cập nhật theo working tree.
 
 Kế hoạch này thay thế phần "công việc còn lại" của
 [`rust-desktop-server-plan.md`](../rust-desktop-server-plan.md) (cập nhật 28/11/2026), vốn đã
@@ -87,7 +88,7 @@ Không mở flag mới trong Phase 0.
 
 | ID | Việc cần làm | Exit criteria |
 |---|---|---|
-| **P1-S1** | `rust/wms-server/src/config.rs:17-25,70-91`: giữ `WMS_ENABLE_WRITES` làm master, thêm danh sách module bật riêng (mặc định rỗng). `routes.rs:168`: mỗi nhóm route đi vào nhánh riêng. Thêm log/metric `writer=rust|dotnet` cho mọi write route | Unit test: flag master on nhưng module list rỗng ⇒ **không có route ghi nào**; bật từng module một thì chỉ module đó xuất hiện; test `405 + Allow: GET,HEAD` khi tắt (giữ test cũ) |
+| **P1-S1** | `rust/wms-server/src/config.rs:17-25,70-91`: giữ `WMS_ENABLE_WRITES` làm master, thêm danh sách module bật riêng. Master thiếu/sai ⇒ read-only; khi master bật, danh sách rỗng = tất cả để tương thích deployment cũ. `routes.rs:168`: mỗi nhóm route đi vào nhánh riêng. Thêm log/metric `writer=rust|dotnet` cho mọi write route | Unit test: master off ⇒ không có route ghi; master on + chọn module thì chỉ module đó xuất hiện; test `405 + Allow: GET,HEAD` khi tắt (giữ test cũ) |
 
 Đây là nền tảng để rollback từng slice — làm trước khi bật thêm module nào.
 
@@ -118,7 +119,7 @@ Khảo sát cho thấy `wms-file` **đã có** cả 3 codec `Xlsx/Pdf/Docx` (`wm
 | **P3-S1** | Sửa lệch DOCX: margin Rust 600 twips vs .NET 720 (`QcReportDocx.cs`), grid cố định twips vs relative width | Golden `document.xml`: text tiếng Việt, margin, grid, A4 landscape, màu — byte-level hoặc normalized diff |
 | **P3-S2** | Golden production report 3 format: fixture 2 joint (1 failed, 1 chưa tới stage), khoá `generated_at_utc` | XLSX so từng ô (giá trị + kiểu + freeze + màu); PDF so text trích xuất; DOCX so XML |
 | **P3-S3** | Golden QC report 25 cột + counter line + note kỳ; `NotJudged` | Cùng chuẩn S2; `CellText` `0.##` vs `trim_decimal(...,2)`, defect 3 chữ số |
-| **P3-S4** | Writer đa sheet + ô typed cho QC register/materials/drawings/certificates; `ExcelReader` visibility + fallback sheet parse-driven (`Features/Excel/ExcelReader.cs`); rà route export/import | Export .NET → import Rust → cùng `rowCount/created/updated/warnings`; xoá `wms-file/src/verification_shim.rs:3-6` (stub tạm, không được đưa vào deliverable) |
+| **P3-S4** | Writer đa sheet + ô typed cho QC register/materials/drawings/certificates; `ExcelReader` visibility + fallback sheet parse-driven (`Features/Excel/ExcelReader.cs`); rà route export/import | Export .NET → import Rust → cùng `rowCount/created/updated/warnings`; stub `verification_shim.rs` đã xoá khỏi working tree |
 
 ### Phase 4 — Manager / admin (5 slice)
 
@@ -185,8 +186,8 @@ Không embed mật khẩu: dùng `WMS_PASSWORD` / biến môi trường.
    session. Bắt buộc P2-S6a trước P2-S6b.
 3. **QC/Production audit** — audit và nghiệp vụ phải cùng transaction; port riêng lẻ dễ tạo
    hai truth về trạng thái mối hàn. Để cuối.
-4. **Stub codec** — `wms-file/src/verification_shim.rs:3-6` thay symbol vì codec pinned lỗi;
-   phải xoá trước khi đóng gói deliverable (P3-S4).
+4. **Stub codec** — stub tạm `verification_shim.rs` đã được xoá; parity file-level vẫn
+   phải hoàn tất trước khi đóng gói deliverable (P3-S4).
 5. **Baseline build đã xanh (29/11/2026)** — `dotnet build WMS.sln --nologo -v q` chạy xong với
    `0 Warning(s), 0 Error(s)` sau khi workspace ổn định. Lần trước bị harness huỷ do source
    identity thay đổi trong lúc chạy, **không phải lỗi code**; đã chạy lại thành công.
@@ -199,12 +200,12 @@ Không embed mật khẩu: dùng `WMS_PASSWORD` / biến môi trường.
 
 | Phase | Slice | Trạng thái |
 |---|---|---|
-| 0 | P0-S1 ma trận route, P0-S2 baseline build | P0-S2 build baseline: **xanh 29/11/2026**; phần còn lại chưa bắt đầu |
-| 1 | P1-S1 flag theo module | chưa bắt đầu |
-| 2 | P2-S1…P2-S9 | chưa bắt đầu |
-| 3 | P3-S1…P3-S4 | chưa bắt đầu |
-| 4 | P4-S1…P4-S5 | chưa bắt đầu |
+| 0 | P0-S1 ma trận route, P0-S2 baseline build | P0-S1 có ma trận + shadow live 30/30; P0-S2 build baseline **xanh 29/11/2026** |
+| 1 | P1-S1 flag theo module | **đã có** `WriteModules` + test gate; master thiếu/sai = read-only, list rỗng khi master bật = all để tương thích |
+| 2 | P2-S1…P2-S9 | code/contract cho tasks/notifications/registers/workforce/users/QC đã có; full workspace 550 PASS (`wms-server` 165), cross-auth + QC smoke live PASS; **chưa module nào production cutover** |
+| 3 | P3-S1…P3-S4 | goldens XLSX/PDF/DOCX và report parity một phần đã có; byte-level so file .NET và round-trip import/export chưa xong |
+| 4 | P4-S1…P4-S5 | pure-rule/projection parity, PostgreSQL workspace round-trip và UI skeleton đã có; manager live parity, dashboard/machine health chưa xong |
 | 5 | P5-S1…P5-S3 (cutover + archive) | chưa bắt đầu, P5-S3 cần lệnh riêng |
 
-Bản kế hoạch này **không** authorizes sửa code, bật flag hay xoá file. Mỗi phase chỉ bắt đầu
-sau khi phase trước có gate xanh và ma trận P0-S1 được cập nhật.
+Bản kế hoạch này không tự bật write production hay xoá .NET. Mỗi slice chỉ được ghi là
+cutover sau khi parity, write test trên DB clone, soak và rollback gate đều xanh.

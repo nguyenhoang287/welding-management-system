@@ -139,7 +139,7 @@ impl QcRow {
             wms_contract::qc::InspectionResult::Repair => "Repair",
             wms_contract::qc::InspectionResult::Rework => "Rework",
         };
-        let coverage_percent = evidence.coverage_percent.and_then(Decimal::from_f64);
+        let coverage_percent = evidence.coverage_percent;
         let total_defect_length = evidence.total_defect_length.and_then(Decimal::from_f64);
         Self {
             weld_map_drawing_no: drawing,

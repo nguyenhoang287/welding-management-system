@@ -559,7 +559,9 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         assert_eq!(response.1["error"]["code"], "not_found");
     }
 
-    // Reserved people.* keys cannot be promoted by inserting a forged grant.
+    // Company workforce routes match .NET: a signed-in caller in the same
+    // organisation may read/write them. Reserved people.* grants are irrelevant
+    // here because these endpoints are not project-scoped.
     let own_read = send(
         &app,
         Some(&fixture.operator_token),
@@ -569,18 +571,29 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         None,
     )
     .await;
-    assert_eq!(own_read.0, StatusCode::FORBIDDEN);
-    assert_eq!(own_read.1["error"]["code"], "forbidden");
+    assert_eq!(own_read.0, StatusCode::OK, "{own_read:?}");
+    assert_eq!(own_read.1, json!([]));
     let own_write = send(
         &app,
         Some(&fixture.operator_token),
         Method::POST,
         &employment_path,
-        Some(json!({"welderId": own, "startDate": "2026-01-01"})),
+        Some(json!({"welderId": own, "startDate": "2025-01-01"})),
         None,
     )
     .await;
-    assert_eq!(own_write.0, StatusCode::FORBIDDEN);
+    assert_eq!(own_write.0, StatusCode::CREATED, "{own_write:?}");
+    let operator_employment_id = own_write.1["data"]["id"].as_i64().unwrap();
+    let cleaned_up = send(
+        &app,
+        Some(&fixture.operator_token),
+        Method::DELETE,
+        &format!("/api/v1/welders/{own}/employment/{operator_employment_id}"),
+        Some(json!({"version": 1})),
+        None,
+    )
+    .await;
+    assert_eq!(cleaned_up.0, StatusCode::NO_CONTENT, "{cleaned_up:?}");
 
     // Validation runs before any write. The old summary's fromDate/toDate/type
     // names are not the actual DTO; startDate/endDate/employmentType are.
@@ -606,7 +619,6 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(
         field_errors(&bad_employment.1),
         BTreeSet::from([
-            "startDate".into(),
             "endDate".into(),
             "status".into(),
             "employmentType".into(),
@@ -791,7 +803,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         Some(json!({
             "welderId": own,
             "startDate": "2026-03-01",
-            "endDate": "2026-03-31",
+            "endDate": "2026-03-05",
             "kind": "Warning",
             "reason": "Training next week"
         })),
@@ -799,6 +811,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     )
     .await;
     assert_eq!(warning.0, StatusCode::CREATED, "{warning:?}");
+    let warning_id = warning.1["data"]["id"].as_i64().unwrap();
     let unavailable = send(
         &app,
         Some(&fixture.admin_token),
@@ -835,6 +848,26 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             .unwrap()
             .iter()
             .all(|block| block["todayStatus"] == "Unavailable")
+    );
+    let warning_day = send(
+        &app,
+        Some(&fixture.admin_token),
+        Method::GET,
+        &format!("{availability_path}?on=2026-03-03"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(warning_day.0, StatusCode::OK);
+    assert_eq!(warning_day.1["status"], "Warning");
+    assert_eq!(warning_day.1["reasons"], json!(["Training next week"]));
+    assert_eq!(warning_day.1["blocks"].as_array().unwrap().len(), 2);
+    assert!(
+        warning_day.1["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["todayStatus"] == "Warning")
     );
 
     let duplicate = send(
@@ -884,6 +917,9 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             "notes".into(),
         ])
     );
+    let today = chrono::Local::now().date_naive();
+    let completed = today - chrono::Duration::days(10);
+    let valid_until = today + chrono::Duration::days(15);
     let training = send(
         &app,
         Some(&fixture.admin_token),
@@ -893,8 +929,8 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             "welderId": own,
             "trainingType": " Safety ",
             "provider": " Provider ",
-            "completedDate": "2026-03-01",
-            "validUntil": "2026-03-31",
+            "completedDate": completed.to_string(),
+            "validUntil": valid_until.to_string(),
             "certificateRef": " TR-1 ",
             "notes": " Notes "
         })),
@@ -914,7 +950,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         Some(json!({
             "welderId": own,
             "trainingType": "Safety",
-            "completedDate": "2026-03-01"
+            "completedDate": completed.to_string()
         })),
         None,
     )
@@ -982,21 +1018,14 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         "on must be a valid date in YYYY-MM-DD format."
     );
 
-    // A missing qualification is unknown, never fabricated as Ready/Eligible.
+    // Workforce readiness refuses missing qualification as Not ready. NotJudged
+    // belongs only to the separate QC qualification gate.
     db::query("DELETE FROM certificate WHERE org_id = $1 AND welder_id = $2")
         .bind(fixture.own_org)
         .bind(own)
         .execute(pool)
         .await
         .expect("remove qualification");
-    db::query(
-        "UPDATE availability_block SET deleted_at = now() WHERE org_id = $1 AND welder_id = $2",
-    )
-    .bind(fixture.own_org)
-    .bind(own)
-    .execute(pool)
-    .await
-    .expect("remove availability evidence");
     let unjudged = send(
         &app,
         Some(&fixture.admin_token),
@@ -1006,7 +1035,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         None,
     )
     .await;
-    assert_eq!(unjudged.1["status"], "NotJudged");
+    assert_eq!(unjudged.1["status"], "Not ready");
     assert!(
         unjudged.1["reasons"]
             .as_array()
@@ -1056,6 +1085,17 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .await;
         assert_eq!(response.0, StatusCode::NOT_FOUND, "{path}: {response:?}");
     }
+    let malformed_child = send(
+        &app,
+        Some(&fixture.admin_token),
+        Method::PATCH,
+        &format!("/api/v1/welders/{own}/employment/not-a-number"),
+        Some(json!({"version": 1, "role": "Hijack"})),
+        None,
+    )
+    .await;
+    assert_eq!(malformed_child.0, StatusCode::NOT_FOUND);
+    assert_eq!(malformed_child.1["error"]["code"], "not_found");
     let foreign_parent = send(
         &app,
         Some(&fixture.operator_token),
@@ -1077,8 +1117,26 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         None,
     )
     .await;
-    assert_eq!(deleted_availability.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        deleted_availability.0,
+        StatusCode::NO_CONTENT,
+        "{deleted_availability:?}"
+    );
     assert_eq!(deleted_availability.1, Value::Null);
+    let deleted_warning = send(
+        &app,
+        Some(&fixture.admin_token),
+        Method::DELETE,
+        &format!("/api/v1/welders/{own}/availability/{warning_id}"),
+        Some(json!({"version": 1})),
+        None,
+    )
+    .await;
+    assert_eq!(
+        deleted_warning.0,
+        StatusCode::NO_CONTENT,
+        "{deleted_warning:?}"
+    );
     let deleted_training = send(
         &app,
         Some(&fixture.admin_token),
@@ -1088,7 +1146,18 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         None,
     )
     .await;
-    assert_eq!(deleted_training.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        deleted_training.0,
+        StatusCode::NO_CONTENT,
+        "{deleted_training:?}"
+    );
+    let employment_before_delete: Option<(i64, i32, bool)> =
+        db::query_as("SELECT id, version, deleted_at IS NULL FROM welder_employment WHERE id = $1")
+            .bind(employment_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    assert_eq!(employment_before_delete, Some((employment_id, 2, true)));
     let deleted_employment = send(
         &app,
         Some(&fixture.admin_token),
@@ -1098,7 +1167,11 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         None,
     )
     .await;
-    assert_eq!(deleted_employment.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        deleted_employment.0,
+        StatusCode::NO_CONTENT,
+        "{deleted_employment:?}"
+    );
     for table in ["welder_employment", "availability_block", "training_record"] {
         let row_id = match table {
             "welder_employment" => employment_id,

@@ -1798,8 +1798,11 @@ mod tests {
         assert!(!record.is_system);
         assert_eq!(record.member_count, 0);
 
+        // The dev cluster uses C collation: citext folds ASCII case but does
+        // not promise Unicode case folding for Vietnamese diacritics. Keep the
+        // Vietnamese letters identical and vary only ASCII case.
         let duplicate = db
-            .create_app_role(&session, "KỸ THUẬT NDE", "", &[])
+            .create_app_role(&session, "kỹ thuật nde", "", &[])
             .expect_err("the name check is case-insensitive");
         assert!(
             duplicate.to_string().contains("already exists"),

@@ -15,7 +15,7 @@ Quy ước:
 |---|---|---|---|---|---|
 | healthz / readyz | `Program.cs:330-355` | `routes.rs:30-31` | shadow verified (`/readyz` probe) | n/a | Rust có thể serve |
 | auth login/refresh/logout | `Endpoints/AuthEndpoints.cs` (`Program.cs:356`) | `routes.rs:32-34`, `auth.rs` | shadow verified (`/api/v1/me`); **cross-auth live PASS 30/11/2026** | flag | .NET↔Rust refresh/logout dùng chung session đã verify |
-| users | `Endpoints/UsersEndpoints.cs` (`Program.cs:357`), `Features/Accounts/AccountService.cs` | `routes.rs:129-135`, `users.rs` | **shadow live PASS** (list + sessions; `lastUsedAt` normalize vì server activity); revocation parity test dùng chung 1 statement | flag | read/cross-auth đã verify; write/change revoke chưa cutover |
+| users | `Endpoints/UsersEndpoints.cs` (`Program.cs:357`), `Features/Accounts/AccountService.cs` | `routes.rs:129-135`, `users.rs` | **shadow live PASS** (list + sessions; `lastUsedAt` normalize vì server activity); integration `users_contract` PASS gồm CRUD/password/revoke/audit | flag | read/write contract đã verify; chưa production cutover |
 | projects | `Endpoints/ProjectsEndpoints.cs` (`Program.cs:358`), `Features/Projects/ProjectsService.cs` | `routes.rs:36-39,241-243` | shadow verified (`/api/v1/projects`, `/{code}`) | flag | read có thể thay; write chưa |
 | changes | `Endpoints/ChangesEndpoints.cs` (`Program.cs:359`) | `routes.rs:53-57`, `changes.rs` | **shadow live PASS** (company + project; `serverTime`/`nextCursor` loại, cursor byte parity có unit test) | — | read có thể thay |
 | field sets | `Endpoints/FieldSetEndpoints.cs` (`Program.cs:360`) | `field_sets.rs` (GET luôn mount; PUT theo flag `projects`) | route only (chưa nằm `READ_PATHS`) | flag (projects) | read đã mount; write chưa cutover |
@@ -25,12 +25,12 @@ Quy ước:
 | production joints | `Endpoints/ProductionEndpoints.cs` (`Program.cs:365`), `Features/Production/JointProductionService.cs` | `routes.rs:40-49,200-202` | shadow verified (`joint-production`, `joint-stages:export`) | flag | write cần `JointStageRules` golden |
 | QC | `Endpoints/QcEndpoints.cs` (`Program.cs:366`) | `routes.rs:280-320`, `qc.rs` | **shadow live PASS** (inspections + holds); write gate/scope/422 + integration `qc_service` + `wms-qc-smoke` live PASS | flag + module `qc` | read/write smoke đã verify; chưa production cutover |
 | report writers (golden) | `Features/Reports/*` | `wms-file/src/report.rs` | golden XLSX header + PDF margin 30/36 pt + DOCX page/grid/màu theo hằng số .NET | — | chưa byte-level với file do .NET xuất |
-| manager (Members/Roles/Sessions) | `src/WMS.Admin/**` | `wms-manager/ui.rs`, `core/workspace.rs`, `wms-core/manager/access.rs` | parity test: 9 panel permission keys + projection không lộ hash | n/a | UI pages có sẵn; live parity chưa chạy |
+| manager (Members/Roles/Sessions) | `src/WMS.Admin/**` | `wms-manager/ui.rs`, `core/workspace.rs`, `wms-core/manager/access.rs` | parity test: 9 panel permission keys + projection không lộ hash; PostgreSQL workspace round-trip PASS | n/a | UI pages có sẵn; live parity chưa chạy |
 | dashboard | `Endpoints/DashboardEndpoints.cs` (`Program.cs:367`) | `routes.rs:38` | shadow verified (`generatedAtUtc` bị loại khi so) | — | Rust có thể serve |
-| welders | `Endpoints/WeldersEndpoints.cs` (`Program.cs:368`) | `routes.rs:66-78,203-218` | shadow verified (3 path, 2 trang) | flag | read có thể thay |
+| welders | `Endpoints/WeldersEndpoints.cs` (`Program.cs:368`) | `routes.rs:66-78,203-218` | shadow verified (3 path, 2 trang); `welder_detail_contract` PASS (detail/certificates/standing/fence) | flag | read contract đã verify; write chưa cutover |
 | roster export | `Endpoints/RosterExportEndpoints.cs` (`Program.cs:369`) | `register_export::export_welders` (route đã mount) | route only (chưa nằm `READ_PATHS`) | — (GET) | shape đã port theo `ExcelWriter.WriteRoster`; chưa shadow verified |
 | certificates | `Endpoints/CertificatesEndpoints.cs` (`Program.cs:370`) | `routes.rs:79-88,203-247` | shadow verified | flag | read có thể thay |
-| workforce | `Endpoints/WorkforceEndpoints.cs` (`Program.cs:371`) | `routes.rs:89-100,219-240`, `workforce.rs` | **shadow live PASS** (5 read biến thể; readiness đã sửa về 3 nhãn .NET) | flag | read đã verify; write chưa verify |
+| workforce | `Endpoints/WorkforceEndpoints.cs` (`Program.cs:371`) | `routes.rs:89-100,219-240`, `workforce.rs` | **shadow live PASS** (5 read biến thể; readiness đã sửa về 3 nhãn .NET); `workforce_contract` PASS gồm CRUD/overlap/version/audit | flag | read/write contract đã verify; chưa production cutover |
 | tasks | `Endpoints/TasksEndpoints.cs` (`Program.cs:372`) | `routes.rs:101-104,206-215`, `tasks.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
 | attachments | `Endpoints/AttachmentsEndpoints.cs` (`Program.cs:373`) | `routes.rs:105-108,216-218`, `attachments.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
 | notifications | `Endpoints/NotificationsEndpoints.cs` (`Program.cs:374`) | `routes.rs:103-106,205`, `notifications.rs` | **shadow live PASS** (2 list biến thể) | flag | read đã verify; write chưa verify |
@@ -56,6 +56,9 @@ QC có test gate riêng, nhưng chưa mở quyền ghi production.
 
 ## Kết luận P0-S1
 
-- Ranh giới đã chứng minh: **read parity 30/30 path live**; cross-auth .NET↔Rust live PASS.
-- Ranh giới chưa chứng minh: mọi write route, manager live parity, byte-level PDF/DOCX so với file .NET xuất.
-- Hành động kế tiếp: P1-S1 tách flag theo module, rồi mới xem xét xoá từng slice C#.
+- Ranh giới đã chứng minh: **read parity 30/30 path live**; cross-auth .NET↔Rust live PASS;
+  full workspace **550 PASS / 0 fail** (`wms-server --tests` 165 PASS), fmt/clippy PASS; manager PostgreSQL round-trip và desktop register-parse PASS.
+- Ranh giới chưa chứng minh: production cutover của mọi write route, manager live parity,
+  byte-level PDF/DOCX so với file .NET xuất.
+- Hành động kế tiếp: giữ .NET làm production write owner; chuẩn bị soak/rollback và
+  cutover từng slice, chưa xoá C# cho tới khi traffic production đã chuyển sang Rust.

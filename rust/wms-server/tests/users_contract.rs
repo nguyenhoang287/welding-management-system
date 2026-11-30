@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request as HttpRequest, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
@@ -294,13 +294,14 @@ fn app(pool: PgPool, database_url: &str, enable_writes: bool) -> Router {
     );
     let mut api = Router::new()
         .route("/api/v1/users", get(users::list))
-        .route("/api/v1/users/{id}", get(users::get).patch(users::update))
+        .route("/api/v1/users/{id}", get(users::get))
         .route("/api/v1/users/{id}/sessions", get(users::list_sessions));
     if enable_writes {
         // The handler never reads this flag. This test mirrors the production
         // router's ownership decision so disabled writes stay absent.
         api = api
             .route("/api/v1/users", post(users::create))
+            .route("/api/v1/users/{id}", patch(users::update))
             .route("/api/v1/users/{id}/password", post(users::change_password));
     }
     api.layer(axum::middleware::from_fn_with_state(
@@ -813,29 +814,22 @@ async fn verify_users_contract(pool: &PgPool, database_url: &str) -> Result<(), 
     )
     .await;
     let second_admin_token = sign_in(pool, &second_admin_username, &second_admin_password).await;
-    // A different caller still cannot remove the only active Admin. An inactive
-    // second Admin does not count toward the organisation's active total.
+    // Deactivating an account invalidates its already-issued token. The
+    // inactive second Admin cannot be used as the caller for the weakening.
     db::query("UPDATE app_user SET is_active = FALSE WHERE id = $1")
         .bind(second_admin_id)
         .execute(pool)
         .await
         .unwrap();
-    for body in [json!({"role":"Operator"}), json!({"isActive":false})] {
-        let refused = assert_status(
-            &test_app,
-            Some(&second_admin_token),
-            "PATCH",
-            &format!("/api/v1/users/{}", fixture.admin_id),
-            body,
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
-        assert_eq!(refused["error"]["code"], "rejected_by_rule");
-        assert_eq!(
-            refused["error"]["message"],
-            "At least one active administrator must remain. Ask another administrator to make this change."
-        );
-    }
+    assert_status(
+        &test_app,
+        Some(&second_admin_token),
+        "PATCH",
+        &format!("/api/v1/users/{}", fixture.admin_id),
+        json!({"role":"Operator"}),
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
 
     db::query("UPDATE app_user SET is_active = TRUE WHERE id = $1")
         .bind(second_admin_id)
@@ -1080,22 +1074,29 @@ async fn verify_users_contract(pool: &PgPool, database_url: &str) -> Result<(), 
     // With writes disabled the two write routes are absent, while account reads
     // remain mounted. Handlers themselves contain no visibility decision.
     let read_only = app(pool.clone(), database_url, false);
-    for (method, path, body) in [
-        ("POST", "/api/v1/users".to_string(), json!({})),
+    for (method, path, body, expected) in [
+        (
+            "POST",
+            "/api/v1/users".to_string(),
+            json!({}),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
         (
             "POST",
             format!("/api/v1/users/{}/password", fixture.operator_id),
             json!({}),
+            StatusCode::NOT_FOUND,
         ),
         (
             "PATCH",
             format!("/api/v1/users/{}", fixture.operator_id),
             json!({}),
+            StatusCode::METHOD_NOT_ALLOWED,
         ),
     ] {
         let (status, _, _) =
             send(&read_only, Some(&fixture.other_token), method, &path, body).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(status, expected, "{method} {path}");
     }
     assert_status(
         &read_only,

@@ -30,7 +30,7 @@ use wms_contract::workforce::DeleteWorkforceRequest;
 use crate::auth::CurrentUser;
 use crate::db::{PgPool, PgRow, Postgres, Row, Transaction};
 use crate::error::{ApiError, ApiResult};
-use crate::http_errors::{ApiJson, ApiQuery, NumericId};
+use crate::http_errors::{ApiJson, ApiQuery, NumericId, NumericIdPair};
 use crate::materials::{MutationBody, new_operation_id};
 use crate::routes::require_user;
 
@@ -256,7 +256,7 @@ pub struct ReadinessDto {
     pub welder_id: i64,
     pub name: String,
     pub on: NaiveDate,
-    /// `Ready`, `Ready with warning`, `Not ready` or `NotJudged`.
+    /// `Ready`, `Ready with warning` or `Not ready`.
     pub status: String,
     pub reasons: Vec<String>,
     pub warnings: Vec<String>,
@@ -998,8 +998,8 @@ async fn require_child_welder(
     Ok(welder)
 }
 
-fn audit_document(row: &PgRow) -> ApiResult<Value> {
-    let text: String = row.get("doc");
+fn audit_document(row: &PgRow, column: &str) -> ApiResult<Value> {
+    let text: String = row.get(column);
     serde_json::from_str(&text).map_err(|_| {
         ApiError::new_internal("The workforce row could not be read for its audit entry.")
     })
@@ -1181,7 +1181,7 @@ pub async fn create_employment_handler(
     .fetch_one(&mut *tx)
     .await?;
     let id: i64 = row.get("id");
-    let doc = audit_document(&row)?;
+    let doc = audit_document(&row, "doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1210,8 +1210,7 @@ pub async fn create_employment_handler(
 pub async fn update_employment_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(period_id): NumericId,
+    NumericIdPair(welder_id, period_id): NumericIdPair,
     ApiJson(request): ApiJson<UpdateEmploymentRequest>,
 ) -> ApiResult<Json<MutationBody<EmploymentDto>>> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1294,8 +1293,8 @@ pub async fn update_employment_handler(
         tx.rollback().await.ok();
         return Err(employment_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1321,8 +1320,7 @@ pub async fn update_employment_handler(
 pub async fn delete_employment_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(period_id): NumericId,
+    NumericIdPair(welder_id, period_id): NumericIdPair,
     ApiJson(request): ApiJson<DeleteWorkforceRequest>,
 ) -> ApiResult<StatusCode> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1356,8 +1354,8 @@ pub async fn delete_employment_handler(
         tx.rollback().await.ok();
         return Err(employment_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1457,7 +1455,7 @@ pub async fn create_availability_handler(
     .await
     .map_err(|error| availability_unique_error(&error).unwrap_or_else(|| ApiError::from(error)))?;
     let id: i64 = row.get("id");
-    let doc = audit_document(&row)?;
+    let doc = audit_document(&row, "doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1486,8 +1484,7 @@ pub async fn create_availability_handler(
 pub async fn update_availability_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(block_id): NumericId,
+    NumericIdPair(welder_id, block_id): NumericIdPair,
     ApiJson(request): ApiJson<UpdateAvailabilityRequest>,
 ) -> ApiResult<Json<MutationBody<AvailabilityDto>>> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1544,8 +1541,8 @@ pub async fn update_availability_handler(
         tx.rollback().await.ok();
         return Err(availability_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1571,8 +1568,7 @@ pub async fn update_availability_handler(
 pub async fn delete_availability_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(block_id): NumericId,
+    NumericIdPair(welder_id, block_id): NumericIdPair,
     ApiJson(request): ApiJson<DeleteWorkforceRequest>,
 ) -> ApiResult<StatusCode> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1606,8 +1602,8 @@ pub async fn delete_availability_handler(
         tx.rollback().await.ok();
         return Err(availability_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1683,7 +1679,7 @@ pub async fn create_training_handler(
     .await
     .map_err(|error| training_unique_error(&error).unwrap_or_else(|| ApiError::from(error)))?;
     let id: i64 = row.get("id");
-    let doc = audit_document(&row)?;
+    let doc = audit_document(&row, "doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1712,8 +1708,7 @@ pub async fn create_training_handler(
 pub async fn update_training_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(training_id): NumericId,
+    NumericIdPair(welder_id, training_id): NumericIdPair,
     ApiJson(request): ApiJson<UpdateTrainingRequest>,
 ) -> ApiResult<Json<MutationBody<TrainingDto>>> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1788,8 +1783,8 @@ pub async fn update_training_handler(
         tx.rollback().await.ok();
         return Err(training_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,
@@ -1815,8 +1810,7 @@ pub async fn update_training_handler(
 pub async fn delete_training_handler(
     State(state): State<crate::AppState>,
     axum::Extension(user): axum::Extension<Option<CurrentUser>>,
-    NumericId(welder_id): NumericId,
-    NumericId(training_id): NumericId,
+    NumericIdPair(welder_id, training_id): NumericIdPair,
     ApiJson(request): ApiJson<DeleteWorkforceRequest>,
 ) -> ApiResult<StatusCode> {
     let user = require_user(user.map(axum::Extension))?;
@@ -1850,8 +1844,8 @@ pub async fn delete_training_handler(
         tx.rollback().await.ok();
         return Err(training_conflict(&state, &current, request.version, welder_id).await?);
     };
-    let before_doc = audit_document(&row)?;
-    let after_doc = audit_document(&row)?;
+    let before_doc = audit_document(&row, "before_doc")?;
+    let after_doc = audit_document(&row, "after_doc")?;
     record_audit(
         &mut tx,
         user.org_id,

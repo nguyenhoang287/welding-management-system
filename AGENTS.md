@@ -97,12 +97,13 @@ người dùng đã phàn nàn console nháy liên tục.
   `WMS_WRITE_MODULES=qc`; integration `qc_service` cũng xanh. Router write đã
   gộp task/notification action vào đúng segment `{id}` để tránh matchit conflict;
   attachment delete dùng `rows_affected()`, không dùng `fetch_optional` cho UPDATE
-  không RETURNING.
-- Test 30/11/2026: workspace lib **391 PASS**; `wms-server --tests` đã xanh
-  company_crud/materials/production/qc_service/read/registers/org_fence/write_modules.
-  Full workspace vẫn còn lỗi đã biết ở desktop register-parse, manager PostgreSQL
-  case-check, và 3 integration users/welder-detail/workforce — chưa được coi là
-  toàn bộ workspace xanh.
+  không RETURNING. QC read giữ `coveragePercent` dạng Decimal/scale 2 để wire JSON
+  `100.00` khớp .NET, không làm tròn qua `f64`.
+- Test 30/11/2026: **full Rust workspace 550 PASS / 0 fail**; trong đó
+  `wms-server --tests` 165 PASS (148 lib + 17 integration), manager 46 PASS,
+  desktop 85 PASS; `cargo fmt --check` và `cargo clippy --workspace --all-targets
+  -- -D warnings` PASS. Ba integration users/welder-detail/workforce và hai lỗi
+  desktop/manager trước đây đã được sửa; không còn known failing test.
 - Tài khoản live-check là tạm: sau khi verify phải `is_active=false` và xoá
   `auth_session` của user đó; không được để lại admin có mật khẩu ngẫu nhiên biết trước.
 
@@ -243,7 +244,9 @@ người dùng đã phàn nàn console nháy liên tục.
   để method async và await hết (vd `WmsServerProcessManager.ReadStatusAsync`).
 - `app_user.role` là TEXT + CHECK ('Admin','Operator'), KHÔNG phải enum Postgres.
   `username`/`code` là citext — đọc qua Npgsql cần `EnableUnmappedTypes()` (đã bật
-  ở cả server lẫn panel).
+  ở cả server lẫn panel). Cluster dev 5433 dùng collation `C`: citext fold hoa/thường
+  ASCII nhưng không hứa Unicode case-fold cho dấu tiếng Việt; test parity phải vary
+  chữ ASCII hoặc đổi collation DB một cách có chủ đích trước khi đòi hỏi điều đó.
 - Đổi `appsettings.json`/schema panel: panel KHÔNG tự dọn PID cũ — boot có
   `ClearIfStale`; state lưu bảng `admin_state` (chính là nơi giữ PID WMS.Server
   mà panel đã bật).

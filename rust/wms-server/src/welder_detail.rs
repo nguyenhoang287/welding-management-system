@@ -370,7 +370,11 @@ pub async fn find_certificate(
 /// no filter; keeping those cases distinct prevents an unknown label from
 /// accidentally returning the whole qualification history.
 fn parsed_status_filter(status: Option<&str>) -> Option<Vec<String>> {
-    let status = status.map(str::trim).filter(|value| !value.is_empty())?;
+    // An absent/blank query means no filter. Only an explicitly unknown label
+    // maps to .NET's empty-page answer.
+    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Some(Vec::new());
+    };
     let known = ["Active", "Expiring Soon", "Expired", "Superseded"];
     let mut wanted = Vec::new();
     for part in status.split(',').map(str::trim) {

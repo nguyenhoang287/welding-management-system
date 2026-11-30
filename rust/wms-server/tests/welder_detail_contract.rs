@@ -476,7 +476,7 @@ async fn get(app: &Router, token: &str, path: &str) -> (StatusCode, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn welder_detail_reads_match_the_dotnet_shape_fence_and_permission_order() {
+async fn welder_detail_reads_match_the_dotnet_shape_fence_and_company_read_contract() {
     let Some(connection) = std::env::var("WMS_TEST_CONNECTION")
         .ok()
         .map(|value| value.trim().to_string())
@@ -753,7 +753,7 @@ async fn verify_contract(pool: &PgPool, database_url: &str) -> Result<(), String
     assert_eq!(single.1["issuerCertNo"], "WD-ACTIVE");
 
     // The read model consumed by the wider workforce screen already exists. It is
-    // re-exported, not reimplemented, and missing qualification stays NotJudged.
+    // re-exported, not reimplemented, and missing qualification is Not ready.
     let empty_welder = insert_welder(pool, fixture.own_org, "No qualification", "Active").await;
     let readiness = get(
         &app,
@@ -764,11 +764,11 @@ async fn verify_contract(pool: &PgPool, database_url: &str) -> Result<(), String
     assert_eq!(readiness.0, StatusCode::OK, "{readiness:?}");
     assert_eq!(readiness.1["welderId"], empty_welder);
     assert_eq!(readiness.1["on"], "2026-03-15");
-    assert_eq!(readiness.1["status"], "NotJudged");
+    assert_eq!(readiness.1["status"], "Not ready");
     assert!(!readiness.1["reasons"].as_array().unwrap().is_empty());
 
-    // Org/deletion fences run BEFORE people.view. An Operator gets 404 for a
-    // foreign id but 403 for a visible id, so existence is never leaked by 403.
+    // Org/deletion fences run before any read. These company-wide routes match
+    // .NET and require only a signed-in caller, so a visible id is readable.
     let fenced_paths = [
         format!("/api/v1/welders/{}", fixture.other_welder),
         format!("/api/v1/welders/{}/certificates", fixture.other_welder),
@@ -802,14 +802,7 @@ async fn verify_contract(pool: &PgPool, database_url: &str) -> Result<(), String
         ),
     ] {
         let response = get(&app, &fixture.operator_token, &path).await;
-        assert_eq!(response.0, StatusCode::FORBIDDEN, "{path}: {response:?}");
-        assert_eq!(response.1["error"]["code"], "forbidden");
-        assert!(
-            response.1["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("people.view")
-        );
+        assert_eq!(response.0, StatusCode::OK, "{path}: {response:?}");
     }
     // The outsider Admin bypass does not widen the organisation fence.
     for path in [

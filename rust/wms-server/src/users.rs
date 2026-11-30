@@ -21,8 +21,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use wms_contract::users::{
-    ChangePasswordRequest, CreateUserRequest, CreateUserResponse, PasswordChangedAudit,
-    SessionSummary, UpdateUserRequest, UserSummary,
+    ChangePasswordRequest, CreateUserRequest, CreateUserResponse, SessionSummary,
+    UpdateUserRequest, UserSummary,
 };
 use wms_core::security::{AppRole, can_weaken};
 
@@ -200,9 +200,9 @@ fn safe_audit_document(row: &crate::db::PgRow, column: &str) -> ApiResult<Value>
     })
 }
 
-/// An account audit entry, written on the caller's transaction. The row snapshot
-/// is passed through `audit::for_row`, which redacts any credential-shaped field
-/// before storing the before/after documents or their diff.
+/// An account audit entry, written on the caller's transaction. Account
+/// updates deliberately store only a hand-shaped diff, matching UserRepository;
+/// creates store the narrow after document. Neither shape contains credentials.
 #[allow(clippy::too_many_arguments)]
 async fn record_audit(
     tx: &mut Transaction<'_, Postgres>,
@@ -249,24 +249,16 @@ async fn record_audit(
             ));
         }
     };
-    let documents = crate::audit::for_row(
-        "app_user",
-        action,
-        before.as_ref(),
-        after.as_ref(),
-        Some(actor_id),
-        Some(org_id),
-    )?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
+        org_id,
+        None,
         None,
         "app_user",
         Some(&entity_id.to_string()),
         action,
-        documents.before,
-        documents.after,
+        before,
+        after,
         diff,
         Some(actor_id),
     )
@@ -721,11 +713,6 @@ pub async fn change_password(
         .execute(tx.as_mut())
         .await?;
 
-    let audit = PasswordChangedAudit {
-        user_id: id,
-        actor_id: user.id,
-    }
-    .into_value();
     crate::audit::record(
         &mut tx,
         user.org_id,
@@ -735,7 +722,7 @@ pub async fn change_password(
         Some(&id.to_string()),
         "password-changed",
         None,
-        Some(audit),
+        None,
         json!({}),
         Some(user.id),
     )

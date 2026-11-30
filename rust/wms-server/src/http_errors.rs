@@ -140,6 +140,35 @@ where
     }
 }
 
+/// Two long-integer captures on one workforce route. A single NumericId
+/// extractor cannot be used twice: Path<String> rejects a multi-capture path,
+/// turning every valid update/delete into a 404 before the handler runs.
+#[derive(Debug, Deserialize)]
+pub struct NumericIdPair(pub i64, pub i64);
+
+impl<S> FromRequestParts<S> for NumericIdPair
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let Path((welder, child)) = Path::<(String, String)>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::not_found("No such row."))?;
+        let welder = welder
+            .parse::<i64>()
+            .map_err(|_| ApiError::not_found("No such row."))?;
+        let child = child
+            .parse::<i64>()
+            .map_err(|_| ApiError::not_found("No such row."))?;
+        Ok(Self(welder, child))
+    }
+}
+
 /// `Allow` is authoritative and belongs to the router, not a guessed list in
 /// the response body. The 405 body still uses the one shared refusal envelope;
 /// the route supplies the actual header after its fallback completes.

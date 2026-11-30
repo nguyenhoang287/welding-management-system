@@ -503,7 +503,7 @@ fn to_inspection_dto(row: &InspectionRow) -> ApiResult<InspectionDto> {
         method,
         request_date: row.request_date,
         request_no: row.request_no.clone(),
-        coverage_percent: row.coverage_percent.map(f64_of),
+        coverage_percent: row.coverage_percent,
         result,
         inspection_date: row.inspection_date,
         report_no: row.report_no.clone(),
@@ -1926,6 +1926,13 @@ fn evidence_dto(row: &serde_json::Value) -> Option<JobApprovalEvidenceDto> {
                     .and_then(|value| value.parse().ok())
             })
     };
+    let decimal = |key: &str| -> Option<Decimal> {
+        row.get(key).and_then(|value| match value {
+            serde_json::Value::Number(number) => number.to_string().parse().ok(),
+            serde_json::Value::String(text) => text.parse().ok(),
+            _ => None,
+        })
+    };
     let integer = |key: &str| -> Option<i64> {
         row.get(key)
             .and_then(serde_json::Value::as_i64)
@@ -1943,7 +1950,7 @@ fn evidence_dto(row: &serde_json::Value) -> Option<JobApprovalEvidenceDto> {
         request_date: date("requestDate")?,
         result,
         request_no: text("requestNo"),
-        coverage_percent: number("coveragePercent"),
+        coverage_percent: decimal("coveragePercent"),
         inspection_date: date("inspectionDate"),
         report_no: text("reportNo"),
         acceptance_standard: text("acceptanceStandard"),

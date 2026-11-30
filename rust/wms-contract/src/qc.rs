@@ -1,4 +1,5 @@
 use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,8 +171,11 @@ pub struct InspectionDto {
     pub request_date: NaiveDate,
     #[serde(rename = "requestNo")]
     pub request_no: Option<String>,
-    #[serde(rename = "coveragePercent")]
-    pub coverage_percent: Option<f64>,
+    #[serde(
+        rename = "coveragePercent",
+        with = "rust_decimal::serde::arbitrary_precision_option"
+    )]
+    pub coverage_percent: Option<Decimal>,
     pub result: InspectionResult,
     #[serde(rename = "inspectionDate")]
     pub inspection_date: Option<NaiveDate>,
@@ -432,8 +436,12 @@ pub struct JobApprovalEvidenceDto {
     pub result: InspectionResult,
     #[serde(rename = "requestNo", skip_serializing_if = "Option::is_none")]
     pub request_no: Option<String>,
-    #[serde(rename = "coveragePercent", skip_serializing_if = "Option::is_none")]
-    pub coverage_percent: Option<f64>,
+    #[serde(
+        rename = "coveragePercent",
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::arbitrary_precision_option"
+    )]
+    pub coverage_percent: Option<Decimal>,
     #[serde(rename = "inspectionDate", skip_serializing_if = "Option::is_none")]
     pub inspection_date: Option<NaiveDate>,
     #[serde(rename = "reportNo", skip_serializing_if = "Option::is_none")]
@@ -534,7 +542,7 @@ mod tests {
             method: InspectionMethod::RT,
             request_date: NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
             request_no: Some("REQ-1".into()),
-            coverage_percent: Some(100.0),
+            coverage_percent: Some(Decimal::new(10_000, 2)),
             result: InspectionResult::Pending,
             inspection_date: None,
             report_no: None,
@@ -554,7 +562,7 @@ mod tests {
         assert_eq!(inspection["method"], "RT");
         assert_eq!(inspection["result"], "Pending");
         assert_eq!(inspection["requestNo"], "REQ-1");
-        assert_eq!(inspection["coveragePercent"], 100.0);
+        assert_eq!(inspection["coveragePercent"].to_string(), "100.00");
         assert_eq!(inspection["resultInspectionId"], serde_json::Value::Null);
         assert_eq!(inspection["createdByName"], "Inspector");
         assert!(inspection.get("weld_map_drawing_no").is_none());

@@ -1400,7 +1400,8 @@ mod tests {
                 "id": 1, "name": "A", "status": "Active", "version": 1,
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
             }],
-            "total": 1, "page": 1, "pageSize": 200
+            "total": 1, "page": 1, "pageSize": 200,
+            "pageCount": 1, "hasMore": false, "isEmpty": false
         });
         let bytes = serde_json::to_vec(&body).unwrap();
         assert!(RegisterPage::from_cached_bytes(RegisterKind::Welders, &bytes).is_some());
