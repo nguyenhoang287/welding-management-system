@@ -16,6 +16,7 @@
 pub mod attachments;
 pub mod audit;
 pub mod auth;
+pub mod bootstrap;
 pub mod certificate_import;
 pub mod changes;
 pub mod config;

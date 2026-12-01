@@ -186,10 +186,14 @@ chạy Python.
 
 Chi tiết theo nhóm: `docs/api-contract.md` §6 (bảng "Đã phục vụ / Contract-only").
 
+**Đồng thời:** `wms-server --bootstrap-admin` tạo tài khoản app đầu tiên trên DB trống,
+và `wms.ps1` gom các bước setup về một entry point (`doctor` / `db` / `migrate` / `up` /
+`down` / `seed` / `test`).
+
 **Sửa thêm phát hiện khi làm việc này:**
 
-- `build-rust-release.ps1` và `verify-rust.ps1` hardcode `rust\target`, nên hỏng
-  ngay khi build ngoài repo đúng như `AGENTS.md` yêu cầu (`CARGO_TARGET_DIR` ngoài repo).
-  Cả hai giờ đọc `CARGO_TARGET_DIR`, mặc định vẫn là `rust\target`.
+- `build-rust-release.ps1`, `verify-rust.ps1` và `wms.ps1` hardcode `rust\target`,
+  nên hỏng ngay khi build ngoài repo đúng như `AGENTS.md` yêu cầu (`CARGO_TARGET_DIR` ngoài
+  repo). Cả ba giờ đọc `CARGO_TARGET_DIR`, mặc định vẫn là `rust\target`.
 - `docs/admin-panel.md` còn lệnh `dotnet run`/`dotnet test` đã chết; đã đổi sang lệnh
   Rust thật (`wms-manager setup`, `cargo test`).

@@ -38,7 +38,10 @@ try {
         }
         # The smoke server owns 5233 for this gate. Refuse an unknown listener
         # instead of killing a process this script did not start.
-        $expected = Join-Path $root "rust\target\$profile\wms-server.exe"
+        # Honour CARGO_TARGET_DIR: the repo rule builds outside the working
+        # tree, so the binary is not under rust\target.
+        $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'rust\target' }
+        $expected = Join-Path $targetRoot "$profile\wms-server.exe"
         $listeners = @(Get-NetTCPConnection -LocalPort 5233 -State Listen -ErrorAction SilentlyContinue)
         foreach ($connection in $listeners) {
             $owner = Get-Process -Id $connection.OwningProcess -ErrorAction SilentlyContinue

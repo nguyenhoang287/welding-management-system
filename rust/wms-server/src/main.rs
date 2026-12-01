@@ -12,7 +12,7 @@
 
 use std::net::SocketAddr;
 
-use wms_server::{AppState, config::Config, db, migrations, routes};
+use wms_server::{AppState, bootstrap, config::Config, db, migrations, routes};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,7 +23,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let migrate_only = std::env::args().any(|arg| arg == "--migrate");
+    // Read the raw argv once: --migrate is a switch, --bootstrap-admin carries a
+    // value, and both are decided before the config is even parsed so a malformed
+    // invocation fails without touching the database.
+    let raw_args: Vec<String> = std::env::args().collect();
+    let migrate_only = raw_args.iter().any(|arg| arg == "--migrate");
+    let bootstrap_admin = match bootstrap::username_from_args(&raw_args) {
+        Some(Ok(username)) => Some(username),
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
 
     let config = match Config::from_env() {
         Ok(config) => config,
@@ -66,8 +78,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(count = applied.len(), ids = ?applied, "applied migrations");
     }
 
-    if migrate_only {
-        tracing::info!("--migrate: done, not binding");
+    // The bootstrap is a one-shot command like --migrate: it never binds. The
+    // migrations above have run, so the tables it writes exist on a fresh install.
+    let bootstrap_requested = bootstrap_admin.is_some();
+    if let Some(username) = bootstrap_admin {
+        let password = match std::env::var("WMS_BOOTSTRAP_PASSWORD") {
+            Ok(value) if !value.trim().is_empty() => value,
+            _ => {
+                eprintln!("{}", bootstrap::BootstrapError::MissingPassword);
+                std::process::exit(2);
+            }
+        };
+        match bootstrap::run(&pool, &username, &password).await {
+            Ok(outcome) => tracing::info!(
+                username = %outcome.username,
+                user_id = outcome.user_id,
+                org_id = outcome.org_id,
+                "--bootstrap-admin: first Admin created"
+            ),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(3);
+            }
+        }
+    }
+
+    if migrate_only || bootstrap_requested {
+        tracing::info!("--migrate/--bootstrap-admin: done, not binding");
         return Ok(());
     }
 

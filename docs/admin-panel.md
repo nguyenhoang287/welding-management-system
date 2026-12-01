@@ -82,20 +82,29 @@ tài khoản/thu hồi phiên là chức năng này tắt ngay.
 
 ```powershell
 # 1. Tạo bảng vai trò dự án + chuyển dữ liệu project_access cũ (không ai mất quyền)
-dotnet run --project src/WMS.Server -c Release -- --migrate
+#    Server Rust tự áp migration lúc khởi động — không có lệnh --migrate riêng.
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 `
+  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms"
 
 # 2. Tạo bảng của panel (ledger riêng: admin_schema_migration)
-dotnet run --project src/WMS.Admin -c Release -- --migrate
+#    Manager Rust nhúng db/migrations-admin — cũng tự áp lúc chạy.
 
-# 3. Trao "chìa khoá đầu tiên" — một SuperAdmin, tạo bằng tay, chạy một lần
-dotnet run --project src/WMS.Admin -c Release -- --create-admin --username admin --password <mật-khẩu-tối-thiểu-8-ký-tự>
+# 3. Trao "chìa khoá đầu tiên" — một SuperAdmin.
+#    Mật khẩu qua biến môi trường, KHÔNG nằm trên argv (nó đọc được từ process list).
+$env:WMS_MANAGER_PASSWORD = "<mat-khau>"; # xoá biến sau khi dùng
+dist\rust\manager\wms-manager.exe setup --username admin
 
-# 4. Chạy panel (mở cổng 5240) và chạy server như thường lệ
-dotnet run --project src/WMS.Admin -c Release
-dotnet run --project src/WMS.Server -c Release
+# 4. Chạy manager (UI) và server
+dist\rust\manager\wms-manager.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 `
+  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms" -EnableWrites
 ```
 
-Mở `http://localhost:5240`, đăng nhập bằng tài khoản vừa tạo.
+Mở manager, đăng nhập bằng tài khoản vừa tạo.
+
+> **Lịch sử:** bản này từng hướng dẫn `dotnet run --project src/WMS.Admin`.
+> Repo Rust-only từ 01/12/2026 (xem [`dotnet-removed.md`](./dotnet-removed.md)) nên
+> các lệnh đó không còn chạy được.
 
 ## Binding & HTTPS (SEC-03)
 
@@ -234,7 +243,7 @@ không phải một kho thứ ba:
   cùng ledger `admin_schema_migration` — checksum `0001` phải khớp dòng panel đã
   ghi; `0002_manager_backup_history.sql` là migration đầu tiên do manager mang vào
   và **đã áp thật lên DB dev 5433** qua Manager (chạy lại trả `applied=[]`;
-  `dotnet run --project src/WMS.Admin -- --migrate` xác nhận already up to date).
+  `wms-manager` CLI `migrate` xác nhận already up to date).
   Không sửa migration đã chạy.
 - **Tương thích auth chéo .NET ↔ Rust:** mật khẩu PBKDF2 xác thực được từ cả hai
   phía; session token 48-byte base64url cùng shape `admin_session`. Session
@@ -261,11 +270,19 @@ không phải một kho thứ ba:
 ## Kiểm thử
 
 ```powershell
-dotnet test tests/WMS.Admin.Tests    # 108 test (đo 28/11/2026), thuần, không cần DB
-dotnet test tests/WMS.Domain.Tests   # luật quyền dự án (ProjectPermissions)
-dotnet test tests/WMS.Server.Tests   # cần $env:WMS_TEST_CONNECTION trỏ tới PostgreSQL
+$env:CARGO_TARGET_DIR="C:/Users/NguyenHoang287/AppData/Local/Temp/opencode/wms-cargo-target"
+$env:CARGO_BUILD_JOBS="2"
+$env:WMS_TEST_CONNECTION="Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms"
+
+cargo test --manifest-path rust/Cargo.toml --workspace -j 2
+cargo test --manifest-path rust/Cargo.toml -p wms-manager            # panel + luật quyền
+cargo test --manifest-path rust/Cargo.toml -p wms-server --test users_contract
 ```
 
-`WMS.Admin.Tests` phủ: luật phân quyền panel (`AdminAccessRules`), chính sách
-binding/cookie (`PanelBindingPolicy` — SEC-03), allow-list tham số (`WmsServerArguments`
-— SEC-10), và luật `AppAccountRules.CanWeaken` dùng chung với API.
+`wms-manager` phủ: luật phân quyền panel (`AdminAccessRules`), chính sách
+binding/cookie, allow-list tham số (`WmsServerArguments`), luật
+`AppAccountRules.CanWeaken` dùng chung với API, và round-trip PostgreSQL/SQLite.
+
+> **Lịch sử:** bản này từng chạy `dotnet test tests/WMS.Admin.Tests`.
+> Bộ test .NET đã bị xoá cùng mã nguồn (01/12/2026); các luật đó nay nằm trong
+> `wms-core` và được test bằng `cargo test`.

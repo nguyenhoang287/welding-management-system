@@ -14,7 +14,7 @@ binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiế
 | **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
 | **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
 | **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **579 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **584 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
 
 ## Layout
 
@@ -57,6 +57,33 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-rele
 `verify-rust.ps1` chạy gate Rust + smoke, đóng gói chỉ `dist/rust/`. Mọi script launch
 server/desktop/test đều ẩn cửa sổ. Smoke có xác thực cần `WMS_PASSWORD` qua env; không lưu
 mật khẩu trong source/package. Không cần .NET SDK.
+## Bắt đầu từ đầu (một entry point)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 doctor   # kiểm tra: PG, cargo, python
+powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 db init  # tạo cluster PostgreSQL 17 lần đầu
+powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 up       # build + chạy server + desktop
+powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 seed    # dự án mẫu để bấm thử
+powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 test    # gate: fmt, check, test, clippy
+```
+
+`wms.ps1` gom các bước setup vốn nằm rải rác ở README, `AGENTS.md`, `rust/scripts/*.ps1`
+và CI. Nó không bao giờ xoá database hay thư mục dữ liệu.
+
+**Tài khoản app đầu tiên:** một database trống không có `app_user`, mà mọi route tạo
+tài khoản đều cần một Admin đã đăng nhập. Vậy nên tạo bằng tay, một lần:
+
+```powershell
+# Mật khẩu qua biến môi trường, KHÔNG nằm trên argv (đọc được từ process list).
+$env:WMS_BOOTSTRAP_PASSWORD = "<mat-khau>"; # xoá biến sau khi dùng
+dist\rust\server\wms-server.exe --bootstrap-admin admin
+```
+
+Lệnh này từ chối chạy khi `org` hoặc `app_user` đã có dòng, nên nó không bao giờ
+ghi đè tài khoản đang chạy. Tài khoản quản trị của panel (`admin_user`) là của
+`wms-manager`, tạo riêng bằng `wms-manager setup --username admin`.
+
+## Chạy server
 ## Chạy server
 
 ## Chạy server

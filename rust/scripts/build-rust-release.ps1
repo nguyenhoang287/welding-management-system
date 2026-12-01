@@ -22,7 +22,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$target = Join-Path $root "rust\target\$Configuration"
+# Honour CARGO_TARGET_DIR. The repo rule is to build OUTSIDE the working tree so
+# a 4-6 GB build does not land in it; a hardcoded rust\target would then find
+# no binary and fail with "Missing ...". The default stays rust\target.
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'rust\target' }
+$target = Join-Path $targetRoot $Configuration
 $out = Join-Path $root 'dist\rust'
 $packages = if ($Package -eq 'all') { @('desktop', 'server', 'manager') } else { @($Package) }
 $binaries = @{
