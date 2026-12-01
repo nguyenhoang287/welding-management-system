@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Kế hoạch chuyển nốt phần .NET (C#) sang Rust — từng slice nhỏ, an toàn
 
 **Ngày gốc:** 29/11/2026 · **Cập nhật trạng thái:** 30/11/2026 · **Đang thực hiện.**

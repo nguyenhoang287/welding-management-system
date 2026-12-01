@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Manager parity — phần còn lại sau P5 (01/12/2026)
 
 Nguồn tham chiếu: `archive/dotnet-20261130/src/WMS.Admin/**`. Rust: `rust/wms-manager/ui.rs`,

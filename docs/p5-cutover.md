@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # P5 cutover / archive — 01/12/2026
 
 User authorization: explicit message "tôi cho phép chuyển đổi phần P5 cutover/archive".

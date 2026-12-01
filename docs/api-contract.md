@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Hợp đồng API (REST) — WMS Wave 0
 
 **Ngày:** 22/10/2026 (bản gốc) · **Cập nhật:** 25/11/2026 · **Trạng thái:** DRAFT — đang chờ review

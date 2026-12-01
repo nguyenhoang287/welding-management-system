@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Wave 2M — Drawing List · Bill of Material · Weld Map
 
 > **Ghi chú 25/11/2026:** Wave 2M đã đóng; browser host đã archive vào `legacy/web/`.

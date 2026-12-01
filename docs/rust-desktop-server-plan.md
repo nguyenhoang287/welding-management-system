@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Kế hoạch chuyển WMS sang Rust — Desktop trước, Server quản trị sau
 
 **Ngày:** 24/11/2026 · **Cập nhật:** 28/11/2026

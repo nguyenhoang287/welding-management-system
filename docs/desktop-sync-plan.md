@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Đồng bộ desktop ↔ server — WMS
 
 **Ngày:** 27/10/2026 · **Trạng thái:** ĐÃ TRIỂN KHAI (Wave 2S)

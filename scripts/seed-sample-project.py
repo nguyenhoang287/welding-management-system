@@ -8,7 +8,7 @@
 #
 # Chạy:  python scripts/seed-sample-project.py
 # (Chỉ tạo được MỘT lần mỗi ngày — mã dự án trùng ngày sẽ báo và dừng.)
-# Cần:   API đang chạy ở 127.0.0.1:5232 và biến môi trường
+# Cần:   API đang chạy ở 127.0.0.1:5233 và biến môi trường
 #         WMS_USERNAME / WMS_PASSWORD của tài khoản được phép ghi dữ liệu mẫu.
 import json
 import os
@@ -20,7 +20,7 @@ import zipfile
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-BASE = "http://127.0.0.1:5232"
+BASE = "http://127.0.0.1:5233"
 USERNAME = os.environ.get("WMS_USERNAME", "admin")
 PASSWORD = os.environ.get("WMS_PASSWORD")
 if not PASSWORD:

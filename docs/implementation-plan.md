@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Kế hoạch triển khai chi tiết — WMS Platform
 
 **Ngày:** 22/10/2026 · **Trạng thái:** WAVE 0 + WAVE 1 ĐÓNG (24/10/2026) · **Phạm vi:** tới hết Wave 4

@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # WMS Admin Panel — quản trị server, dashboard, phân quyền theo dự án
 
 Panel quản trị chạy **trên máy Windows chính** (máy chạy PostgreSQL + API `WMS.Server`).

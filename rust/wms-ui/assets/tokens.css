@@ -3,7 +3,7 @@
  * The SINGLE source of tokens for the Rust clients (the manager injects both
  * sheets via all_css(); the desktop client injects this file beside its own
  * component sheet). The palette came from the .NET desktop
- * (src/WMS.Desktop/wwwroot/css/tokens.css) so the Rust clients and the .NET
+ * (the retired WMS.Desktop sheet) so the Rust clients still match the historical tokens and the .NET
  * desktop stay ONE product. The names say what a value is FOR, not what it
  * looks like: a primary that changes hue is still the primary.
  *

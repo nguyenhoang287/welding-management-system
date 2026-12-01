@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Ma trận cutover .NET → Rust — nguồn sự thái duy nhất
 
 **Cập nhật:** 30/11/2026 · Sinh ra bởi P0-S1 của

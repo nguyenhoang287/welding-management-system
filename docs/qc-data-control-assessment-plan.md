@@ -1,3 +1,5 @@
+> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+
 # Đánh giá và kế hoạch áp dụng QC Data Control vào WMS
 
 **Ngày đánh giá:** 24/11/2026
