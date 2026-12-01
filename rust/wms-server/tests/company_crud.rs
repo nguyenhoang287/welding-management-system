@@ -93,6 +93,94 @@ async fn send(
     .await
 }
 
+/// The published catalogue must describe the routes the router mounts.
+///
+/// <para>The catalogue is built from the router source at compile time, so this
+/// test cannot fail because the two drifted apart — it fails when the CATALOGUE
+/// stops being published, or when it publishes an operation the router does not
+/// answer. The probe script (`scripts/verify-api.py`) reads this document and
+/// calls every operation it names; an operation that answers 404 there is a
+/// broken gate, and a broken gate is worse than no gate.</para>
+///
+/// <para>The URL that gets called is the PUBLIC one from the catalogue, not the
+/// router's internal template: the two spell a verb action differently
+/// (`{id}:release` and `{tail}`), and the public spelling is the one a client
+/// uses. A route that answers 404 for the wrong verb answers 405 with an
+/// `Allow` header — so 404 means the ROUTE is missing, which is the failure
+/// this test exists to catch.</para>
+#[tokio::test]
+async fn the_published_catalogue_describes_only_routes_the_router_answers() {
+    let app = lazy_app(true);
+    let response = request(
+        &app,
+        None,
+        Method::GET,
+        "/openapi/v1.json",
+        Value::Null,
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.0,
+        StatusCode::OK,
+        "the catalogue must be published without a token"
+    );
+    let document = response.1;
+    let paths = document
+        .get("paths")
+        .and_then(Value::as_object)
+        .expect("the catalogue names its paths");
+
+    let mut checked = 0usize;
+    for (path, operations) in paths {
+        let Some(operations) = operations.as_object() else {
+            continue;
+        };
+        for (verb, _operation) in operations {
+            if !matches!(
+                verb.as_str(),
+                "get" | "post" | "put" | "patch" | "delete" | "head"
+            ) {
+                continue;
+            }
+            let concrete = path
+                .replace("{code}", "TEST")
+                .replace("{id}", "1")
+                .replace("{tail}", "1")
+                .replace("{entity}", "Material")
+                .replace("{blockId}", "1")
+                .replace("{periodId}", "1")
+                .replace("{trainingId}", "1")
+                .replace("{drawingNo}", "D1")
+                .replace("{jointNo}", "1")
+                .replace("{reportKey}", "r")
+                .replace("{uploadId}", "u1")
+                .replace("{sha256}", "a")
+                .replace("{alertKey}", "k");
+            let method = match verb.as_str() {
+                "get" => Method::GET,
+                "post" => Method::POST,
+                "put" => Method::PUT,
+                "patch" => Method::PATCH,
+                "delete" => Method::DELETE,
+                _ => Method::HEAD,
+            };
+            let status = request(&app, None, method, &concrete, Value::Null, None)
+                .await
+                .0;
+            assert_ne!(
+                status,
+                StatusCode::NOT_FOUND,
+                "the catalogue names {verb} {path}, and the router answers it at {concrete}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 100,
+        "the catalogue names only {checked} operations"
+    );
+}
 #[tokio::test]
 async fn workforce_route_inventory_reads_are_always_mounted_and_writes_are_flagged() {
     let read_only = lazy_app(false);

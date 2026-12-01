@@ -40,6 +40,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
     let mut api = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        // The catalogue of what this instance serves. It is read from the
+        // environment ONCE, at router assembly, so the document and the router
+        // cannot disagree about which write modules are on.
+        .route("/openapi/v1.json", get(openapi_document))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
@@ -464,6 +468,17 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 pub(crate) fn require_user(user: Option<axum::Extension<CurrentUser>>) -> ApiResult<CurrentUser> {
     user.map(|axum::Extension(user)| user)
         .ok_or_else(ApiError::not_signed_in)
+}
+
+/// The route catalogue, published the way the .NET reference published it.
+///
+/// <para>The write modules are read from the environment HERE, not per request:
+/// the router was assembled with the same set, so a document that changed
+/// between two reads would describe a server that no longer exists. The
+/// document therefore answers the same question on every call.</para>
+async fn openapi_document() -> Json<serde_json::Value> {
+    let modules = crate::config::WriteModules::from_env();
+    Json(crate::openapi::document(&modules).to_json())
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {

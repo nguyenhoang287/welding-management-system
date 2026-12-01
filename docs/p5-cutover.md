@@ -47,8 +47,18 @@ Domain 668 / Web.UI 91 PASS. `scripts/restore-dotnet.ps1` khôi phục source kh
 
 ### Gap sản phẩm còn tồn tại (không chặn API cutover)
 
-Manager Rust chưa bằng WMS.Admin ở: 3 trend chart/5 counter/2 bảng dashboard,
+~~Manager Rust chưa bằng WMS.Admin ở: 3 trend chart/5 counter/2 bảng dashboard,
 reset/unlock admin + đổi display name, điều khiển dịch vụ PostgreSQL trên UI,
-tab Members-theo-user, filter entity + Enter-to-search trên Audit. Các tính năng
-này vẫn có trong `archive/dotnet-20261130/src/WMS.Admin`; cần chốt riêng trước khi
-coi Phase 4 hoàn tất. Setup wizard đầy đủ / Windows Service / auto-start vẫn là non-goal.
+tab Members-theo-user, filter entity + Enter-to-search trên Audit.~~ **Đã đóng
+01/12/2026** — xem `docs/p5-manager-parity.md` và "Đợt 12" trong
+`docs/rust-cutover-matrix.md`.
+
+Setup wizard đầy đủ / Windows Service / auto-start vẫn là non-goal (đã chốt).
+
+### Gap còn lại (đo 02/12/2026)
+
+Server Rust phục vụ **109 operation** — đúng bằng bề mặt API của server .NET, **0
+regression**. Nhưng hợp đồng `docs/api-contract.md` §6 mô tả **192** endpoint: **83**
+còn lại là contract-only, chưa có route (server .NET cũng chưa bao giờ có). Phần lớn
+có sẵn bảng trong DB — `itp_document`, `hse_event`, `item`, `ndt_result`,
+`assignment`, `blob`, `milestone`… Danh sách theo nhóm: `docs/api-contract.md` §6.

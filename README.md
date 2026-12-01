@@ -9,12 +9,12 @@ binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiế
 
 | | |
 |---|---|
-| **Server** | Rust/Axum, API `http://127.0.0.1:5233`, PostgreSQL `5433`, 56 bảng qua migration 0022 |
+| **Server** | Rust/Axum, API `http://127.0.0.1:5233`, catalogue `GET /openapi/v1.json`, PostgreSQL `5433`, 56 bảng qua migration 0022 |
 | **Client** | Rust + Dioxus Desktop (`rust/wms-desktop`) |
 | **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
 | **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
 | **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **573 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **579 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
 
 ## Layout
 
@@ -57,6 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-rele
 `verify-rust.ps1` chạy gate Rust + smoke, đóng gói chỉ `dist/rust/`. Mọi script launch
 server/desktop/test đều ẩn cửa sổ. Smoke có xác thực cần `WMS_PASSWORD` qua env; không lưu
 mật khẩu trong source/package. Không cần .NET SDK.
+## Chạy server
 
 ## Chạy server
 

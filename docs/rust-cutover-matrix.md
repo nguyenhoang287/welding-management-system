@@ -148,3 +148,48 @@ reset/unlock/sửa display name admin (audit + revoke session, test SQLite), đi
 PostgreSQL với `SERVERS_CONTROL` + audit, refresh 15s, tab Members theo người dùng, filter entity
 và Enter-to-search trên app audit, MyAccount identity + nhóm quyền tiếng Việt, refresh perm mỗi
 route change. Gate: 569 PASS / 0 fail. Xem `docs/p5-manager-parity.md`.
+
+## Đợt 13 — catalogue route + đo lại bề mặt API (02/12/2026)
+
+**Vấn đề phát hiện:** `scripts/verify-api.py` — gate được `AGENTS.md` liệt kê — chạy trên
+server Rust thì chết ngay ở bước đầu: `FAILED: /openapi/v1.json answered 404`. Server .NET
+có phục vụ tài liệu này; server Rust không. Gate chết mà không ai biết, vì CI không hề
+chạy Python.
+
+**Đã làm:**
+
+- Module mới `rust/wms-server/src/openapi.rs` phục vụ `GET /openapi/v1.json`. Metadata
+  (tag, summary, operationId, parameter, request schema) lấy từ catalogue .NET đã thu
+  (`tests/golden/openapi.json`); danh sách operation **đang mount** parse từ `routes.rs`
+  lúc compile (`include_str!`), nên catalogue không bao giờ lệch router. Build FAIL nếu
+  parse không ra route nào — một router không còn giống router không được âm thầm phát
+  catalogue rỗng.
+- Catalogue **thu hẹp theo `WMS_WRITE_MODULES`**: nó mô tả đúng instance này đang
+  mount, nên probe đồng ý với router thay vì đi tìm route đã bị tắt.
+- `scripts/verify-api.py`: `/openapi/v1.json` vào danh sách route anonymous.
+- CI: thêm step `every route answers` — dựng server thật (read-only) trên PostgreSQL 17
+  rồi gọi `verify-api.py`; route trả 500, hoặc route bảo vệ trả 200 cho người lạ, là
+  fail build.
+- Integration test `the_published_catalogue_describes_only_routes_the_router_answers`
+  (`tests/company_crud.rs`): gọi MỌI operation catalogue trong router và chỉ ra 404.
+
+**Đo lại bề mặt API (probe 192 endpoint trong `docs/api-contract.md` §6):**
+
+| | Đo được |
+|---|---|
+| Operation catalogue của .NET | 109 |
+| Operation Rust phục vụ | **109** |
+| Regression (route .NET có, Rust mất) | **0** |
+| Route Rust có thêm | 4 (`GET /healthz`, `GET /readyz`, `GET /api/v1/users/{id}`, và các action `{tail}`) |
+| Endpoint contract chưa có route | **83** (contract-only; .NET cũng chưa bao giờ có) |
+| Lỗi 500 khi probe | 0 |
+
+Chi tiết theo nhóm: `docs/api-contract.md` §6 (bảng "Đã phục vụ / Contract-only").
+
+**Sửa thêm phát hiện khi làm việc này:**
+
+- `build-rust-release.ps1` và `verify-rust.ps1` hardcode `rust\target`, nên hỏng
+  ngay khi build ngoài repo đúng như `AGENTS.md` yêu cầu (`CARGO_TARGET_DIR` ngoài repo).
+  Cả hai giờ đọc `CARGO_TARGET_DIR`, mặc định vẫn là `rust\target`.
+- `docs/admin-panel.md` còn lệnh `dotnet run`/`dotnet test` đã chết; đã đổi sang lệnh
+  Rust thật (`wms-manager setup`, `cargo test`).

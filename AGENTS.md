@@ -44,6 +44,9 @@ cargo test --manifest-path rust/Cargo.toml -p wms-server --test users_contract  
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/verify-rust.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-release.ps1 -Configuration Release
 python scripts/verify-api.py http://127.0.0.1:5233                                    # mọi operation trong openapi
+#   (server Rust phục vụ GET /openapi/v1.json — catalogue CHỈ gồm route instance đang mount,
+#    nên nó thu hẹp theo WMS_WRITE_MODULES. Metadata lấy từ golden .NET, danh sách route
+#    parse từ routes.rs lúc build ⇒ catalogue không bao giờ lệch router.)
 
 # smoke (cần API thật; một số GHI dữ liệu)
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-cross-auth-smoke
@@ -59,7 +62,7 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (01/12/2026): workspace **573 PASS / 0 fail** (wms-manager 50, wms-ui 3),
+Gate gần nhất (02/12/2026): workspace **579 PASS / 0 fail** (wms-server 176, wms-core 155, wms-manager 50, wms-ui 3),
 fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -152,8 +155,9 @@ fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.
 
 ## Đọc tài liệu trước khi sửa vùng nhạy cảm
 
-- API/endpoint: `docs/api-contract.md` (thêm endpoint ⇒ sửa bảng tổng hợp §6 và dòng "Tổng: N
-  endpoint"); QC §3.3b + §1.7; dashboard §3.10 + D21.
+- API/endpoint: `docs/api-contract.md` (thêm endpoint ⇒ sửa bảng tổng hợp §6 và bảng trạng thái
+  "Đã phục vụ / Contract-only" NGAY TRONG CÙNG COMMIT; số liệu phải đo được bằng
+  `verify-api.py`, không ước lượng); QC §3.3b + §1.7; dashboard §3.10 + D21.
 - Phân quyền: `docs/admin-panel.md` + `db/migrations/0006_project_roles.sql`.
 - Sync/cache/change feed: `docs/desktop-sync-plan.md` + `docs/api-contract.md` §1.7, §5.1, §5.4.
 - Trạng thái cutover/route: `docs/rust-cutover-matrix.md`; bằng chứng: `docs/p5-cutover.md`,

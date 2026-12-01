@@ -421,9 +421,12 @@ Admin cuối cùng. Lỗi trả `422 rejected_by_rule`.
 ghi bản rõ. Đổi mật khẩu ⇒ **thu hồi mọi phiên**: một mật khẩu đổi mà token cũ vẫn sống
 không phải là đổi mật khẩu, mà là đổi tên.
 
-**Tài khoản đầu tiên** không tự tạo được: chạy `dotnet run --project src/WMS.Server --
---create-admin --username <u> --password <p>` một lần, bằng tay, trên máy chủ. Lý do: nếu
-tài khoản đầu tiên tự sinh, thì ai tới trước cũng chiếm được quyền quản trị.
+**Tài khoản đầu tiên** không tự tạo được: tạo bằng tay, một lần, trên máy chủ
+(`wms-manager setup --username <u>` — mật khẩu qua biến `WMS_MANAGER_PASSWORD`,
+hoặc tạo trong UI lần chạy đầu).
+Lý do: nếu tài khoản đầu tiên tự sinh, thì ai tới trước cũng chiếm được quyền quản trị.
+> **Lịch sử:** bản này từng hướng dẫn `dotnet run --project src/WMS.Server --
+> --create-admin`; lệnh đó không còn tồn tại (repo Rust-only từ 01/12/2026).
 
 **Phát hiện dùng lại token**: nếu một refresh token **đã được xoay** mà xuất hiện trở lại,
 đó là dấu hiệu token bị lấy trộm — mọi phiên của tài khoản đó bị thu hồi ngay
@@ -1586,16 +1589,58 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 191 | POST | `/api/v1/projects/{code}/qc/jobs/{id}:approve` | Approve/reject job, maker-checker (`quality.approve`) | Nhóm 3b | `qc_job_approval` |
 | 192 | GET | `/api/v1/projects/{code}/qc/jobs/{id}:report` | Báo cáo snapshot của job đã approve (`quality.view`) | Nhóm 3b | `qc_job_approval` + `export_log` |
 
-**Tổng: 192 endpoint** (109 đã triển khai trong `src/WMS.Server/Endpoints/`, gồm **18 endpoint QC**;
-các dòng còn lại là checklist các wave sau; trong đó **1** endpoint của nhóm 8 trả `405` cho mọi
-lệnh ghi: `POST/PATCH/DELETE /api/v1/projects/{code}/milestones…` — xem §3.8).
-Hai probe `/healthz` + `/readyz` nằm ngoài `/api/v1` (§1.10), không tính vào tổng này.
-Server Rust (`wms-server`) không thêm endpoint nào vào hợp đồng: nó đạt parity phần
-đọc + change feed + `/readyz`, đã phủ thêm Weld Map reads (settings, rows, batches, source
-rows) và `joint-production:record`, và có các route ghi Materials create/update/delete
-(§3.5) lẫn Production record mount khi `WMS_ENABLE_WRITES=true` — client không có endpoint
-mới để code theo. Mọi route ghi vắng khỏi router khi flag tắt, kể cả khi URL đúng.
+**Tổng: 192 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
+vào server Rust, 02/12/2026): **109 operation đã phục vụ** — đúng bằng bề mặt
+API của server .NET — và **83 endpoint còn lại là contract-only, chưa có route**
+(server .NET cũng chưa bao giờ có: bảng tổng hợp này là checklist của các wave sau).
 
+| Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
+|---|---|---|---|
+| Auth | 14 | 1 | — (thiếu `GET …/projects/{code}/progress`) |
+| Nhóm 1 | 34 | 10 | `assignment`, `register_entry` |
+| Nhóm 2 | 0 | 11 | `item`, `item_activity`, `weld_event` |
+| Nhóm 2b | 6 | 0 | — |
+| Nhóm 3 | 0 | 11 | `ndt_result`, `quality_event`, `punch_item` |
+| Nhóm 3b | 18 | 0 | — |
+| Nhóm 4 | 12 | 4 | `item_drawing` |
+| Nhóm 5 | 7 | 4 | `material_allocation` |
+| Nhóm 6 | 0 | 12 | `itp_document`, `itp_line`, `itp_signoff` |
+| Nhóm 7 | 0 | 10 | `hse_event`, `permit`, `toolbox_talk` |
+| Nhóm 8 | 0 | 4 | `milestone`, nghiệm thu |
+| Nhóm 9 | 7 | 5 | `project.register_template`, `export_log`, báo cáo server |
+| Nhóm 10 | 1 | 0 | — |
+| Đặc biệt | 10 | 10 | `blob`, `blob_upload`, `push_subscription` |
+
+Chi tiết từng endpoint: dòng 1–192 của bảng trên; cột "Còn thiếu" của bản cũ đã bị
+xoá vì liệt kê 83 URL làm bảng không đọc được — probe `verify-api.py` in ra danh sách
+đầy đủ.
+
+**Những endpoint contract-only đó có bảng trong DB nhưng không có route:**
+`itp_document`/`itp_line`/`itp_signoff` (12), `hse_event`/`permit`/`toolbox_talk` (10),
+`item`/`item_activity`/`weld_event` (11), `ndt_result`/`quality_event`/`punch_item` (11),
+`assignment`/`register_entry` (10), `material_allocation` (4), `blob`/`blob_upload` (10),
+`milestone` (2), `acceptance` (2), `push_subscription` (2), `alerts` (2),
+`register-template`/`export-logs`/`reports` (5). Trước khi xây, nhóm 2/3/1 cần quyết
+định nghiệp vụ: **xây trục `item` hay retire nó** cho khớp pipeline weld-map mà §3.2b
+đã chốt (§D17/D18).
+
+**Catalogue đang phục vụ:** `GET /openapi/v1.json` — mô tả đúng những route mà
+instance này đang mount, nên nó thu hẹp theo `WMS_WRITE_MODULES`. Script
+`scripts/verify-api.py` đọc tài liệu này và gọi từng operation: mọi route trả
+đúng (401/400/415/204), **0 lỗi 500**.
+
+**Hai probe `/healthz` + `/readyz` nằm ngoài `/api/v1` (§1.10), không tính vào tổng này.**
+Server Rust (`wms-server`) không thêm endpoint nào vào hợp đồng: nó phục vụ đúng bề mặt
+API của server .NET, đã phủ thêm Weld Map reads (settings, rows, batches, source rows)
+và `joint-production:record`, và có các route ghi Materials create/update/delete (§3.5) lẫn
+Production record mount khi `WMS_ENABLE_WRITES=true` — client không có endpoint mới để code
+theo. Mọi route ghi vắng khỏi router khi flag tắt, kể cả khi URL đúng.
+
+> **Lịch sử:** trước 02/12/2026 dòng này ghi *"109 đã triển khai trong
+> `src/WMS.Server/Endpoints/`"*. Thư mục đó không còn tồn tại (repo Rust-only từ
+> 01/12/2026, xem `docs/dotnet-removed.md`), nên con số không còn ai kiểm chứng được.
+> Bảng trên là kết quả probe trực tiếp, đo lại được bằng
+> `python scripts/verify-api.py http://127.0.0.1:5233`.
 ---
 
 ## 7. Phụ lục quyết định

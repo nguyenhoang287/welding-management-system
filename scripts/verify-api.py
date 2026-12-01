@@ -48,9 +48,11 @@ anonymous_ok = []
 for path, operations in sorted(paths.items()):
     for method in sorted(operations):
         # The anonymous routes are the ones that are SUPPOSED to answer without a
-        # token: health, readiness, sign in, refresh, sign out.
-        anonymous = path in ("/healthz", "/readyz", "/api/v1/auth/login",
-                             "/api/v1/auth/refresh", "/api/v1/auth/logout")
+        # token: health, readiness, the catalogue itself, sign in, refresh,
+        # sign out.
+        anonymous = path in ("/healthz", "/readyz", "/openapi/v1.json",
+                             "/api/v1/auth/login", "/api/v1/auth/refresh",
+                             "/api/v1/auth/logout")
 
         # A path with a parameter in it needs a value. Any value will do: what is
         # being checked is that the ROUTE resolves and the parameters bind, not

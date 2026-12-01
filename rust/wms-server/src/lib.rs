@@ -28,6 +28,7 @@ pub mod idempotency;
 pub mod materials;
 pub mod migrations;
 pub mod notifications;
+pub mod openapi;
 pub mod permission_gate;
 pub mod permissions;
 pub mod production;

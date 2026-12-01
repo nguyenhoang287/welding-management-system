@@ -129,6 +129,61 @@ jobs:
             Write-Host "gated run ${t}: $passed passed, no skip notes"
           }
           Write-Host 'every database probe ran against the real postgres 17'
+      - name: every route answers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # The catalogue is published by the server itself, so this probe
+          # reads the routes THIS build mounts and calls each one. A route
+          # that answers 500, or a protected route that answers 200 without a
+          # token, fails the build.
+          #
+          # The server runs read-only here (no WMS_ENABLE_WRITES): the probe
+          # only asks whether a route RESOLVES and refuses an anonymous
+          # caller. Write routes are mounted by the flag, so they are absent
+          # and are not probed — the write parity gate is the DB test suite.
+          $env:WMS_DATABASE_URL = 'postgres://wms:wms@127.0.0.1:5433/wms'
+          $env:WMS_BIND = '127.0.0.1:5233'
+          $env:WMS_MIGRATIONS_DIR = Join-Path $env:GITHUB_WORKSPACE 'db\migrations'
+          $env:WMS_ENABLE_WRITES = 'false'
+          $env:RUST_LOG = 'wms_server=warn'
+
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'rust\target\debug\wms-server.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+
+          # Repo rule: spawned processes must not flash console windows.
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $exe
+          $psi.UseShellExecute = $false
+          $psi.CreateNoWindow = $true
+          $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+          $process = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($process.HasExited) {
+                throw "the server exited with code $($process.ExitCode) before /readyz answered"
+              }
+              Start-Sleep -Milliseconds 500
+              try {
+                $response = Invoke-WebRequest 'http://127.0.0.1:5233/readyz' -UseBasicParsing -TimeoutSec 2
+                if ($response.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+            }
+            if (-not $ready) { throw 'the server did not become ready within 30 seconds' }
+
+            # windows-latest ships Python, but a missing interpreter must fail
+            # loudly here rather than inside the script.
+            python --version
+            if ($LASTEXITCODE -ne 0) { throw 'python is not available on this runner' }
+            python scripts/verify-api.py http://127.0.0.1:5233
+            if ($LASTEXITCODE -ne 0) { throw "verify-api.py failed with exit code $LASTEXITCODE" }
+          }
+          finally {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          }
       - name: package the rust windows binaries
         shell: pwsh
         run: .\rust\scripts\build-rust-release.ps1 -Configuration Release
