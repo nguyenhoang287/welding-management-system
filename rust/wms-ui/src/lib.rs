@@ -28,7 +28,7 @@ mod icon;
 mod shell;
 
 pub use controls::{Checkbox, Field, TextInput};
-pub use data::{Card, Cell, PageHead, Pill, PillTone, Row, StatCard, Table};
+pub use data::{Card, Cell, MeterBar, PageHead, Pill, PillTone, Row, StatCard, Table, TrendChart};
 pub use dialog::{ConfirmDialog, Dialog};
 pub use feedback::{
     EmptyState, Forbidden, ServerBanner, Skeleton, Spinner, Toast, ToastItem, ToastStack,

@@ -267,3 +267,77 @@ pub fn Table(
         }
     }
 }
+
+/// One bar, split out so the rsx! loop body stays declarative.
+#[component]
+fn TrendBar(day: String, count: i64, max: i64, index: usize, bar_width: f64) -> Element {
+    let height = 40.0 * count as f64 / max as f64;
+    let x = index as f64 * bar_width + bar_width * 0.15;
+    let y = 40.0 - height;
+    let width = bar_width * 0.7;
+    rsx! {
+        rect { x: "{x}", y: "{y}", width: "{width}", height: "{height}", rx: "0.8",
+            title { "{day}: {count}" }
+        }
+    }
+}
+
+/// A 14-day bar chart with no JavaScript and no chart library. The caller
+/// passes plain `(day label, count)` pairs so this crate never learns a domain
+/// type; an error is distinct from an empty series (a broken read is not a
+/// quiet week). Port of the .NET TrendChart.razor.
+#[component]
+pub fn TrendChart(label: String, points: Vec<(String, i64)>, error: Option<String>) -> Element {
+    if error.is_some() {
+        return rsx! { p { class: "chart-empty chart-error", role: "alert", "Không đọc được dữ liệu biểu đồ." } };
+    }
+    let max = points.iter().map(|(_, count)| *count).max().unwrap_or(0);
+    if points.is_empty() || max <= 0 {
+        return rsx! { p { class: "chart-empty", "Chưa có dữ liệu" } };
+    }
+    let bar_width = 100.0 / points.len() as f64;
+    let first = points.first().map(|p| p.0.clone()).unwrap_or_default();
+    let last = points.last().map(|p| p.0.clone()).unwrap_or_default();
+    rsx! {
+        div { class: "chart",
+            svg { class: "chart-svg", view_box: "0 0 100 42", preserve_aspect_ratio: "none",
+                role: "img", "aria-label": "{label}",
+                for index in 0..points.len() {
+                    TrendBar {
+                        day: points[index].0.clone(),
+                        count: points[index].1,
+                        max,
+                        index,
+                        bar_width,
+                    }
+                }
+            }
+            div { class: "chart-axis",
+                span { "{first}" }
+                span { class: "chart-max", "{label} · cao nhất {max}" }
+                span { "{last}" }
+            }
+        }
+    }
+}
+/// A labelled meter bar: words and numbers next to the bar, plus ARIA so a
+/// screen reader hears the value rather than seeing only a filled rectangle.
+#[component]
+pub fn MeterBar(label: String, value: Option<f64>, hint: Option<String>) -> Element {
+    let pct = value.unwrap_or(0.0).clamp(0.0, 100.0);
+    let width = format!("width: {pct:.0}%;");
+    let shown = match value {
+        Some(number) => format!("{number:.0}%"),
+        None => "đang đo…".to_string(),
+    };
+    rsx! {
+        div { class: "meter",
+            div { class: "meter-head", label { "{label}" } span { class: "meter-val", "{shown}" } }
+            div { class: "meter-bar", role: "progressbar", "aria-label": "{label}",
+                "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "{pct:.0}",
+                span { style: "{width}" }
+            }
+            if let Some(hint) = hint { p { class: "meter-hint muted small", "{hint}" } }
+        }
+    }
+}

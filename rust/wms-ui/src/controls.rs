@@ -48,6 +48,7 @@ pub fn TextInput(
     #[props(default)] placeholder: Option<String>,
     #[props(default)] aria_label: Option<String>,
     #[props(default)] autocomplete: Option<String>,
+    #[props(default)] onkeydown: Option<EventHandler<KeyboardEvent>>,
 ) -> Element {
     let mut class = String::from("inp");
     if mono {
@@ -63,6 +64,11 @@ pub fn TextInput(
             "aria-label": if let Some(label) = aria_label { label } else { "".to_string() },
             autocomplete: if let Some(kind) = autocomplete { kind } else { "off".to_string() },
             oninput: move |event| oninput.call(event.value()),
+            onkeydown: move |event| {
+                if let Some(handler) = onkeydown {
+                    handler.call(event);
+                }
+            },
         }
     }
 }

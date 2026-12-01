@@ -453,6 +453,7 @@ async fn run() -> core::Result<()> {
                         db.update_admin(
                             &session,
                             id,
+                            &current.display_name,
                             active.unwrap_or(current.is_active),
                             superadmin.unwrap_or(current.is_superadmin),
                         )?;

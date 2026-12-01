@@ -138,3 +138,11 @@ Chưa byte-level cho PDF/DOCX report (mới so magic bytes/cấu trúc).
 - **QAC mapping revision**: thay literal `"weldmap-v1"` bằng pure rule `wms_core::project_control::weldmap_default_revision()`; khớp `map-a4ebe409d742` lấy từ batch do .NET ghi.
 - **Divergence rule**: `PasswordRules.Validate` giờ đúng `Length` UTF-16, chỉ min 8, không cap 256 (cả `wms-core` và `wms-manager`); `TaskDueRules` chặn `2026-9-26` như `TryParseExact("yyyy-MM-dd")`. Có unit test cho cả hai.
 - Chưa đóng: manager UI thiếu 3 chart/5 counter/2 table, reset/unlock admin, điều khiển PG service, tab Members-theo-user, filter entity trên Audit; đây là gap sản phẩm riêng, không chặn API cutover nhưng cần chốt trước khi coi P4 hoàn tất.
+
+## Đợt 12 — manager parity (01/12/2026)
+
+Đóng nốt gap UI manager so với WMS.Admin: dashboard 3 trend chart + 6 counter + 2 bảng + meter,
+reset/unlock/sửa display name admin (audit + revoke session, test SQLite), điều khiển dịch vụ
+PostgreSQL với `SERVERS_CONTROL` + audit, refresh 15s, tab Members theo người dùng, filter entity
+và Enter-to-search trên app audit, MyAccount identity + nhóm quyền tiếng Việt, refresh perm mỗi
+route change. Gate: 569 PASS / 0 fail. Xem `docs/p5-manager-parity.md`.

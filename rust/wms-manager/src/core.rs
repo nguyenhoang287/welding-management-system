@@ -109,6 +109,8 @@ pub struct AdminAuditPage {
 pub struct FailedSignIn {
     pub who: String,
     pub reason: String,
+    /// Local UI formats this with the panel timezone; stored as UTC.
+    pub at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The panel dashboard reads the SAME live database as the .NET panel. Each
@@ -403,6 +405,7 @@ impl AdminDb {
         &mut self,
         actor: &Session,
         target_id: i64,
+        display_name: &str,
         is_active: bool,
         is_superadmin: bool,
     ) -> Result<()> {
@@ -410,13 +413,50 @@ impl AdminDb {
         {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
+        let display_name = workspace::sanitized_display_name(display_name)?;
+        match &*self.backend {
+            Backend::Sqlite(connection) => sqlite::update_admin(
+                connection,
+                actor,
+                target_id,
+                &display_name,
+                is_active,
+                is_superadmin,
+            ),
+            Backend::Postgres(store) => {
+                store.update_admin(actor, target_id, &display_name, is_active, is_superadmin)
+            }
+        }
+    }
+
+    /// Port of AdminUsersService.ResetPasswordAsync: the same PasswordRules,
+    /// a production-cost hash, all sessions revoked, one audit fact.
+    pub fn reset_admin_password(
+        &mut self,
+        actor: &Session,
+        target_id: i64,
+        new_password: &str,
+    ) -> Result<()> {
+        if actor.user_id <= 0 || actor.username.trim().is_empty() || actor.expires_at <= Utc::now()
+        {
+            return Err(Error::Message("A valid admin session is required.".into()));
+        }
+        wms_core::security::validate_password(new_password).map_err(Error::Message)?;
+        let hash = hash_password(new_password)?;
         match &*self.backend {
             Backend::Sqlite(connection) => {
-                sqlite::update_admin(connection, actor, target_id, is_active, is_superadmin)
+                sqlite::reset_admin_password(connection, actor, target_id, &hash)
             }
-            Backend::Postgres(store) => {
-                store.update_admin(actor, target_id, is_active, is_superadmin)
-            }
+            Backend::Postgres(store) => store.reset_admin_password(actor, target_id, &hash),
+        }
+    }
+
+    /// Port of AdminUsersService.UnlockAsync: clear the lockout counter and
+    /// clock, audit the fact, and leave sessions alone (unlike a reset).
+    pub fn unlock_admin(&self, actor: &Session, target_id: i64) -> Result<()> {
+        match &*self.backend {
+            Backend::Sqlite(connection) => sqlite::unlock_admin(connection, actor, target_id),
+            Backend::Postgres(store) => store.unlock_admin(actor, target_id),
         }
     }
 

@@ -41,9 +41,9 @@ use wms_core::manager::config::{
 use wms_core::security::AppRole;
 use wms_core::security::project_permissions::{ALL_KEYS, group_of, is_known, is_reserved};
 use wms_ui::{
-    Card, Cell, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, Forbidden, NavSpec, PageHead,
-    PillTone, Row, ServerBanner, Shell, ShellGroup, Skeleton, Spinner, StatCard, Table, TextInput,
-    ToastItem, ToastStack, all_css,
+    Card, Cell, Checkbox, ConfirmDialog, Dialog, EmptyState, Field, Forbidden, MeterBar, NavSpec,
+    PageHead, PillTone, Row, ServerBanner, Shell, ShellGroup, Skeleton, Spinner, StatCard, Table,
+    TextInput, ToastItem, ToastStack, TrendChart, all_css,
 };
 
 use crate::core::{
@@ -224,6 +224,18 @@ async fn block_audit_page(
     .map_err(|join| format!("Audit task failed: {join}"))?
 }
 
+async fn block_my_admin(manager: ManagerService) -> Result<Option<core::AdminUser>, String> {
+    let id = manager.session().user_id;
+    tokio::task::spawn_blocking(move || {
+        manager
+            .db()
+            .find_user(id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|join| format!("Account task failed: {join}"))?
+}
+
 async fn block_admins(manager: ManagerService) -> Result<Vec<core::AdminUser>, String> {
     tokio::task::spawn_blocking(move || {
         manager
@@ -274,6 +286,20 @@ async fn block_members(
     })
     .await
     .map_err(|join| format!("Member task failed: {join}"))?
+}
+
+async fn block_projects_of_user(
+    manager: ManagerService,
+    user_id: i64,
+) -> Result<Vec<core::UserProject>, String> {
+    tokio::task::spawn_blocking(move || {
+        manager
+            .db()
+            .projects_of_user(manager.session(), user_id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|join| format!("User project task failed: {join}"))?
 }
 
 async fn block_pick_users(manager: ManagerService) -> Result<Vec<core::AppUserLite>, String> {
@@ -338,11 +364,23 @@ async fn block_sessions(
 
 /// One page (1 x 100) of the application's own audit trail. The entity/query
 /// filters stay CLI-only here: the panel needs a page, not a search box.
-async fn block_ws_audit(manager: ManagerService) -> Result<core::WorkspaceAuditPage, String> {
+async fn block_ws_audit(
+    manager: ManagerService,
+    entity: Option<String>,
+    query: Option<String>,
+    page: u32,
+    page_size: u32,
+) -> Result<core::WorkspaceAuditPage, String> {
     tokio::task::spawn_blocking(move || {
         manager
             .db()
-            .workspace_audit(manager.session(), None, None, 1, AUDIT_LIMIT)
+            .workspace_audit(
+                manager.session(),
+                entity.as_deref(),
+                query.as_deref(),
+                page,
+                page_size,
+            )
             .map_err(|error| error.to_string())
     })
     .await
@@ -743,6 +781,7 @@ pub fn App() -> Element {
     let mut audit_page_no = use_signal(|| 1u32);
     let mut audit_page = use_signal(|| None::<core::AdminAuditPage>);
     let mut admins = use_signal(Vec::<core::AdminUser>::new);
+    let mut my_admin = use_signal(|| None::<core::AdminUser>);
     let mut admins_loaded = use_signal(|| false);
     let mut admin_roles = use_signal(Vec::<AdminRoleRecord>::new);
     let mut grants_editor = use_signal(|| None::<(i64, Vec<i64>, Vec<String>)>);
@@ -760,6 +799,8 @@ pub fn App() -> Element {
     // membership write can re-read exactly the selected project after commit.
     let mut member_project = use_signal(|| None::<i64>);
     let mut members = use_signal(Vec::<core::Membership>::new);
+    let mut member_user_projects = use_signal(Vec::<core::UserProject>::new);
+    let mut member_user_projects_loaded = use_signal(|| false);
     let mut members_loaded = use_signal(|| false);
     // Pickers for the assign dialog: accounts and roles in one fetch, because
     // the dialog is useless with half a list.
@@ -776,6 +817,8 @@ pub fn App() -> Element {
     let mut sessions = use_signal(Vec::<core::OperatorSession>::new);
     let mut sessions_loaded = use_signal(|| false);
     let mut ws_audit = use_signal(|| None::<core::WorkspaceAuditPage>);
+    let mut ws_entity = use_signal(String::new);
+    let mut ws_query = use_signal(String::new);
     let mut ws_audit_loaded = use_signal(|| false);
 
     // The stylesheet, built once: tokens first, then the component classes.
@@ -821,6 +864,13 @@ pub fn App() -> Element {
                     Err(message) => push_toast(message, true),
                 }
             });
+            let for_me = manager.clone();
+            spawn(async move {
+                match block_my_admin(for_me).await {
+                    Ok(value) => my_admin.set(value),
+                    Err(message) => push_toast(message, true),
+                }
+            });
             health.set(Some(block_health(config).await));
             let first = block_machine().await;
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -831,6 +881,19 @@ pub fn App() -> Element {
             }));
         });
     };
+
+    // The .NET Servers page refreshes every 15 s. Mirror that here so the
+    // operator sees a service that was stopped or restarted elsewhere.
+    use_future(move || async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(15));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if service.read().is_some() {
+                refresh_now();
+            }
+        }
+    });
 
     let load_audit_now = move || {
         let Some(manager) = service.read().clone() else {
@@ -929,6 +992,21 @@ pub fn App() -> Element {
         });
     };
 
+    let load_user_projects_now = move |user_id: i64| {
+        let Some(manager) = service.read().clone() else {
+            return;
+        };
+        spawn(async move {
+            match block_projects_of_user(manager, user_id).await {
+                Ok(projects) => {
+                    member_user_projects.set(projects);
+                    member_user_projects_loaded.set(true);
+                }
+                Err(message) => push_toast(message, true),
+            }
+        });
+    };
+
     let load_pickers_now = move || {
         let Some(manager) = service.read().clone() else {
             return;
@@ -1023,8 +1101,10 @@ pub fn App() -> Element {
         let Some(manager) = service.read().clone() else {
             return;
         };
+        let entity = ws_entity();
+        let query = ws_query();
         spawn(async move {
-            match block_ws_audit(manager).await {
+            match block_ws_audit(manager, Some(entity), Some(query), 1, AUDIT_LIMIT).await {
                 Ok(page) => {
                     ws_audit.set(Some(page));
                     ws_audit_loaded.set(true);
@@ -1389,6 +1469,34 @@ pub fn App() -> Element {
         );
     };
 
+    let on_pg_start = move |_| {
+        run(
+            "pg.control",
+            Box::new(move |manager: ManagerService| {
+                let result = manager
+                    .control_postgres(core::ServiceCommand::Start)
+                    .map(|value| value.message);
+                let mut outcome =
+                    WorkOutcome::from_result(result.map_err(|error| error.to_string()));
+                outcome.refresh_status = true;
+                (manager, outcome)
+            }),
+        );
+    };
+    let on_pg_stop = move |_| {
+        run(
+            "pg.control",
+            Box::new(move |manager: ManagerService| {
+                let result = manager
+                    .control_postgres(core::ServiceCommand::Stop)
+                    .map(|value| value.message);
+                let mut outcome =
+                    WorkOutcome::from_result(result.map_err(|error| error.to_string()));
+                outcome.refresh_status = true;
+                (manager, outcome)
+            }),
+        );
+    };
     let on_save_config = move |config: ManagerConfig| {
         run(
             "settings.save",
@@ -1464,6 +1572,11 @@ pub fn App() -> Element {
         load_audit_now();
     };
 
+    let on_search_ws = move |(entity, query): (String, String)| {
+        ws_entity.set(entity);
+        ws_query.set(query);
+        load_ws_audit_now();
+    };
     let on_reload_audit = move |_| load_audit_now();
     let on_reload_admins = move |_| load_admins_now();
     let on_reload_ws_audit = move |_| load_ws_audit_now();
@@ -1529,13 +1642,32 @@ pub fn App() -> Element {
 
     // update_admin sets BOTH flags at once, so each toggle carries the other
     // flag's current value through unchanged.
-    let on_set_admin_active = move |(id, active, superadmin): (i64, bool, bool)| {
+    let on_set_admin_active =
+        move |(id, display, active, superadmin): (i64, String, bool, bool)| {
+            run(
+                "admins.update",
+                Box::new(move |manager: ManagerService| {
+                    let mut db = manager.db().clone();
+                    let result = db
+                        .update_admin(manager.session(), id, &display, active, superadmin)
+                        .map(|()| format!("Admin #{id} updated."))
+                        .map_err(|error| error.to_string());
+                    let mut outcome = WorkOutcome::from_result(result);
+                    if !outcome.is_error {
+                        outcome.reload_admins = true;
+                    }
+                    (manager, outcome)
+                }),
+            );
+        };
+
+    let on_set_admin_super = move |(id, display, superadmin, active): (i64, String, bool, bool)| {
         run(
             "admins.update",
             Box::new(move |manager: ManagerService| {
                 let mut db = manager.db().clone();
                 let result = db
-                    .update_admin(manager.session(), id, active, superadmin)
+                    .update_admin(manager.session(), id, &display, active, superadmin)
                     .map(|()| format!("Admin #{id} updated."))
                     .map_err(|error| error.to_string());
                 let mut outcome = WorkOutcome::from_result(result);
@@ -1547,16 +1679,56 @@ pub fn App() -> Element {
         );
     };
 
-    let on_set_admin_super = move |(id, superadmin, active): (i64, bool, bool)| {
+    // Display-name edits go through update_admin too, so the same guards,
+    // session revocation and single audit fact apply as to a flag change.
+    let on_edit_admin_display =
+        move |(id, display, active, superadmin): (i64, String, bool, bool)| {
+            run(
+                "admins.update",
+                Box::new(move |manager: ManagerService| {
+                    let mut db = manager.db().clone();
+                    let result = db
+                        .update_admin(manager.session(), id, &display, active, superadmin)
+                        .map(|()| format!("Admin #{id} display name updated."))
+                        .map_err(|error| error.to_string());
+                    let mut outcome = WorkOutcome::governance(result);
+                    if !outcome.is_error {
+                        outcome.reload_admins = true;
+                    }
+                    (manager, outcome)
+                }),
+            );
+        };
+
+    let on_reset_admin_password = move |(id, password): (i64, String)| {
         run(
-            "admins.update",
+            "admins.reset-password",
             Box::new(move |manager: ManagerService| {
                 let mut db = manager.db().clone();
                 let result = db
-                    .update_admin(manager.session(), id, active, superadmin)
-                    .map(|()| format!("Admin #{id} updated."))
+                    .reset_admin_password(manager.session(), id, &password)
+                    .map(|()| format!("Admin #{id} password reset; all sessions revoked."))
                     .map_err(|error| error.to_string());
-                let mut outcome = WorkOutcome::from_result(result);
+                let mut outcome = WorkOutcome::governance(result);
+                if !outcome.is_error {
+                    outcome.reload_admins = true;
+                    outcome.reload_sessions = true;
+                }
+                (manager, outcome)
+            }),
+        );
+    };
+
+    let on_unlock_admin = move |id: i64| {
+        run(
+            "admins.unlock",
+            Box::new(move |manager: ManagerService| {
+                let db = manager.db().clone();
+                let result = db
+                    .unlock_admin(manager.session(), id)
+                    .map(|()| format!("Admin #{id} unlocked."))
+                    .map_err(|error| error.to_string());
+                let mut outcome = WorkOutcome::governance(result);
                 if !outcome.is_error {
                     outcome.reload_admins = true;
                 }
@@ -1865,6 +2037,20 @@ pub fn App() -> Element {
         sessions_loaded.set(false);
     };
 
+    // A grant changed in another window must not leave stale buttons on the
+    // nav bar. The backend re-checks every request; refresh the UI catalogue
+    // on each route change too.
+    use_effect(move || {
+        let _ = route();
+        let Some(manager) = service.read().clone() else {
+            return;
+        };
+        spawn(async move {
+            if let Ok(set) = block_perms(manager).await {
+                perms.set(set);
+            }
+        });
+    });
     // ---- effects -------------------------------------------------------------------
     // First paint: try the remembered session once, then count admins so a
     // missing credential falls straight through to sign-in/setup. Database and
@@ -2025,6 +2211,8 @@ pub fn App() -> Element {
                             on_start,
                             on_stop: move |_| confirm.set(Some(AppConfirm::StopServer)),
                             on_restart: move |_| confirm.set(Some(AppConfirm::RestartServer)),
+                            on_pg_start,
+                            on_pg_stop,
                         }
                     },
                     Route::Settings => rsx! {
@@ -2060,6 +2248,7 @@ pub fn App() -> Element {
                             ws_page: ws_audit(),
                             ws_loaded: ws_audit_loaded(),
                             on_reload_ws: on_reload_ws_audit,
+                            on_search_ws,
                         }
                     },
                     Route::Admins => rsx! {
@@ -2073,6 +2262,9 @@ pub fn App() -> Element {
                             on_create: on_create_admin,
                             on_set_active: on_set_admin_active,
                             on_set_super: on_set_admin_super,
+                            on_edit_display: on_edit_admin_display,
+                            on_reset_password: on_reset_admin_password,
+                            on_unlock: on_unlock_admin,
                             roles: admin_roles(),
                             grants_editor: grants_editor(),
                             on_open_grants,
@@ -2086,6 +2278,8 @@ pub fn App() -> Element {
                             can_manage: view.granted.contains(access::MEMBERS_MANAGE),
                             projects: projects(),
                             members: members(),
+                            user_projects: member_user_projects(),
+                            user_projects_loaded: member_user_projects_loaded(),
                             pick_users: pick_users(),
                             pick_roles: pick_roles(),
                             selected: member_project(),
@@ -2094,6 +2288,7 @@ pub fn App() -> Element {
                             pickers_loaded: pickers_loaded(),
                             busy: busy(),
                             on_select: on_select_member_project,
+                            on_select_user: load_user_projects_now,
                             on_assign: on_assign_member,
                             on_remove: on_remove_member,
                             on_reload: move |_| reload_members_page(),
@@ -2151,6 +2346,8 @@ pub fn App() -> Element {
                                 "Admin".to_string()
                             },
                             expires_at: view.manager.session().expires_at,
+                            display_name: my_admin().map(|user| user.display_name),
+                            last_login: my_admin().and_then(|user| user.last_login_at),
                             perms: view.granted.clone(),
                             busy: busy(),
                             on_change_password: on_change_own_password,
@@ -2413,6 +2610,8 @@ fn DashboardPage(
     on_start: EventHandler<()>,
     on_stop: EventHandler<()>,
     on_restart: EventHandler<()>,
+    on_pg_start: EventHandler<()>,
+    on_pg_stop: EventHandler<()>,
 ) -> Element {
     if !can_view {
         return rsx! {
@@ -2432,6 +2631,17 @@ fn DashboardPage(
     // The meta lines are plain strings: rsx children interpolate identifiers,
     // not format argument lists.
     let health_timeout_text = format!("{} ms", config.server.health_timeout_ms);
+    let pg_status = status.as_ref().map(|value| value.postgres.clone());
+    let unavailable_text = stats
+        .as_ref()
+        .map(|dashboard| dashboard.unavailable.join(", "))
+        .unwrap_or_default();
+    let memory_percent = machine.as_ref().and_then(|health| {
+        match (health.memory_used_bytes, health.memory_total_bytes) {
+            (Some(used), Some(total)) if total > 0 => Some(100.0 * used as f64 / total as f64),
+            _ => None,
+        }
+    });
     let db_text = format!(
         "{}:{}/{} — as user {}",
         config.postgres.host,
@@ -2603,6 +2813,17 @@ fn DashboardPage(
                     pill: None,
                     note: health.disks.first().map(|disk| format!("{}: {:.1}% used", disk.name, disk.percent)),
                 }
+                div { class: "meter-grid",
+                MeterBar { label: "CPU".to_string(), value: health.cpu_percent, hint: None }
+                MeterBar { label: "RAM".to_string(), value: memory_percent, hint: match (health.memory_used_bytes, health.memory_total_bytes) {
+                    (Some(used), Some(total)) => Some(format!("{:.1} / {:.1} GiB", wms_core::manager::gib(used), wms_core::manager::gib(total))),
+                    _ => None,
+                } }
+                for disk in health.disks.iter() {
+                    MeterBar { label: disk.name.clone(), value: Some(disk.percent), hint: Some(format!("{:.1} / {:.1} GiB", wms_core::manager::gib(disk.used_bytes), wms_core::manager::gib(disk.total_bytes))) }
+                }
+                if !health.administrator { p { class: "muted small", "Chạy không có quyền Administrator: không thể điều khiển dịch vụ." } }
+                }
             }
         }
 
@@ -2610,17 +2831,48 @@ fn DashboardPage(
             div { class: "stats",
                 StatCard { label: "Projects".to_string(), value: dashboard.projects.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
                 StatCard { label: "Members".to_string(), value: dashboard.members.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "App accounts".to_string(), value: dashboard.app_users.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: dashboard.active_users.map(|n| format!("{n} active")).or(Some("Company-wide".into())) }
                 StatCard { label: "Welders".to_string(), value: dashboard.welders.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: Some("Company-wide".into()) }
+                StatCard { label: "Items".to_string(), value: dashboard.items.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "Welds".to_string(), value: dashboard.welds.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "Drawings".to_string(), value: dashboard.drawings.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
+                StatCard { label: "NDT".to_string(), value: dashboard.ndt.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
                 StatCard { label: "Open NDT punch".to_string(), value: dashboard.open_punch.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
             }
-            Card {
-                title: "14-day activity".to_string(),
-                hint: Some("Days with no events are zeroes, not gaps.".into()),
-                p { class: "muted small",
-                    "Audit {dashboard.audit_series.iter().map(|point| point.count).sum::<i64>()} · welds {dashboard.weld_series.iter().map(|point| point.count).sum::<i64>()} · sign-ins {dashboard.sign_in_series.iter().map(|point| point.count).sum::<i64>()}"
+            if !dashboard.unavailable.is_empty() {
+                p { class: "alert alert-warn", "Không đọc được: {unavailable_text}" }
+            }
+            div { class: "grid3",
+                Card { title: "Ghi nhận hoạt động".to_string(), hint: Some("14 ngày qua".into()),
+                    TrendChart { label: "Audit".to_string(), points: dashboard.audit_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
                 }
-                if !dashboard.unavailable.is_empty() {
-                    p { class: "muted small", "Some dashboard data is unavailable in this storage mode." }
+                Card { title: "Mối hàn".to_string(), hint: Some("14 ngày qua".into()),
+                    TrendChart { label: "Welds".to_string(), points: dashboard.weld_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
+                }
+                Card { title: "Đăng nhập app".to_string(), hint: Some("14 ngày qua".into()),
+                    TrendChart { label: "Sign-ins".to_string(), points: dashboard.sign_in_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
+                }
+            }
+            div { class: "grid2",
+                Card { title: "Dự án đang sử dụng".to_string(), flush: true,
+                    if dashboard.active_projects.is_empty() {
+                        p { class: "muted", "Chưa có mối hàn nào 14 ngày qua." }
+                    } else {
+                        Table {
+                            columns: vec!["Dự án".to_string(), "Tên".to_string(), "Mối hàn".to_string()],
+                            rows: dashboard.active_projects.iter().map(|project| Row::new(&project.code, vec![Cell::mono(&project.code), Cell::text(&project.name), Cell::num(project.welds.to_string())])).collect(),
+                        }
+                    }
+                }
+                Card { title: "Đăng nhập thất bại gần đây".to_string(), flush: true,
+                    if dashboard.failed_sign_ins.is_empty() {
+                        p { class: "muted", "Không có lần thử nào thất bại được ghi nhận." }
+                    } else {
+                        Table {
+                            columns: vec!["Ai".to_string(), "Vì sao".to_string(), "Lúc".to_string()],
+                            rows: dashboard.failed_sign_ins.iter().map(|entry| Row::new(format!("{}-{}", entry.who, entry.at), vec![Cell::mono(&entry.who), Cell::text(&entry.reason), Cell::text(entry.at.format("%d/%m %H:%M:%S").to_string())])).collect(),
+                        }
+                    }
                 }
             }
         }
@@ -2648,6 +2900,25 @@ fn DashboardPage(
                             disabled: busy.is_some(),
                             onclick: move |_| on_restart.call(()),
                             "Restart…"
+                        }
+                        if can_control {
+                            if let Some(ref pg) = pg_status {
+                                if pg.running {
+                                    button {
+                                        class: "btn ghost sm",
+                                        disabled: busy.is_some(),
+                                        onclick: move |_| on_pg_stop.call(()),
+                                        "Tắt PostgreSQL…"
+                                    }
+                                } else {
+                                    button {
+                                        class: "btn ghost sm",
+                                        disabled: busy.is_some(),
+                                        onclick: move |_| on_pg_start.call(()),
+                                        "Bật PostgreSQL"
+                                    }
+                                }
+                            }
                         }
                     }
                     p { class: "field-hint",
@@ -3345,7 +3616,6 @@ fn BackupsPage(
                 }
             }
         }
-
         ConfirmDialog {
             open: confirm_open,
             title: confirm_title,
@@ -3387,8 +3657,11 @@ fn AuditPage(
     ws_page: Option<core::WorkspaceAuditPage>,
     ws_loaded: bool,
     on_reload_ws: EventHandler<()>,
+    on_search_ws: EventHandler<(String, String)>,
 ) -> Element {
     let mut audit_query_value = use_signal(String::new);
+    let mut ws_entity_value = use_signal(String::new);
+    let mut ws_query_value = use_signal(String::new);
     let audit_page_no_signal = use_signal(|| 1u32);
     if !can_view {
         return rsx! {
@@ -3528,10 +3801,42 @@ fn AuditPage(
             title: "App audit (WMS application)".to_string(),
             hint: Some("What the application accounts did to projects, roles and accounts — a DIFFERENT trail from the manager panel above. A row without an actor was made by the Manager or the admin panel, not by an app account.".into()),
             actions: Some(rsx! {
-                button {
-                    class: "btn ghost sm",
-                    onclick: move |_| on_reload_ws.call(()),
-                    "Refresh app audit"
+                div { class: "inline-form",
+                    select {
+                        class: "inp",
+                        "aria-label": "Entity",
+                        value: ws_entity_value(),
+                        onchange: move |event| ws_entity_value.set(event.value()),
+                        option { value: "", "— mọi bảng —" }
+                        option { value: "app_user", "app_user" }
+                        option { value: "project", "project" }
+                        option { value: "drawing", "drawing" }
+                        option { value: "material", "material" }
+                        option { value: "welder", "welder" }
+                        option { value: "certificate", "certificate" }
+                        option { value: "weld_map_row", "weld_map_row" }
+                    }
+                    TextInput {
+                        value: ws_query_value(),
+                        aria_label: Some("Tìm trong nhật ký app".into()),
+                        placeholder: Some("Tìm theo bản ghi / hành động…".into()),
+                        oninput: move |value| ws_query_value.set(value),
+                        onkeydown: move |event: dioxus::prelude::KeyboardEvent| {
+                            if event.key() == Key::Enter {
+                                on_search_ws.call((ws_entity_value(), ws_query_value()));
+                            }
+                        },
+                    }
+                    button {
+                        class: "btn ghost sm",
+                        onclick: move |_| on_search_ws.call((ws_entity_value(), ws_query_value())),
+                        "Tìm"
+                    }
+                    button {
+                        class: "btn ghost sm",
+                        onclick: move |_| on_reload_ws.call(()),
+                        "Refresh"
+                    }
                 }
             }),
             flush: true,
@@ -3588,8 +3893,11 @@ fn AdminsPage(
     busy: Option<&'static str>,
     on_reload: EventHandler<()>,
     on_create: EventHandler<(String, String, String, bool)>,
-    on_set_active: EventHandler<(i64, bool, bool)>,
-    on_set_super: EventHandler<(i64, bool, bool)>,
+    on_set_active: EventHandler<(i64, String, bool, bool)>,
+    on_set_super: EventHandler<(i64, String, bool, bool)>,
+    on_edit_display: EventHandler<(i64, String, bool, bool)>,
+    on_reset_password: EventHandler<(i64, String)>,
+    on_unlock: EventHandler<i64>,
     roles: Vec<AdminRoleRecord>,
     grants_editor: Option<(i64, Vec<i64>, Vec<String>)>,
     on_open_grants: EventHandler<i64>,
@@ -3597,6 +3905,10 @@ fn AdminsPage(
     on_close_grants: EventHandler<()>,
 ) -> Element {
     let mut create_open = use_signal(|| false);
+    let mut edit_for = use_signal(|| None::<core::AdminUser>);
+    let mut edit_display = use_signal(String::new);
+    let mut reset_for = use_signal(|| None::<core::AdminUser>);
+    let mut reset_password = use_signal(String::new);
     let mut grant_role_ids = use_signal(std::collections::BTreeSet::<i64>::new);
     let mut grant_permissions = use_signal(std::collections::BTreeSet::<String>::new);
     let mut new_username = use_signal(String::new);
@@ -3678,11 +3990,26 @@ fn AdminsPage(
                 // The database guard refuses self-changes anyway ("cannot
                 // disable yourself"); showing dead buttons would be worse
                 // than saying why the row has none.
+                let for_self = user.clone();
                 rsx! {
-                    span { class: "pill neutral", "This is you" }
+                    div { class: "card-actions",
+                        button {
+                            class: "btn ghost sm",
+                            disabled: busy.is_some(),
+                            onclick: move |_| {
+                                edit_display.set(for_self.display_name.clone());
+                                edit_for.set(Some(for_self.clone()));
+                            },
+                            "Sửa tên…"
+                        }
+                        span { class: "pill neutral", "This is you" }
+                    }
                 }
             } else {
                 let for_deactivate = user.clone();
+                let for_unlock = user.clone();
+                let for_edit = user.clone();
+                let for_reset = user.clone();
                 let for_activate = user.clone();
                 let for_super = user.clone();
                 let value = grants_editor_ref.clone();
@@ -3701,6 +4028,32 @@ fn AdminsPage(
                                 on_open_grants.call(for_grants.id);
                             },
                             "Grants…"
+                        }
+                        button {
+                            class: "btn ghost sm",
+                            disabled: busy.is_some(),
+                            onclick: move |_| {
+                                edit_display.set(for_edit.display_name.clone());
+                                edit_for.set(Some(for_edit.clone()));
+                            },
+                            "Sửa tên…"
+                        }
+                        button {
+                            class: "btn ghost sm",
+                            disabled: busy.is_some(),
+                            onclick: move |_| {
+                                reset_password.set(String::new());
+                                reset_for.set(Some(for_reset.clone()));
+                            },
+                            "Đặt mật khẩu…"
+                        }
+                        if user.failed_attempts > 0 || user.locked_until.is_some() {
+                            button {
+                                class: "btn ghost sm",
+                                disabled: busy.is_some(),
+                                onclick: move |_| on_unlock.call(for_unlock.id),
+                                "Mở khoá"
+                            }
                         }
                         if user.is_active {
                             button {
@@ -3721,6 +4074,7 @@ fn AdminsPage(
                                 onclick: move |_| {
                                     on_set_active.call((
                                         for_activate.id,
+                                        for_activate.display_name.clone(),
                                         true,
                                         for_activate.is_superadmin,
                                     ));
@@ -3959,6 +4313,77 @@ fn AdminsPage(
         }
 
 
+        if edit_for().is_some() {
+            Dialog {
+                title: "Sửa tên hiển thị".to_string(),
+                detail: Some("Thay đổi được áp dụng ngay và thu hồi phiên của tài khoản này.".into()),
+                on_close: move |_| edit_for.set(None),
+                children: rsx! {
+                    Field {
+                        label: "Tên hiển thị".to_string(),
+                        TextInput {
+                            value: "{edit_display}",
+                            aria_label: Some("Display name".into()),
+                            oninput: move |value| edit_display.set(value),
+                        }
+                    }
+                },
+                footer: Some(rsx! {
+                    button { class: "btn", r#type: "button", onclick: move |_| edit_for.set(None), "Cancel" }
+                    button {
+                        class: "btn primary",
+                        disabled: busy.is_some(),
+                        onclick: move |_| {
+                            if let Some(user) = edit_for() {
+                                on_edit_display.call((
+                                    user.id,
+                                    edit_display(),
+                                    user.is_active,
+                                    user.is_superadmin,
+                                ));
+                            }
+                            edit_for.set(None);
+                        },
+                        "Lưu"
+                    }
+                }),
+            }
+        }
+
+        if reset_for().is_some() {
+            Dialog {
+                title: "Đặt mật khẩu mới".to_string(),
+                detail: Some("Mọi phiên của tài khoản này sẽ bị thu hồi ngay.".into()),
+                on_close: move |_| reset_for.set(None),
+                children: rsx! {
+                    Field {
+                        label: "Mật khẩu mới (tối thiểu 8 ký tự)".to_string(),
+                        TextInput {
+                            value: "{reset_password}",
+                            password: true,
+                            aria_label: Some("New password".into()),
+                            oninput: move |value| reset_password.set(value),
+                        }
+                    }
+                },
+                footer: Some(rsx! {
+                    button { class: "btn", r#type: "button", onclick: move |_| reset_for.set(None), "Cancel" }
+                    button {
+                        class: "btn primary",
+                        disabled: busy.is_some(),
+                        onclick: move |_| {
+                            if let Some(user) = reset_for() {
+                                on_reset_password.call((user.id, reset_password()));
+                            }
+                            reset_for.set(None);
+                        },
+                        "Đặt lại"
+                    }
+                }),
+            }
+        }
+
+
         ConfirmDialog {
             open: confirm_open,
             title: confirm_title,
@@ -3970,15 +4395,24 @@ fn AdminsPage(
                 let which = pending();
                 pending.set(None);
                 match which {
-                    Some(AdminConfirm::Deactivate { user }) => {
-                        on_set_active.call((user.id, false, user.is_superadmin))
-                    }
-                    Some(AdminConfirm::RevokeSuper { user }) => {
-                        on_set_super.call((user.id, false, user.is_active))
-                    }
-                    Some(AdminConfirm::GrantSuper { user }) => {
-                        on_set_super.call((user.id, true, user.is_active))
-                    }
+                    Some(AdminConfirm::Deactivate { user }) => on_set_active.call((
+                        user.id,
+                        user.display_name.clone(),
+                        false,
+                        user.is_superadmin,
+                    )),
+                    Some(AdminConfirm::RevokeSuper { user }) => on_set_super.call((
+                        user.id,
+                        user.display_name.clone(),
+                        false,
+                        user.is_active,
+                    )),
+                    Some(AdminConfirm::GrantSuper { user }) => on_set_super.call((
+                        user.id,
+                        user.display_name.clone(),
+                        true,
+                        user.is_active,
+                    )),
                     None => {}
                 }
             },
@@ -4102,6 +4536,8 @@ fn MembersPage(
     can_manage: bool,
     projects: Vec<core::ProjectLite>,
     members: Vec<core::Membership>,
+    user_projects: Vec<core::UserProject>,
+    user_projects_loaded: bool,
     pick_users: Vec<core::AppUserLite>,
     pick_roles: Vec<core::AppRoleLite>,
     selected: Option<i64>,
@@ -4110,6 +4546,7 @@ fn MembersPage(
     pickers_loaded: bool,
     busy: Option<&'static str>,
     on_select: EventHandler<i64>,
+    on_select_user: EventHandler<i64>,
     on_assign: EventHandler<(i64, i64, i64)>,
     on_remove: EventHandler<(i64, i64)>,
     on_reload: EventHandler<()>,
@@ -4119,6 +4556,8 @@ fn MembersPage(
     let mut assign_role = use_signal(|| None::<i64>);
     let mut assign_error = use_signal(|| None::<String>);
     let mut pending_remove = use_signal(|| None::<MemberRemove>);
+    let mut member_tab = use_signal(|| 0u8);
+    let mut user_select = use_signal(|| None::<i64>);
 
     if !can_manage {
         return rsx! {
@@ -4226,6 +4665,43 @@ fn MembersPage(
             ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
         }
 
+        div { class: "tabs",
+            button { class: "tab", onclick: move |_| member_tab.set(0), "Theo dự án" }
+            button { class: "tab", onclick: move |_| member_tab.set(1), "Theo người dùng" }
+        }
+        if member_tab() == 1 {
+            Card {
+                title: "Dự án của người dùng".to_string(),
+                flush: true,
+                div { class: "inline-form",
+                    select {
+                        class: "inp",
+                        "aria-label": "User",
+                        value: user_select().map(|id| id.to_string()).unwrap_or_default(),
+                        onchange: move |event| {
+                            if let Ok(id) = event.value().parse::<i64>() {
+                                user_select.set(Some(id));
+                                on_select_user.call(id);
+                            }
+                        },
+                        option { value: "", "Chọn người dùng…" }
+                        for user in pick_users.iter() {
+                            option { value: "{user.id}", "{user.username} — {user.display_name}" }
+                        }
+                    }
+                }
+                if !user_projects_loaded {
+                    Skeleton { rows: 3 }
+                } else if user_projects.is_empty() {
+                    p { class: "muted", "Người này chưa ở dự án nào." }
+                } else {
+                    Table {
+                        columns: vec!["Dự án".to_string(), "Tên".to_string(), "Vai trò".to_string()],
+                        rows: user_projects.iter().map(|project| Row::new(project.project_id.to_string(), vec![Cell::mono(&project.code), Cell::text(&project.name), Cell::text(&project.role_name)])).collect(),
+                    }
+                }
+            }
+        } else {
         Card {
             title: "Project".to_string(),
             hint: Some("Roles are per project: the same person can be an Operator here and a viewer elsewhere.".into()),
@@ -4260,6 +4736,8 @@ fn MembersPage(
                     }
                 }
             }
+        }
+
         }
 
         Card {
@@ -5552,6 +6030,8 @@ fn MyAccountPage(
     username: String,
     role_label: String,
     expires_at: chrono::DateTime<Utc>,
+    display_name: Option<String>,
+    last_login: Option<chrono::DateTime<Utc>>,
     perms: BTreeSet<String>,
     busy: Option<&'static str>,
     on_change_password: EventHandler<(String, String)>,
@@ -5561,6 +6041,20 @@ fn MyAccountPage(
     let mut next = use_signal(String::new);
     let mut confirm_pw = use_signal(String::new);
     let mut change_error = use_signal(|| None::<String>);
+    let display_text = display_name.clone().unwrap_or_else(|| username.clone());
+    let last_login_text = last_login.map(fmt_utc).unwrap_or_else(|| "—".to_string());
+    let perm_groups: Vec<(String, String)> = panel_perm_groups()
+        .into_iter()
+        .map(|(group, keys)| {
+            let labels = keys
+                .iter()
+                .filter(|key| perms.contains(**key))
+                .map(|key| panel_permission_label(key))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (group.to_string(), labels)
+        })
+        .collect();
 
     let submit_change = move |_| {
         change_error.set(None);
@@ -5601,6 +6095,10 @@ fn MyAccountPage(
                     dd { "{role_label}" }
                     dt { "Session expires" }
                     dd { "{fmt_utc(expires_at)}" }
+                    dt { "Tên hiển thị" }
+                    dd { "{display_text}" }
+                    dt { "Đăng nhập gần nhất" }
+                    dd { "{last_login_text}" }
                 }
             }
 
@@ -5613,9 +6111,12 @@ fn MyAccountPage(
                         detail: Some("This account holds no manager permissions; screens will show refusals until a SuperAdmin grants some.".into()),
                     }
                 } else {
-                    div { style: "display:flex; flex-wrap:wrap; gap:8px;",
-                        for perm in perms.iter() {
-                            span { class: "pill neutral", key: "{perm}", "{perm}" }
+                    div { class: "perm-items",
+                        for group in perm_groups.iter() {
+                            div { class: "perm-group-line", key: "{group.0}",
+                                strong { "{group.0}: " }
+                                span { class: "muted small", "{group.1}" }
+                            }
                         }
                     }
                 }
@@ -5701,6 +6202,31 @@ fn MyAccountPage(
     }
 }
 
+fn panel_permission_group(key: &str) -> &'static str {
+    match key.split('.').next().unwrap_or_default() {
+        "dashboard" => "Tổng quan",
+        "servers" => "Máy chủ",
+        "members" | "roles" | "users" | "admins" | "sessions" => "Quản trị",
+        "audit" => "Nhật ký",
+        "backup" => "Sao lưu",
+        "settings" => "Cấu hình",
+        _ => "Khác",
+    }
+}
+
+fn panel_perm_groups() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    for key in access::ALL_PERMISSIONS.iter() {
+        let group = panel_permission_group(key);
+        if let Some(entry) = groups.iter_mut().find(|entry| entry.0 == group) {
+            entry.1.push(key);
+        } else {
+            groups.push((group, vec![key]));
+        }
+    }
+    groups
+}
+
 fn panel_permission_label(key: &str) -> &'static str {
     match key {
         "servers.view" => "Xem máy chủ",
@@ -5708,6 +6234,7 @@ fn panel_permission_label(key: &str) -> &'static str {
         "admins.manage" => "Quản lý tài khoản quản trị",
         "roles.manage" => "Quản lý vai trò dự án",
         "members.manage" => "Quản lý thành viên dự án",
+        "users.manage" => "Quản lý tài khoản app (operator)",
         "settings.view" => "Xem cấu hình",
         "settings.update" => "Sửa cấu hình",
         "backup.manage" => "Sao lưu và khôi phục",

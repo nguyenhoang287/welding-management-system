@@ -750,7 +750,7 @@ impl PgAdminStore {
                 })
                 .collect();
             let rows = sqlx_core::query::query(
-                "SELECT COALESCE(entity_id, actor_name, '?') AS who, action
+                "SELECT COALESCE(entity_id, actor_name, '?') AS who, action, created_at
                  FROM admin_audit_log WHERE action LIKE 'sign-in-failed:%'
                  ORDER BY created_at DESC LIMIT $1",
             )
@@ -766,6 +766,7 @@ impl PgAdminStore {
                         .get::<String, _>("action")
                         .trim_start_matches("sign-in-failed:")
                         .to_string(),
+                    at: row.get("created_at"),
                 })
                 .collect();
             Ok::<_, Error>(())
@@ -1045,6 +1046,7 @@ impl PgAdminStore {
         &self,
         actor: &Session,
         target_id: i64,
+        display_name: &str,
         is_active: bool,
         is_superadmin: bool,
     ) -> Result<()> {
@@ -1080,13 +1082,12 @@ impl PgAdminStore {
                 .bind(ADMIN_UPDATE_ADVISORY_KEY)
                 .fetch_one(&mut *tx)
                 .await?;
-            let actor_is_active: bool = sqlx_core::query::query(
-                "SELECT is_active FROM admin_user WHERE id = $1",
-            )
-            .bind(actor.user_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get(0)?;
+            let actor_is_active: bool =
+                sqlx_core::query::query("SELECT is_active FROM admin_user WHERE id = $1")
+                    .bind(actor.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .try_get(0)?;
             if !actor_is_active {
                 return Err(Error::Message(
                     "The actor account is no longer active.".into(),
@@ -1099,9 +1100,10 @@ impl PgAdminStore {
                 ));
             }
             sqlx_core::query::query(
-                "UPDATE admin_user SET is_active = $1, is_superadmin = $2, updated_at = $3, updated_by = $4
-                 WHERE id = $5",
+                "UPDATE admin_user SET display_name = $1, is_active = $2, is_superadmin = $3,
+                 updated_at = $4, updated_by = $5 WHERE id = $6",
             )
+            .bind(display_name)
             .bind(is_active)
             .bind(is_superadmin)
             .bind(Utc::now())
@@ -1132,7 +1134,95 @@ impl PgAdminStore {
                 &actor.username,
                 "admin.update",
                 Some(&target.username),
-                Some(&format!("active={is_active},superadmin={is_superadmin}")),
+                Some(&format!(
+                    "displayName={display_name},active={is_active},superadmin={is_superadmin}"
+                )),
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    pub(crate) fn reset_admin_password(
+        &self,
+        actor: &Session,
+        target_id: i64,
+        hash: &str,
+    ) -> Result<()> {
+        self.ensure_permission(actor, access::ADMINS_MANAGE)?;
+        let target = self
+            .find_user(target_id)?
+            .ok_or_else(|| Error::Message("Admin not found.".into()))?;
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            let mut tx = connection.begin().await?;
+            let actor_is_active: bool =
+                sqlx_core::query::query("SELECT is_active FROM admin_user WHERE id = $1")
+                    .bind(actor.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?
+                    .try_get(0)?;
+            if !actor_is_active {
+                return Err(Error::Message(
+                    "The actor account is no longer active.".into(),
+                ));
+            }
+            sqlx_core::query::query(
+                "UPDATE admin_user SET password_hash = $1, failed_attempts = 0,
+                 locked_until = NULL, updated_at = $2, updated_by = $3 WHERE id = $4",
+            )
+            .bind(hash)
+            .bind(Utc::now())
+            .bind(actor.user_id)
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx_core::query::query(
+                "UPDATE admin_session SET revoked_at = $1, revoked_reason = 'PasswordChanged'
+                 WHERE user_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(Utc::now())
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+            write_audit(
+                &mut *tx,
+                Some(actor.user_id),
+                &actor.username,
+                "admin.reset-password",
+                Some(&target.username),
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    pub(crate) fn unlock_admin(&self, actor: &Session, target_id: i64) -> Result<()> {
+        self.ensure_permission(actor, access::ADMINS_MANAGE)?;
+        let target = self
+            .find_user(target_id)?
+            .ok_or_else(|| Error::Message("Admin not found.".into()))?;
+        let mut connection = self.lock();
+        self.ensure_connected(&mut connection)?;
+        self.block_on(async {
+            let mut tx = connection.begin().await?;
+            sqlx_core::query::query(
+                "UPDATE admin_user SET failed_attempts = 0, locked_until = NULL WHERE id = $1",
+            )
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+            write_audit(
+                &mut *tx,
+                Some(actor.user_id),
+                &actor.username,
+                "admin.unlock",
+                Some(&target.username),
+                None,
             )
             .await?;
             tx.commit().await?;
@@ -2081,10 +2171,11 @@ mod tests {
         assert_eq!(admins.len(), 2);
         assert!(admins.iter().all(|user| user.password_hash.is_empty()));
         assert!(
-            db.update_admin(&session, session.user_id, false, false)
+            db.update_admin(&session, session.user_id, "B", false, false)
                 .is_err()
         );
-        db.update_admin(&session, helper, false, false).unwrap();
+        db.update_admin(&session, helper, "B", false, false)
+            .unwrap();
         let helper_row = db.find_user(helper).unwrap().unwrap();
         assert!(!helper_row.is_active);
         assert!(
@@ -2176,7 +2267,8 @@ mod tests {
             db.permissions(&session_revoked).is_ok(),
             "the fresh helper session verifies live (its catalogue set is empty - non-superadmin)"
         );
-        db.update_admin(&session, revoked_id, false, false).unwrap();
+        db.update_admin(&session, revoked_id, "B", false, false)
+            .unwrap();
         assert!(
             db.permissions(&session_revoked).is_err(),
             "revoked session loses permissions"
@@ -2225,7 +2317,8 @@ mod tests {
                 .unwrap()
                 .contains(access::ADMINS_MANAGE)
         );
-        db.update_admin(&session, demoted_id, true, false).unwrap();
+        db.update_admin(&session, demoted_id, "B", true, false)
+            .unwrap();
         let error = db
             .permissions(&demoted.session)
             .expect_err("a demoted admin's stale struct must lose the catalogue");
@@ -2382,9 +2475,10 @@ mod tests {
             let mut sa = db_a.clone();
             let mut sb = db_b.clone();
             std::thread::scope(|scope| {
-                let first = scope.spawn(move || sa.update_admin(winner_ref, helper1, false, false));
+                let first =
+                    scope.spawn(move || sa.update_admin(winner_ref, helper1, "B", false, false));
                 let second =
-                    scope.spawn(move || sb.update_admin(helper_ref, winner_id, false, false));
+                    scope.spawn(move || sb.update_admin(helper_ref, winner_id, "B", false, false));
                 (first.join().unwrap(), second.join().unwrap())
             })
         };

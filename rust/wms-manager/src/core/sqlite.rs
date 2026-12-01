@@ -497,6 +497,7 @@ pub(crate) fn update_admin(
     connection: &Mutex<Connection>,
     actor: &Session,
     target_id: i64,
+    display_name: &str,
     is_active: bool,
     is_superadmin: bool,
 ) -> Result<()> {
@@ -561,9 +562,10 @@ pub(crate) fn update_admin(
         ));
     }
     transaction.execute(
-        "UPDATE admin_user SET is_active = ?1, is_superadmin = ?2, updated_at = ?3, updated_by = ?4
-         WHERE id = ?5",
+        "UPDATE admin_user SET display_name = ?1, is_active = ?2, is_superadmin = ?3,
+         updated_at = ?4, updated_by = ?5 WHERE id = ?6",
         params![
+            display_name,
             is_active,
             is_superadmin,
             Utc::now().to_rfc3339(),
@@ -590,7 +592,82 @@ pub(crate) fn update_admin(
         &actor.username,
         "admin.update",
         Some(&target.username),
-        Some(&format!("active={is_active},superadmin={is_superadmin}")),
+        Some(&format!(
+            "displayName={display_name},active={is_active},superadmin={is_superadmin}"
+        )),
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn reset_admin_password(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    target_id: i64,
+    hash: &str,
+) -> Result<()> {
+    ensure_permission(connection, actor, access::ADMINS_MANAGE)?;
+    let target = find_user(connection, target_id)?
+        .ok_or_else(|| Error::Message("Admin not found.".into()))?;
+    let mut guard = lock(connection);
+    let transaction = guard.transaction()?;
+    transaction.execute(
+        "UPDATE admin_state SET value = value WHERE key = ?1",
+        [MIGRATION_LOCK_KEY],
+    )?;
+    let actor_is_active: bool = transaction.query_row(
+        "SELECT is_active = 1 FROM admin_user WHERE id = ?1",
+        [actor.user_id],
+        |row| row.get(0),
+    )?;
+    if !actor_is_active {
+        return Err(Error::Message(
+            "The actor account is no longer active.".into(),
+        ));
+    }
+    transaction.execute(
+        "UPDATE admin_user SET password_hash = ?1, failed_attempts = 0,
+         locked_until = NULL, updated_at = ?2, updated_by = ?3 WHERE id = ?4",
+        params![hash, Utc::now().to_rfc3339(), actor.user_id, target_id],
+    )?;
+    transaction.execute(
+        "UPDATE admin_session SET revoked_at = ?1, revoked_reason = 'PasswordChanged'
+         WHERE user_id = ?2 AND revoked_at IS NULL",
+        params![Utc::now().to_rfc3339(), target_id],
+    )?;
+    write_audit_tx(
+        &transaction,
+        Some(actor.user_id),
+        &actor.username,
+        "admin.reset-password",
+        Some(&target.username),
+        None,
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn unlock_admin(
+    connection: &Mutex<Connection>,
+    actor: &Session,
+    target_id: i64,
+) -> Result<()> {
+    ensure_permission(connection, actor, access::ADMINS_MANAGE)?;
+    let target = find_user(connection, target_id)?
+        .ok_or_else(|| Error::Message("Admin not found.".into()))?;
+    let mut guard = lock(connection);
+    let transaction = guard.transaction()?;
+    transaction.execute(
+        "UPDATE admin_user SET failed_attempts = 0, locked_until = NULL WHERE id = ?1",
+        params![target_id],
+    )?;
+    write_audit_tx(
+        &transaction,
+        Some(actor.user_id),
+        &actor.username,
+        "admin.unlock",
+        Some(&target.username),
+        None,
     )?;
     transaction.commit()?;
     Ok(())
@@ -1579,7 +1656,7 @@ pub(crate) fn stats(
         .unwrap_or_default();
     result.failed_sign_ins = guard
         .prepare(
-            "SELECT COALESCE(entity_id, actor_name, '?'), action FROM admin_audit_log
+            "SELECT COALESCE(entity_id, actor_name, '?'), action, created_at FROM admin_audit_log
              WHERE action LIKE 'sign-in-failed:%' ORDER BY created_at DESC LIMIT ?1",
         )
         .and_then(|mut statement| {
@@ -1589,6 +1666,13 @@ pub(crate) fn stats(
                     Ok(FailedSignIn {
                         who: row.get(0)?,
                         reason: action.trim_start_matches("sign-in-failed:").to_string(),
+                        at: parse_time(&row.get::<_, String>(2)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                2,
+                                rusqlite::types::Type::Text,
+                                Box::new(std::io::Error::other(error.to_string())),
+                            )
+                        })?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -1796,8 +1880,14 @@ mod tests {
             .into_iter()
             .find(|user| user.username == "Admin")
             .unwrap();
-        assert!(db.update_admin(&session, target.id, false, false).is_err());
-        assert!(db.update_admin(&session, target.id, true, false).is_err());
+        assert!(
+            db.update_admin(&session, target.id, "B", false, false)
+                .is_err()
+        );
+        assert!(
+            db.update_admin(&session, target.id, "B", true, false)
+                .is_err()
+        );
         db.create_admin(&session, "Helper", "Matkhau1@", "Helper", true)
             .unwrap();
         let session = sign_in(&mut db, "Helper");
@@ -1812,7 +1902,7 @@ mod tests {
                 .unwrap(),
             2
         );
-        let result = db.update_admin(&session, admin.id, false, false);
+        let result = db.update_admin(&session, admin.id, "B", false, false);
         assert!(result.is_ok(), "{result:?}");
     }
 
@@ -1842,7 +1932,8 @@ mod tests {
             .find(|user| user.username == "Helper")
             .unwrap()
             .id;
-        db.update_admin(&session, helper_id, false, false).unwrap();
+        db.update_admin(&session, helper_id, "B", false, false)
+            .unwrap();
         let error = db
             .write_audit(&helper_session, "smuggled", None, None)
             .expect_err("a revoked session must not write audit lines");
@@ -1876,7 +1967,8 @@ mod tests {
                 .unwrap()
                 .contains(access::ADMINS_MANAGE)
         );
-        db.update_admin(&session, demoted, true, false).unwrap();
+        db.update_admin(&session, demoted, "B", true, false)
+            .unwrap();
         assert!(db.permissions(&demoted_session).is_err());
 
         // Duplicate username (COLLATE NOCASE UNIQUE) is a clear message.
@@ -2015,6 +2107,95 @@ mod tests {
             .admin_audit_page(&actor, Some(actor.user_id), None, 1, 50)
             .unwrap();
         assert!(scoped.total >= 6, "sign-in and writes share the trail");
+    }
+    #[test]
+    fn admin_reset_unlock_and_display_edit_are_audited_and_revoke_sessions() {
+        let directory = tempdir().unwrap();
+        let mut db = AdminDb::open(&directory.path().join(ADMIN_DB_FILE)).unwrap();
+        db.migrate().unwrap();
+        db.create_first_superadmin("Admin", "Matkhau1@", "Admin")
+            .unwrap();
+        let actor = sign_in(&mut db, "Admin");
+        db.create_admin(&actor, "Helper", "Matkhau1@", "Helper", false)
+            .unwrap();
+        let helper = db
+            .list_admins(&actor)
+            .unwrap()
+            .into_iter()
+            .find(|user| user.username == "Helper")
+            .unwrap();
+        let _helper_session = sign_in(&mut db, "Helper");
+
+        db.reset_admin_password(&actor, helper.id, "strongpass")
+            .unwrap();
+        let hash: String = db
+            .connection()
+            .query_row(
+                "SELECT password_hash FROM admin_user WHERE id = ?1",
+                [helper.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(hash.starts_with(&format!("pbkdf2$sha256${PASSWORD_ITERATIONS}$")));
+        assert!(verify_password("strongpass", &hash));
+        let revoked: i64 = db
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM admin_session WHERE user_id = ?1 AND revoked_reason = 'PasswordChanged'",
+                [helper.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(revoked >= 1, "a reset must sign every helper device out");
+
+        db.update_admin(&actor, helper.id, "New Name", true, false)
+            .unwrap();
+        assert_eq!(
+            db.find_user(helper.id).unwrap().unwrap().display_name,
+            "New Name"
+        );
+
+        db.connection()
+            .execute(
+                "UPDATE admin_user SET failed_attempts = 3, locked_until = ?1 WHERE id = ?2",
+                rusqlite::params![Utc::now().to_rfc3339(), helper.id],
+            )
+            .unwrap();
+        db.unlock_admin(&actor, helper.id).unwrap();
+        let attempts: i32 = db
+            .connection()
+            .query_row(
+                "SELECT failed_attempts FROM admin_user WHERE id = ?1",
+                [helper.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 0);
+        let locked: Option<String> = db
+            .connection()
+            .query_row(
+                "SELECT locked_until FROM admin_user WHERE id = ?1",
+                [helper.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(locked.is_none());
+
+        let actions: Vec<String> = db
+            .connection()
+            .prepare("SELECT action FROM admin_audit_log ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(actions.iter().any(|action| action == "admin.update"));
+        assert!(
+            actions
+                .iter()
+                .any(|action| action == "admin.reset-password")
+        );
+        assert!(actions.iter().any(|action| action == "admin.unlock"));
     }
 }
 

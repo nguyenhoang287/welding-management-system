@@ -311,6 +311,25 @@ impl ManagerService {
         Ok(format!("Stopped server PID {pid}."))
     }
 
+    /// Start/stop the configured PostgreSQL Windows service. The permission
+    /// check and the audit fact live here, not in the button: the CLI goes
+    /// through the same rule in main.rs.
+    pub fn control_postgres(
+        &self,
+        command: core::ServiceCommand,
+    ) -> Result<core::ServiceControlResult> {
+        self.db
+            .ensure_permission(&self.session, wms_core::manager::access::SERVERS_CONTROL)?;
+        let name = &self.config.postgres.service_name;
+        let result = platform::service_command_with(name, command)?;
+        self.db.write_audit(
+            &self.session,
+            "service.control",
+            Some(name),
+            Some(&result.message),
+        )?;
+        Ok(result)
+    }
     pub fn status(&self) -> core::StatusOutput {
         let state = self.db.process_state().ok().flatten();
         let observation = core::process_observation(state.as_ref(), &self.config);
