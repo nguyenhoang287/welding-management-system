@@ -1217,7 +1217,18 @@ pub fn App() -> Element {
         // file is normalized back to it). The service uses it to resolve a
         // relative log path; configs validate log paths as absolute anyway.
         let data_dir = context_data_dir(context_path().as_deref());
-        let manager = ManagerService::new(db, data_dir, session);
+        let manager = match ManagerService::new(db, data_dir, session) {
+            Ok(manager) => manager,
+            Err(error) => {
+                // A corrupt/unreachable admin config must be shown, not replaced
+                // by defaults: saving one field on a defaulted form would erase
+                // the real executable/log paths on disk.
+                auth_error.set(Some(format!(
+                    "Could not read the manager configuration: {error}"
+                )));
+                return;
+            }
+        };
         service.set(Some(manager.clone()));
         auth_error.set(None);
         route.set(Route::Dashboard);

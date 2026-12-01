@@ -78,6 +78,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
 
+    // The idempotency ledger keeps a completed answer for 24 hours (contract
+    // §1.7). Prune it on a timer; without this the table only ever grows.
+    wms_server::idempotency::spawn_prune_task(pool.clone());
+
     let state = AppState::new(pool, config);
     let app = routes::router(state);
 

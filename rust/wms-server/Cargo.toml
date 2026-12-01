@@ -36,6 +36,11 @@ pbkdf2 = { version = "0.12", features = ["simple"] }
 rand = "0.9"
 subtle = "2"
 url = "2"
+# The permission middleware reads the project code from the RAW request path,
+# while axum's Path extractor hands the handler a percent-decoded one. Decoding
+# here too keeps the two halves looking at the same project when a code contains
+# a character the client must escape (space, %, non-ASCII).
+percent-encoding = "2"
 
 [dev-dependencies]
 tokio.workspace = true

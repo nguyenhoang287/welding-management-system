@@ -73,6 +73,23 @@ pub fn verify_password(password: &str, stored: &str) -> bool {
     actual.ct_eq(&expected).into()
 }
 
+/// PBKDF2 at the production cost is ~100-300 ms of CPU. Running it inline on an
+/// async worker blocks that worker for the whole time, so a handful of concurrent
+/// sign-ins can starve the runtime — a cheap denial of service. These two helpers
+/// move the same work onto the blocking pool; the pure functions stay synchronous
+/// for tests and for callers that already own a blocking thread.
+pub async fn verify_password_async(password: String, stored: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored))
+        .await
+        .unwrap_or(false)
+}
+
+pub async fn hash_password_async(password: String, iterations: u32) -> String {
+    tokio::task::spawn_blocking(move || hash_password(&password, iterations))
+        .await
+        .unwrap_or_default()
+}
+
 /// The iteration count recorded inside a stored hash, or `None` when unreadable. The
 /// account service compares it with [`DEFAULT_ITERATIONS`] to decide whether to
 /// re-hash after a successful sign-in.

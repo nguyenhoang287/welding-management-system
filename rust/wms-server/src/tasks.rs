@@ -169,18 +169,11 @@ pub async fn list(
          AND ($3::date IS NULL OR (due_date IS NOT NULL AND due_date >= $3))
          AND ($4::date IS NULL OR (due_date IS NOT NULL AND due_date <= $4))
          AND ($5::text IS NULL OR LOWER(TRIM(priority)) = LOWER(TRIM($5)))";
-    let total: i64 = crate::db::query(&format!("SELECT COUNT(*) FROM task WHERE {where_clause}"))
-        .bind(user.org_id)
-        .bind(status)
-        .bind(due_from)
-        .bind(due_to)
-        .bind(priority)
-        .fetch_one(&state.pool)
-        .await?
-        .get(0);
-
+    // The window count rides on the page rows, so the common case is ONE
+    // statement instead of COUNT + SELECT. Only a page past the last row has no
+    // row to read the total from, and that rare case falls back to COUNT.
     let rows = crate::db::query(&format!(
-        "SELECT {COLUMNS} FROM task WHERE {where_clause}
+        "SELECT {COLUMNS}, COUNT(*) OVER () AS total FROM task WHERE {where_clause}
          ORDER BY (status = 'Done'), due_date NULLS LAST, id
          LIMIT NULLIF($6, 0) OFFSET $7"
     ))
@@ -193,6 +186,19 @@ pub async fn list(
     .bind(i64::from(page - 1) * i64::from(page_size))
     .fetch_all(&state.pool)
     .await?;
+    let total = match rows.first() {
+        Some(row) => row.get::<i64, _>("total"),
+        None => {
+            crate::db::query_scalar(&format!("SELECT COUNT(*) FROM task WHERE {where_clause}"))
+                .bind(user.org_id)
+                .bind(status)
+                .bind(due_from)
+                .bind(due_to)
+                .bind(priority)
+                .fetch_one(&state.pool)
+                .await?
+        }
+    };
     let items = rows.into_iter().map(|row| to_dto(&map_row(row))).collect();
     Ok(Json(PagedBody::new(items, total, page, page_size)))
 }

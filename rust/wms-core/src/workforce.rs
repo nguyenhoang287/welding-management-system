@@ -246,10 +246,13 @@ pub fn sanitize_file_base(name: &str) -> String {
 /// input with its current Unix milliseconds; that clock belongs at this server
 /// edge, not in the pure domain rule.
 pub fn sanitize_file_base_with_fallback(name: &str, fallback: &str) -> String {
-    let raw = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".pdf") {
-        &name[..name.len() - 4]
-    } else {
-        name
+    // Byte slicing is only safe on a char boundary. A Vietnamese name such as
+    // "Nguyễn Văn A" has a multi-byte character exactly where the suffix check
+    // lands, and `name[len - 4..]` panicked the whole request. `get` makes a
+    // non-boundary simply "no .pdf suffix".
+    let raw = match name.len().checked_sub(4).and_then(|cut| name.get(cut..)) {
+        Some(tail) if tail.eq_ignore_ascii_case(".pdf") => &name[..name.len() - 4],
+        _ => name,
     };
     let mut folded = String::new();
     let mut in_unsafe_run = false;
@@ -263,7 +266,10 @@ pub fn sanitize_file_base_with_fallback(name: &str, fallback: &str) -> String {
         }
     }
     let folded = folded.trim_matches('-');
-    if folded.is_empty() {
+    // "." and ".." survive the safe-character run untouched, but a relative
+    // path made only of dots is exactly what a later `base.join(rel_path)`
+    // must never receive. It is not a name; use the caller's fallback.
+    if folded.is_empty() || folded.chars().all(|ch| ch == '.') {
         fallback.to_string()
     } else if folded == raw {
         folded.to_string()
@@ -432,6 +438,19 @@ mod tests {
             sanitize_file_base_with_fallback("///", "cert-123"),
             "cert-123"
         );
+        // Dot-only names are the one relative path the safe-character set kept.
+        assert_eq!(
+            sanitize_file_base_with_fallback("..", "cert-123"),
+            "cert-123"
+        );
+        assert_eq!(
+            sanitize_file_base_with_fallback(".", "cert-123"),
+            "cert-123"
+        );
+        assert_eq!(
+            sanitize_file_base_with_fallback("...", "cert-123"),
+            "cert-123"
+        );
         assert_eq!(
             sanitize_file_base("../../secret.pdf"),
             "..-..-secret-7cc50a"
@@ -440,5 +459,22 @@ mod tests {
         assert!(!sanitize_file_base("ABC/1").contains('/'));
         assert_eq!(photo_base_for(12, Some(" 001234 ")), "001234");
         assert_eq!(photo_base_for(12, None), "W-12");
+    }
+
+    #[test]
+    fn a_multibyte_name_is_folded_not_panicked() {
+        // The four-character suffix check used to slice by BYTE. The cut landed
+        // inside 'ă' for this very ordinary Vietnamese name.
+        let folded = sanitize_file_base("Nguyễn Văn A");
+        assert!(folded.starts_with("Nguy-n-V-n-A-"), "{folded}");
+        assert!(folded.is_ascii(), "{folded}");
+        let other = sanitize_file_base("Chứng chỉ A");
+        assert!(other.starts_with("Ch-ng-ch-A-"), "{other}");
+        // A real .pdf suffix on a multibyte name still strips cleanly, so the
+        // digest is taken over the same base as the suffix-free call.
+        assert_eq!(
+            sanitize_file_base("Nguyễn Văn A.pdf"),
+            sanitize_file_base("Nguyễn Văn A")
+        );
     }
 }

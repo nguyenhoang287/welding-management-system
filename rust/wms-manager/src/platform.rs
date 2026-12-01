@@ -15,7 +15,7 @@ use windows::Win32::System::Services::SC_HANDLE;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
 };
 use windows_core::{PCWSTR, PWSTR};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -88,8 +88,13 @@ pub fn read_credential(target: &str) -> Result<Vec<u8>> {
         )
         .to_vec()
     };
+    // CredReadW returns ONE allocation: the CREDENTIALW header followed by the
+    // blob it points at. CredFree must receive the pointer CredReadW produced.
+    // Passing the interior CredentialBlob pointer frees an address the heap
+    // manager never handed out — heap corruption that shows up as a random
+    // STATUS_HEAP_CORRUPTION later, long after the login that caused it.
     unsafe {
-        windows::Win32::Security::Credentials::CredFree((*credential).CredentialBlob.cast());
+        windows::Win32::Security::Credentials::CredFree(credential.cast());
     }
     Ok(bytes)
 }
@@ -358,9 +363,21 @@ fn launch_hidden_with_limits(
         )
     }
     .map_err(|error| Error::Message(format!("CreateProcessW failed: {error}")))?;
-    unsafe {
-        AssignProcessToJobObject(job.0, process.hProcess)
-            .map_err(|error| Error::Message(format!("AssignProcessToJobObject failed: {error}")))?;
+    if let Err(error) = unsafe { AssignProcessToJobObject(job.0, process.hProcess) } {
+        // The child was created but is NOT in the job yet, so dropping the job
+        // would not kill it (KILL_ON_JOB_CLOSE applies to assigned processes
+        // only). Leaving it behind also leaks both handles, and the server keeps
+        // port 5233 while the manager's process_state says nothing is running —
+        // every later start then fails on the busy port. Kill it and close the
+        // handles on this path.
+        unsafe {
+            let _ = TerminateProcess(process.hProcess, 1);
+            let _ = CloseHandle(process.hThread);
+            let _ = CloseHandle(process.hProcess);
+        }
+        return Err(Error::Message(format!(
+            "AssignProcessToJobObject failed: {error}"
+        )));
     }
     let process_id = process.dwProcessId;
     // Threads are not needed once the process exists, and every handle is closed
@@ -381,6 +398,44 @@ fn launch_hidden_with_limits(
         process: HANDLE::default(),
         process_id,
     })
+}
+
+pub struct StartGuard(HANDLE);
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Serialises the whole `start` decision→launch→record window across the UI and
+/// the CLI. They are separate processes with separate `busy` flags, so without
+/// a machine-wide lock two starts can both read "nothing is running" and launch
+/// a server; the second `record_process` then overwrites the first PID and the
+/// first server is orphaned on the port. `Local\` is enough: both processes run
+/// in the same Windows session, and `Global\` would need a privilege the
+/// operator may not hold.
+pub fn acquire_start_lock() -> Result<StartGuard> {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, INFINITE, WaitForSingleObject};
+    let name = wide_null("Local\\WMS.Manager.ServerStart");
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+        .map_err(|error| Error::Message(format!("CreateMutexW failed: {error}")))?;
+    let waited = unsafe { WaitForSingleObject(handle, INFINITE) };
+    // WAIT_ABANDONED means the previous holder died without releasing; Windows
+    // hands us ownership, which is exactly what a crash recovery needs.
+    if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(Error::Message(
+            "Could not acquire the server start lock.".into(),
+        ));
+    }
+    Ok(StartGuard(handle))
 }
 
 pub fn inspect_process_from_job(job: &HiddenJob) -> Option<ProcessInfo> {

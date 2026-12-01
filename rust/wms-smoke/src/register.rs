@@ -40,6 +40,7 @@ async fn main() {
     // reusing the real sync.db would leave test rows in the developer's app.
     let path = std::env::temp_dir().join(format!("wms-register-smoke-{}.db", uuid_like()));
     let store = SqliteStore::open(&path).expect("open local store");
+    let origin = wms_sync::ServerOrigin::parse(&base).expect("valid server origin");
 
     let name = format!("RUST-SMOKE-{}", uuid_like());
     let request = CreateWelderRequest {
@@ -54,19 +55,28 @@ async fn main() {
     // 0. Seed the cache the way the Registers screen does, so step 3 can prove the
     //    write dropped it. Without this the invalidation could be a no-op and the
     //    smoke would still pass.
+    // The API client scopes every cache key to the server origin; an unscoped
+    // seed would sit outside the invalidation prefix and this smoke would report
+    // a stale-cache bug production does not have.
+    let roster_key =
+        wms_sync::origin::scoped_cache_key(&origin, "/api/v1/welders?page=1&pageSize=200");
     store
         .cache_put(wms_sync::CachedResponse {
-            resource_key: "/api/v1/welders?page=1&pageSize=200".into(),
+            resource_key: roster_key.clone(),
             body: b"[]".to_vec(),
             fetched_at: chrono::Utc::now(),
         })
         .await
         .expect("seed cache");
 
-    // 1. Queue exactly what the UI would queue.
+    // 1. Queue exactly what the UI would queue. `to_entry` leaves the origin
+    // unset on purpose (a caller must know which server it is writing to); the
+    // drain refuses a legacy row rather than moving it to the current backend.
     let write = PendingRegisterWrite::create(RegisterTarget::Welder, None, None, &request)
         .expect("build create");
-    store.enqueue(write.to_entry()).await.expect("enqueue");
+    let mut entry = write.to_entry();
+    entry.origin = Some(origin.clone());
+    store.enqueue(entry).await.expect("enqueue");
     assert_eq!(store.pending().await.expect("pending").len(), 1);
 
     // 2. Drain: the queued row leaves the outbox and the server has the welder.
@@ -85,7 +95,7 @@ async fn main() {
     //     list that does not contain the new welder.
     assert!(
         store
-            .cache_get("/api/v1/welders?page=1&pageSize=200")
+            .cache_get(&roster_key)
             .await
             .expect("cache get")
             .is_none(),
@@ -138,7 +148,9 @@ async fn main() {
         },
     )
     .expect("build stale edit");
-    store.enqueue(stale.to_entry()).await.expect("enqueue edit");
+    let mut stale_entry = stale.to_entry();
+    stale_entry.origin = Some(origin.clone());
+    store.enqueue(stale_entry).await.expect("enqueue edit");
     let sent = api.drain_outbox(&store).await.expect("drain stale edit");
     assert_eq!(sent, 0, "a refused edit must not count as sent");
 
@@ -185,10 +197,9 @@ async fn main() {
     let delete =
         PendingRegisterWrite::delete(RegisterTarget::Welder, None, created.id, latest_version)
             .expect("build delete");
-    store
-        .enqueue(delete.to_entry())
-        .await
-        .expect("enqueue delete");
+    let mut delete_entry = delete.to_entry();
+    delete_entry.origin = Some(origin.clone());
+    store.enqueue(delete_entry).await.expect("enqueue delete");
     let sent = api.drain_outbox(&store).await.expect("drain delete");
     assert_eq!(sent, 1, "the delete must land");
     assert!(
@@ -218,10 +229,9 @@ async fn main() {
         },
     )
     .expect("build parked");
-    store
-        .enqueue(parked.to_entry())
-        .await
-        .expect("enqueue parked");
+    let mut parked_entry = parked.to_entry();
+    parked_entry.origin = Some(origin.clone());
+    store.enqueue(parked_entry).await.expect("enqueue parked");
     assert_eq!(store.pending().await.expect("pending").len(), 1);
 
     store

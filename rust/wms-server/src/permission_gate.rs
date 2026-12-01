@@ -107,7 +107,21 @@ pub fn ensure(
 fn project_code_from_path(path: &str) -> Option<String> {
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match segments.as_slice() {
-        ["api", "v1", "projects", code, ..] => Some((*code).to_string()),
+        ["api", "v1", "projects", code, ..] => {
+            // The handler receives a percent-decoded code from `Path<String>`;
+            // this middleware sees the raw URI. Without decoding here, a project
+            // whose code needs escaping (a space, a `%`, a non-ASCII letter)
+            // loads an empty permission map and refuses every Operator who is in
+            // fact a member. A NUL cannot be a project code and would make
+            // PostgreSQL reject the bind, so it stays an unknown route.
+            let decoded = percent_encoding::percent_decode_str(code)
+                .decode_utf8()
+                .ok()?;
+            if decoded.is_empty() || decoded.contains('\0') {
+                return None;
+            }
+            Some(decoded.into_owned())
+        }
         _ => None,
     }
 }
@@ -124,6 +138,22 @@ mod tests {
         );
         assert_eq!(project_code_from_path("/api/v1/welders"), None);
         assert_eq!(project_code_from_path("/api/v1/projects"), None);
+        // The handler gets the decoded code, so the middleware must too. A raw
+        // "%20" here used to load an empty map and 403 a real member.
+        assert_eq!(
+            project_code_from_path("/api/v1/projects/A%20B/materials"),
+            Some("A B".into())
+        );
+        assert_eq!(
+            project_code_from_path("/api/v1/projects/100%25/materials"),
+            Some("100%".into())
+        );
+        // A NUL cannot name a project; leaving it encoded keeps the lookup a
+        // clean "no such project" instead of a database bind error.
+        assert_eq!(
+            project_code_from_path("/api/v1/projects/%00/materials"),
+            None
+        );
     }
 
     #[test]

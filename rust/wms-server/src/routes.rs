@@ -473,8 +473,9 @@ async fn healthz(State(state): State<AppState>) -> StatusCode {
 }
 
 async fn readyz(State(state): State<AppState>) -> Response {
-    // The 503 body is empty on the reference server. Log the failure, never the
-    // connection string or the SQL error, because the probe may be internet-facing.
+    // The 503 body is empty on the reference server. The failure detail stays in
+    // the server log — it must never reach the response body, which anyone on
+    // the network can read.
     match crate::db::query("SELECT 1").execute(&state.pool).await {
         Ok(_) => Json(serde_json::json!({"status": "ready"})).into_response(),
         Err(error) => {

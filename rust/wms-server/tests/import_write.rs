@@ -377,13 +377,28 @@ async fn verify(pool: &PgPool, database_url: &str) -> Result<(), String> {
         let (content_type, body) = multipart(&template);
         let (status, bytes) = request(&app, token, "POST", import_path, &content_type, body).await;
         let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if import_path.contains("/qc/") {
+            // The untouched QC template names WM-EXAMPLE/J-1, deliberately not
+            // in this project's weld map. The contract says the whole file is
+            // refused with a row error and nothing is written.
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{import_path}: {answer}"
+            );
+            let row_errors = answer["error"]["rowErrors"]
+                .as_object()
+                .expect("import_failed rowErrors object");
+            assert!(
+                row_errors.values().any(|message| message
+                    .as_str()
+                    .is_some_and(|text| text.contains("weld map"))),
+                "{import_path}: {answer}"
+            );
+            continue;
+        }
         assert_eq!(status, StatusCode::OK, "{import_path}: {answer}");
-        // QC evidence import reports facts/requests; register imports report
-        // rowCount. Both must say that at least one row was committed.
-        let rows = answer["rowCount"]
-            .as_i64()
-            .or_else(|| answer["rows"].as_i64())
-            .unwrap_or(0);
+        let rows = answer["rowCount"].as_i64().unwrap_or(0);
         assert!(rows > 0, "{import_path}: {answer}");
         let stored: i64 = db::query_scalar(&format!("SELECT count(*) FROM {table}"))
             .fetch_one(pool)
@@ -462,5 +477,64 @@ async fn verify(pool: &PgPool, database_url: &str) -> Result<(), String> {
     .await
     .expect("count weld map batches");
     assert_eq!(batches, 2, "the seed batch plus the imported one");
+
+    // A QC row for a joint that IS in the weld map must import, and the success
+    // body must be the register ImportReport shape the desktop decodes. The
+    // untouched template above proves the refusal; this proves the accept.
+    let qc_header: Vec<Option<String>> = [
+        "WeldMapDrawingNo",
+        "JointNo",
+        "Method",
+        "RequestDate",
+        "Inspector",
+    ]
+    .iter()
+    .map(|name| Some((*name).to_string()))
+    .collect();
+    let qc_row: Vec<Option<String>> = ["WM-1", "J-9", "VT", "2026-12-01", "Import test"]
+        .iter()
+        .map(|value| Some((*value).to_string()))
+        .collect();
+    let qc_grid = wms_core::imports::Grid {
+        sheet_name: "Inspections".to_string(),
+        rows: vec![
+            wms_core::imports::GridRow {
+                source_row: 1,
+                cells: qc_header,
+            },
+            wms_core::imports::GridRow {
+                source_row: 2,
+                cells: qc_row,
+            },
+        ],
+    };
+    let workbook = wms_file::write_grid("Inspections", &qc_grid).expect("QC workbook");
+    let (content_type, body) = multipart(&workbook);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/IMP/qc/inspections:import",
+        &content_type,
+        body,
+    )
+    .await;
+    let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "QC import: {answer}");
+    assert_eq!(answer["rowCount"], 1, "QC import report: {answer}");
+    assert!(
+        answer.get("created").is_some() && answer.get("updated").is_some(),
+        "the QC import must use the register ImportReport shape: {answer}"
+    );
+    let imported: i64 = db::query_scalar(
+        "SELECT count(*) FROM qc_inspection
+         WHERE project_id = $1 AND weld_map_drawing_no = 'WM-1' AND joint_no = 'J-9'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .expect("count imported QC rows");
+    assert_eq!(imported, 1, "the real-joint QC row must be stored");
+
     Ok(())
 }

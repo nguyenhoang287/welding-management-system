@@ -171,14 +171,20 @@ impl QcFileExport {
     }
 }
 
-/// What an import wrote, after the shared parser and codec validate the file.
+/// What an import wrote, in the wire shape the desktop decodes.
+///
+/// <para>The contract calls this `ImportReport` with `rowCount`, `created`,
+/// `updated` and `warnings`. The QC port originally answered `rows` /
+/// `createdRequests` / `createdFacts`, which made a SUCCESSFUL QC import look
+/// like a serialization failure to `WmsApi::import_file` (`missing field
+/// rowCount`) — the desktop showed an error after the server had committed. The
+/// QC split is kept in the audit document, not on this wire contract.</para>
 #[derive(Debug, Serialize)]
 pub struct ImportReport {
-    pub rows: i32,
-    #[serde(rename = "createdRequests")]
-    pub created_requests: i32,
-    #[serde(rename = "createdFacts")]
-    pub created_facts: i32,
+    #[serde(rename = "rowCount")]
+    pub row_count: i32,
+    pub created: i32,
+    pub updated: i32,
     pub warnings: Vec<String>,
 }
 
@@ -1628,6 +1634,67 @@ async fn evidence_rows(
     .fetch_all(&mut *executor)
     .await?;
 
+    map_evidence_rows(executor, project_id, rows).await
+}
+
+/// The evidence rows one approval target covers, read in ONE statement. The
+/// decision used to call the single-joint read for every joint of a spool: a
+/// 50-joint spool paid 50 evidence queries plus 50 summary queries inside one
+/// transaction. The targets travel as two arrays and the filter is an EXISTS
+/// over `unnest`, so the number of round trips no longer grows with the spool.
+async fn evidence_rows_for_targets(
+    executor: &mut PgConnection,
+    project_id: i64,
+    targets: &[(String, String, Option<String>)],
+) -> ApiResult<Vec<(EvidenceRow, JointQcSummaryDto, String)>> {
+    let drawings: Vec<&str> = targets
+        .iter()
+        .map(|(drawing, _, _)| drawing.as_str())
+        .collect();
+    let joints: Vec<&str> = targets.iter().map(|(_, joint, _)| joint.as_str()).collect();
+    let rows = crate::db::query(
+        "SELECT i.request_id, i.weld_map_drawing_no, i.joint_no, i.method,
+                i.request_date, i.request_no, i.coverage_percent,
+                COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no,
+                r.acceptance_standard, r.acceptance_clause,
+                COALESCE(r.inspector, i.inspector) AS inspector,
+                (SELECT count(*)::int FROM qc_inspection_defect d
+                 WHERE d.inspection_id = r.id) AS defect_count,
+                (SELECT sum(d.length) FROM qc_inspection_defect d
+                 WHERE d.inspection_id = r.id) AS defect_length,
+                (SELECT d.unit FROM qc_inspection_defect d
+                 WHERE d.inspection_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
+                rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
+                rp.wps_revision_id, wd.wps_no, rp.certificate_id
+         FROM qc_inspection i
+         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_repair rp ON rp.inspection_id = r.id
+         LEFT JOIN welder w ON w.id = rp.welder_id
+         LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
+         LEFT JOIN wps_document wd ON wd.id = rev.wps_document_id
+         WHERE i.project_id = $1
+           AND EXISTS (
+               SELECT 1 FROM unnest($2::citext[], $3::citext[]) AS target(drawing_no, joint_no)
+               WHERE i.weld_map_drawing_no = target.drawing_no
+                 AND i.joint_no = target.joint_no)
+         ORDER BY COALESCE(r.inspection_date, i.request_date), i.id",
+    )
+    .bind(project_id)
+    .bind(&drawings)
+    .bind(&joints)
+    .fetch_all(&mut *executor)
+    .await?;
+    map_evidence_rows(executor, project_id, rows).await
+}
+
+/// Shared mapper for the one-joint and many-joint evidence reads. The summary
+/// and the repair qualification stay cached per joint/repair, so a joint with
+/// ten attempts still pays one summary read and one qualification read.
+async fn map_evidence_rows(
+    executor: &mut PgConnection,
+    project_id: i64,
+    rows: Vec<crate::db::PgRow>,
+) -> ApiResult<Vec<(EvidenceRow, JointQcSummaryDto, String)>> {
     let mut summaries: BTreeMap<(String, String), JointQcSummaryDto> = BTreeMap::new();
     let mut decisions: BTreeMap<i64, String> = BTreeMap::new();
     let mut evidence = Vec::with_capacity(rows.len());
@@ -3321,22 +3388,10 @@ pub async fn decide_job(
 
     // The live evidence, re-read under the locks: one report per joint the
     // target covers, each with its derived summary and qualification labels.
-    let mut evidence = Vec::new();
-    for (drawing, joint, _) in &targets {
-        evidence.extend(
-            evidence_rows(
-                &mut *tx,
-                project.id,
-                None,
-                None,
-                Some(drawing),
-                Some(joint),
-                None,
-                None,
-            )
-            .await?,
-        );
-    }
+    // One read for every joint the target covers. The per-joint loop that used
+    // to be here paid 2N queries for an N-joint spool inside the decision
+    // transaction; the target list is already known and travels as two arrays.
+    let evidence = evidence_rows_for_targets(&mut *tx, project.id, &targets).await?;
 
     // Per-joint picture the .NET decision builds, in evidence order: the
     // joint summary is shared by every row of the joint, and the methods
@@ -4672,14 +4727,15 @@ pub async fn export_qc_report(
 
 fn file_response(export: QcFileExport) -> axum::response::Response {
     use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    // The name embeds the project code, so it goes through the shared escaper
+    // instead of a raw format!: a quote or CR/LF in a code otherwise injects a
+    // header parameter or fails HeaderValue and 500s every export.
+    let disposition = crate::register_export::content_disposition(&export.file_name);
     (
         axum::http::StatusCode::OK,
         [
             (CONTENT_TYPE, export.content_type),
-            (
-                CONTENT_DISPOSITION,
-                &format!("attachment; filename=\"{}\"", export.file_name),
-            ),
+            (CONTENT_DISPOSITION, disposition.as_str()),
         ],
         export.content,
     )
@@ -4875,5 +4931,26 @@ mod tests {
         let huge = decimal_of(f64::MAX);
         assert!(huge > InspectionLifecycleRules::MAX_MEASUREMENT);
         assert!(huge > Decimal::new(100, 0));
+    }
+
+    #[test]
+    fn the_qc_import_report_is_the_register_shape_the_desktop_decodes() {
+        // `WmsApi::import_file` deserialises `ImportReport` for every import
+        // route. The QC port answered `rows`/`createdRequests`/`createdFacts`,
+        // so a SUCCESSFUL QC import surfaced as "missing field rowCount".
+        let value = serde_json::to_value(ImportReport {
+            row_count: 3,
+            created: 2,
+            updated: 1,
+            warnings: vec!["kept".into()],
+        })
+        .expect("serialize");
+        assert_eq!(value["rowCount"], 3);
+        assert_eq!(value["created"], 2);
+        assert_eq!(value["updated"], 1);
+        assert_eq!(value["warnings"][0], "kept");
+        assert!(value.get("rows").is_none());
+        assert!(value.get("createdRequests").is_none());
+        assert!(value.get("createdFacts").is_none());
     }
 }

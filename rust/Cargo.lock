@@ -7413,6 +7413,7 @@ dependencies = [
  "http-body-util",
  "mime",
  "pbkdf2",
+ "percent-encoding",
  "rand 0.9.5",
  "rust_decimal",
  "serde",

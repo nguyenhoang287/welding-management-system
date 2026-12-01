@@ -181,8 +181,9 @@ impl<'a> Sessions<'a> {
         .map(user_row);
 
         let Some(user) = user else {
-            // Burn the same time a real verification would.
-            let _ = security::verify_password(password, DUMMY_HASH);
+            // Burn the same time a real verification would, off the async worker.
+            let _ =
+                security::verify_password_async(password.to_string(), DUMMY_HASH.to_string()).await;
             self.record_sign_in_failure(None, "unknown_user").await;
             return Err(ApiError::sign_in_refused(
                 "sign_in_failed",
@@ -219,7 +220,7 @@ impl<'a> Sessions<'a> {
             ));
         };
 
-        if !security::verify_password(password, hash) {
+        if !security::verify_password_async(password.to_string(), hash.to_string()).await {
             self.count_failed_attempt(&user).await?;
             self.record_sign_in_failure(Some(&user), "wrong_password")
                 .await;
@@ -232,9 +233,16 @@ impl<'a> Sessions<'a> {
         // A successful sign-in upgrades a stale PBKDF2 hash in the same
         // statement that clears the lockout. The manager already does this;
         // leaving the API server behind would keep old hashes alive forever.
-        let rehashed = (security::iterations_in(hash)
-            .is_none_or(|iterations| iterations < security::DEFAULT_ITERATIONS))
-        .then(|| security::hash_password(password, security::DEFAULT_ITERATIONS));
+        let rehashed = if security::iterations_in(hash)
+            .is_none_or(|iterations| iterations < security::DEFAULT_ITERATIONS)
+        {
+            Some(
+                security::hash_password_async(password.to_string(), security::DEFAULT_ITERATIONS)
+                    .await,
+            )
+        } else {
+            None
+        };
         crate::db::query(
             "UPDATE app_user
              SET last_login_at = now(), failed_attempts = 0, locked_until = NULL,

@@ -115,12 +115,20 @@ fn ensure_self_or_admin(caller: &CurrentUser, target_id: i64) -> ApiResult<()> {
 
 /// .NET's PasswordRules is length-only: empty has its own message, and every
 /// non-empty value shorter than eight UTF-16 characters is refused. The manager's
-/// stricter 256-character policy belongs to `admin_user`, not to `app_user`.
+/// stricter 256-character policy belongs to `admin_user`, not to `app_user` —
+/// but `app_user` must still have SOME ceiling: an unbounded value is accepted
+/// into PBKDF2 and into the credential store. 256 UTF-16 units matches the
+/// manager's limit without changing what verifies.
+const MAX_PASSWORD_UTF16: usize = 256;
+
 fn password_error(password: Option<&str>) -> Option<&'static str> {
     match password {
         None | Some("") => Some("Enter a password."),
         Some(value) if value.encode_utf16().take(8).count() < 8 => {
             Some("Use at least 8 characters.")
+        }
+        Some(value) if value.encode_utf16().count() > MAX_PASSWORD_UTF16 => {
+            Some("Use 256 characters or fewer.")
         }
         Some(_) => None,
     }
@@ -295,18 +303,31 @@ pub async fn list(
 ) -> ApiResult<Json<Vec<UserSummary>>> {
     let user = require_user(user.map(axum::Extension))?;
     ensure_manage_users(&user)?;
+    // One statement for the whole page. Reading the codes per account made this
+    // the Admin panel's worst cold start: 1 + N round trips, one project_member
+    // join per row. The array subselect keeps the exact ordering and org fence
+    // that `project_codes` uses for a single account.
     let rows = crate::db::query(&format!(
-        "SELECT {USER_COLUMNS} FROM app_user u WHERE u.org_id = $1 ORDER BY u.username"
+        "SELECT {USER_COLUMNS},
+                ARRAY(
+                    SELECT p.code::text
+                    FROM project_member pm
+                    JOIN project p ON p.id = pm.project_id
+                    WHERE pm.user_id = u.id AND pm.org_id = u.org_id AND p.org_id = u.org_id
+                    ORDER BY p.code) AS project_codes
+         FROM app_user u WHERE u.org_id = $1 ORDER BY u.username"
     ))
     .bind(user.org_id)
     .fetch_all(&state.pool)
     .await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let account = user_row(row);
-        let codes = project_codes(&state.pool, &account).await?;
-        items.push(summary(&account, codes));
-    }
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let codes: Vec<String> = row.get("project_codes");
+            let account = user_row(row);
+            summary(&account, codes)
+        })
+        .collect();
     Ok(Json(items))
 }
 
@@ -350,8 +371,10 @@ pub async fn create(
     }
 
     // Hash before opening the transaction: PBKDF2 is intentionally expensive and
-    // must not hold a row lock or a database connection while it runs.
-    let password_hash = security::hash_password(&password, security::DEFAULT_ITERATIONS);
+    // must not hold a row lock or a database connection while it runs. It also
+    // runs on the blocking pool, so a burst of account creation cannot starve the
+    // async workers that serve every other request.
+    let password_hash = security::hash_password_async(password, security::DEFAULT_ITERATIONS).await;
     let mut tx = state.pool.begin().await?;
     let row = crate::db::query(
         "INSERT INTO app_user
@@ -430,64 +453,51 @@ async fn set_project_access(
         )
     })?;
 
-    let mut wanted = std::collections::BTreeMap::new();
-    for code in project_codes {
-        let code = code.trim();
-        if !code.is_empty() {
-            wanted.insert(code.to_lowercase(), code);
-        }
-    }
+    // Lower-cased once: `project.code` is citext, and the membership rule has
+    // always matched codes case-insensitively. Duplicates collapse here so a
+    // request that names the same project twice inserts it once.
+    let wanted: Vec<String> = project_codes
+        .iter()
+        .map(|code| code.trim().to_lowercase())
+        .filter(|code| !code.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
-    let mut projects = crate::db::query(
-        "SELECT id, code::text AS code FROM project
-         WHERE org_id = $1 AND deleted_at IS NULL",
+    // One INSERT ... SELECT instead of one statement per project: a request that
+    // grants fifty projects held the transaction and the connection for fifty
+    // sequential round trips before this.
+    crate::db::query(
+        "INSERT INTO project_member (org_id, user_id, project_id, role_id, created_at)
+         SELECT $1, $2, p.id, $4, now()
+         FROM project p
+         WHERE p.org_id = $1 AND p.deleted_at IS NULL
+           AND lower(p.code::text) = ANY($3::text[])
+         ON CONFLICT (user_id, project_id) DO NOTHING",
     )
     .bind(org_id)
-    .fetch_all(tx.as_mut())
-    .await?;
-    projects.sort_by(|left, right| {
-        let left: String = left.get("code");
-        let right: String = right.get("code");
-        left.cmp(&right)
-    });
-
-    let mut keep = std::collections::BTreeSet::new();
-    for row in projects {
-        let code: String = row.get("code");
-        if !wanted.contains_key(&code.to_lowercase()) {
-            continue;
-        }
-        let project_id: i64 = row.get("id");
-        keep.insert(project_id);
-        crate::db::query(
-            "INSERT INTO project_member (org_id, user_id, project_id, role_id, created_at)
-             VALUES ($1, $2, $3, $4, now())
-             ON CONFLICT (user_id, project_id) DO NOTHING",
-        )
-        .bind(org_id)
-        .bind(user_id)
-        .bind(project_id)
-        .bind(legacy_role_id)
-        .execute(tx.as_mut())
-        .await?;
-    }
-
-    let current: Vec<i64> = crate::db::query_scalar(
-        "SELECT project_id FROM project_member WHERE user_id = $1 AND org_id = $2",
-    )
     .bind(user_id)
-    .bind(org_id)
-    .fetch_all(tx.as_mut())
+    .bind(&wanted)
+    .bind(legacy_role_id)
+    .execute(tx.as_mut())
     .await?;
-    for project_id in current {
-        if !keep.contains(&project_id) {
-            crate::db::query("DELETE FROM project_member WHERE user_id = $1 AND project_id = $2")
-                .bind(user_id)
-                .bind(project_id)
-                .execute(tx.as_mut())
-                .await?;
-        }
-    }
+
+    // And one DELETE ... NOT EXISTS for everything no longer wanted. A
+    // membership pointing at a deleted project is dropped too, exactly as the
+    // previous keep-set did.
+    crate::db::query(
+        "DELETE FROM project_member pm
+         WHERE pm.user_id = $2 AND pm.org_id = $1
+           AND NOT EXISTS (
+               SELECT 1 FROM project p
+               WHERE p.id = pm.project_id AND p.org_id = $1 AND p.deleted_at IS NULL
+                 AND lower(p.code::text) = ANY($3::text[]))",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(&wanted)
+    .execute(tx.as_mut())
+    .await?;
     Ok(())
 }
 
@@ -572,7 +582,8 @@ pub async fn update(
 
     crate::db::query(
         "UPDATE app_user
-         SET display_name = $3, role = $4, is_active = $5, updated_at = now()
+         SET display_name = $3, role = $4, is_active = $5,
+             updated_at = now(), updated_by = $6, version = version + 1
          WHERE id = $1 AND org_id = $2
          RETURNING to_jsonb(app_user)::text AS after_doc",
     )
@@ -581,6 +592,7 @@ pub async fn update(
     .bind(&display_name)
     .bind(role.as_str())
     .bind(is_active)
+    .bind(user.id)
     .fetch_one(tx.as_mut())
     .await?;
     if request.project_codes.is_some() {
@@ -650,10 +662,16 @@ pub async fn change_password(
             "This account signs in with the company network account.",
         ));
     };
-    if !security::verify_password(
-        request.current_password.as_deref().unwrap_or_default(),
-        &password_hash,
-    ) {
+    if !security::verify_password_async(
+        request
+            .current_password
+            .as_deref()
+            .unwrap_or_default()
+            .to_string(),
+        password_hash.clone(),
+    )
+    .await
+    {
         return Err(ApiError::invalid(
             "currentPassword",
             "That is not the current password.",
@@ -663,10 +681,15 @@ pub async fn change_password(
         return Err(ApiError::invalid("newPassword", message));
     }
 
-    let new_hash = security::hash_password(
-        request.new_password.as_deref().unwrap_or_default(),
+    let new_hash = security::hash_password_async(
+        request
+            .new_password
+            .as_deref()
+            .unwrap_or_default()
+            .to_string(),
         security::DEFAULT_ITERATIONS,
-    );
+    )
+    .await;
     let mut tx = state.pool.begin().await?;
     // The account could have changed between verification and this transaction.
     // Re-lock and re-check so a concurrent password change cannot be overwritten
@@ -680,10 +703,15 @@ pub async fn change_password(
     .await?
     .get(0);
     if current_hash != password_hash
-        || !security::verify_password(
-            request.current_password.as_deref().unwrap_or_default(),
-            &current_hash,
+        || !security::verify_password_async(
+            request
+                .current_password
+                .as_deref()
+                .unwrap_or_default()
+                .to_string(),
+            current_hash.clone(),
         )
+        .await
     {
         tx.rollback().await.ok();
         return Err(ApiError::invalid(
@@ -695,12 +723,13 @@ pub async fn change_password(
     crate::db::query(
         "UPDATE app_user
          SET password_hash = $3, failed_attempts = 0, locked_until = NULL,
-             updated_at = now()
+             updated_at = now(), updated_by = $4, version = version + 1
          WHERE id = $1 AND org_id = $2",
     )
     .bind(id)
     .bind(user.org_id)
     .bind(&new_hash)
+    .bind(user.id)
     .execute(tx.as_mut())
     .await?;
     crate::db::query(REVOKE_ALL_SESSIONS_SQL)

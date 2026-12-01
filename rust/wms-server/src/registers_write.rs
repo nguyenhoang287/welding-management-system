@@ -1639,22 +1639,52 @@ async fn supersedes_errors(
         return Ok(errors);
     }
 
+    // One recursive read, not one point lookup per hop: a ten-revision chain
+    // used to pay eleven round trips before the write transaction even opened.
+    // The depth bound keeps a corrupt (cyclic) chain from looping forever; the
+    // returned rows are then checked for a repeat, which is exactly the loop
+    // the old walk detected.
+    let chain = crate::db::query(
+        "WITH RECURSIVE chain AS (
+             SELECT d.id, d.supersedes_id, 1 AS depth
+             FROM drawing d
+             WHERE d.id = $2 AND d.deleted_at IS NULL
+             UNION ALL
+             SELECT d.id, d.supersedes_id, c.depth + 1
+             FROM drawing d
+             JOIN chain c ON d.id = c.supersedes_id
+             WHERE d.deleted_at IS NULL AND c.depth < 64
+         )
+         SELECT id, supersedes_id, depth FROM chain ORDER BY depth",
+    )
+    .bind(self_id)
+    .bind(target_id)
+    .fetch_all(pool)
+    .await?;
     let mut seen = std::collections::BTreeSet::new();
     seen.insert(self_id);
-    let mut cursor = Some(target);
-    for _hop in 0..32 {
-        let Some(row) = cursor else { break };
-        if !seen.insert(row.id) {
+    for row in &chain {
+        if !seen.insert(row.get::<i64, _>("id")) {
             errors.insert(
                 "supersedesId".into(),
                 "That supersedes chain would close into a loop.".into(),
             );
             return Ok(errors);
         }
-        cursor = match row.supersedes_id {
-            Some(next) => find_drawing(pool, next).await?,
-            None => None,
-        };
+    }
+    // The bound was reached while the last row still named a parent: the chain
+    // is longer than this register accepts (or is corrupt). Reject it rather
+    // than silently accepting a loop that sits just past the bound.
+    let truncated = chain.len() >= 64
+        && chain
+            .last()
+            .is_some_and(|row| row.get::<Option<i64>, _>("supersedes_id").is_some());
+    if truncated {
+        errors.insert(
+            "supersedesId".into(),
+            "That supersedes chain is too long or closes into a loop.".into(),
+        );
+        return Ok(errors);
     }
     Ok(errors)
 }

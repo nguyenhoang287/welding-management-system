@@ -356,7 +356,21 @@ fn App() -> Element {
     });
 
     use_effect(move || {
-        if let Ok(Some(stored)) = load_session() {
+        // Credential Manager (CredReadW) and SQLite (create_dir_all, PRAGMA,
+        // ALTER TABLE) are blocking Win32/file calls. Running them inside the
+        // render effect froze the first frame — seconds of white window on a
+        // roaming profile or while the antivirus scans %LOCALAPPDATA%. Read the
+        // session and open the local store on the blocking pool, then run the
+        // same restore logic on the async task.
+        let opened = tokio::task::spawn_blocking(load_session);
+        // The effect callback is FnMut and runs again on remount; clone the Arc
+        // so the spawned task owns one reference instead of moving the captured
+        // variable out of the closure.
+        let expire_session = expire_session.clone();
+        spawn(async move {
+            let Ok(Ok(Some(stored))) = opened.await else {
+                return;
+            };
             if storage_error.read().is_some() {
                 let _ = clear_session();
                 return;
@@ -377,10 +391,17 @@ fn App() -> Element {
                     tokens,
                 });
             });
-            let local = match SqliteStore::open_user(stored.tokens.user_id) {
-                Ok(local) => Arc::new(local),
-                Err(failure) => {
+            let user_id = stored.tokens.user_id;
+            let opened_local = tokio::task::spawn_blocking(move || SqliteStore::open_user(user_id));
+            let local = match opened_local.await {
+                Ok(Ok(local)) => Arc::new(local),
+                Ok(Err(failure)) => {
                     error.set(Some(format!("Local storage is unavailable: {failure}")));
+                    let _ = clear_session();
+                    return;
+                }
+                Err(_) => {
+                    error.set(Some("Local storage is unavailable.".to_string()));
                     let _ = clear_session();
                     return;
                 }
@@ -449,7 +470,7 @@ fn App() -> Element {
                 restoring.set(false);
                 refresh_counts(store.read().clone(), pending_count, blocked_count).await;
             });
-        }
+        });
     });
 
     let sign_out: EventHandler<()> = EventHandler::new(move |_| {
@@ -459,10 +480,23 @@ fn App() -> Element {
         let client = api.read().clone();
         let local = store.read().clone();
         spawn(async move {
-            let _ = client.logout().await;
+            // The local cache and queue belong to the person who is leaving. Clear
+            // them FIRST: waiting for a logout round trip (up to the HTTP timeout)
+            // used to leave the previous user's project data on disk while the
+            // sign-in screen was already accepting the next person, and closing
+            // the window in that window left the queue behind for good.
             let _ = local.clear().await;
+            // The server call is a courtesy (revoke the session row); it must not
+            // hold the local wipe hostage when the network is black-holed.
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.logout()).await;
         });
         let _ = clear_session();
+        // A shared workshop machine: the next person must not find the previous
+        // password still in the form (a single Enter would sign them back in).
+        let mut username = username;
+        let mut password = password;
+        username.set(String::new());
+        password.set(String::new());
         project.set(None);
         projects.set(Vec::new());
         picked.set(None);

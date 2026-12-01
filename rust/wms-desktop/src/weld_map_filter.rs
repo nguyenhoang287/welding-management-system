@@ -127,7 +127,14 @@ impl CanonicalField {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|field| field.name() == name)
+        // Settings are validated case-insensitively (and may be written by an
+        // older tool or a hand-edited file). An exact match here made "remark"
+        // valid but unrenderable: every cell of the column came back empty and
+        // its numeric filter never ran.
+        let name = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|field| field.name().eq_ignore_ascii_case(name))
     }
 
     pub fn is_number(self) -> bool {

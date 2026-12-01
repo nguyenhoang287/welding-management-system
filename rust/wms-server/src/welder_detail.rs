@@ -410,6 +410,42 @@ async fn list_certificates(
     .collect())
 }
 
+/// The unfiltered page, read with LIMIT/OFFSET in SQL. Without a status filter
+/// there is nothing to compute in Rust, and a welder with hundreds of
+/// certificates used to have every row transferred and mapped just to render
+/// twenty. The count is a second statement on purpose: a window count disappears
+/// when OFFSET lands past the last row, which would report "total 0" for a deep
+/// page.
+async fn list_certificates_page(
+    pool: &PgPool,
+    org_id: i64,
+    welder_id: i64,
+    page: i32,
+    page_size: i32,
+) -> ApiResult<(Vec<CertificateRow>, i64)> {
+    let total: i64 = crate::db::query_scalar(
+        "SELECT count(*) FROM certificate
+         WHERE org_id = $1 AND welder_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(org_id)
+    .bind(welder_id)
+    .fetch_one(pool)
+    .await?;
+    let rows = crate::db::query(&format!(
+        "SELECT {CERTIFICATE_COLUMNS} FROM certificate
+         WHERE org_id = $1 AND welder_id = $2 AND deleted_at IS NULL
+         ORDER BY valid_until, id
+         LIMIT NULLIF($3, 0) OFFSET $4"
+    ))
+    .bind(org_id)
+    .bind(welder_id)
+    .bind(i64::from(page_size))
+    .bind(i64::from(page - 1) * i64::from(page_size))
+    .fetch_all(pool)
+    .await?;
+    Ok((rows.into_iter().map(map_certificate).collect(), total))
+}
+
 fn certificate_page(
     rows: &[CertificateRow],
     today: NaiveDate,
@@ -541,8 +577,28 @@ pub async fn list_welder_certificates_handler(
     let (page, page_size) = normalise_page(query.page, query.page_size);
     let today = wms_core::registers::today_local();
     let wanted = parsed_status_filter(query.status.as_deref());
-    let rows = list_certificates(&state.pool, user.org_id, welder_id).await?;
-    let (items, total) = certificate_page(&rows, today, wanted.as_deref(), page, page_size);
+    let (items, total) = match wanted.as_deref() {
+        // An explicitly unknown label is .NET's empty page.
+        None => (Vec::new(), 0),
+        // No status filter: let SQL do the paging and counting.
+        Some([]) => {
+            let (rows, total) =
+                list_certificates_page(&state.pool, user.org_id, welder_id, page, page_size)
+                    .await?;
+            (
+                rows.iter()
+                    .map(|row| to_certificate_dto(row, today))
+                    .collect(),
+                total,
+            )
+        }
+        // A status filter needs the core predicate, so read this welder's
+        // (bounded) history and filter in Rust.
+        Some(statuses) => {
+            let rows = list_certificates(&state.pool, user.org_id, welder_id).await?;
+            certificate_page(&rows, today, Some(statuses), page, page_size)
+        }
+    };
     Ok(Json(PagedResult::new(items, total, page, page_size)))
 }
 

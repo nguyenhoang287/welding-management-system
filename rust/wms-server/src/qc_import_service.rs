@@ -45,6 +45,54 @@ async fn precheck(
             ));
         }
     }
+    // The contract's all-or-nothing rule covers a joint the weld map does not
+    // carry: the template's own example row is deliberately WM-EXAMPLE/J-1, and
+    // uploading it unchanged must be refused instead of creating evidence for a
+    // joint no screen can open. One array query for the whole file, not one per
+    // row.
+    let drawings: Vec<&str> = parsed
+        .requests
+        .iter()
+        .map(|row| row.weld_map_drawing_no.trim())
+        .collect();
+    let joints: Vec<&str> = parsed
+        .requests
+        .iter()
+        .map(|row| row.joint_no.trim())
+        .collect();
+    let found = crate::db::query(
+        "SELECT t.drawing_no::text AS drawing_no, t.joint_no::text AS joint_no
+         FROM unnest($2::citext[], $3::citext[]) AS t(drawing_no, joint_no)
+         WHERE EXISTS (
+             SELECT 1 FROM weld_map_row m
+             WHERE m.project_id = $1 AND m.weld_map_drawing_no = t.drawing_no
+               AND m.joint_no = t.joint_no)",
+    )
+    .bind(project_id)
+    .bind(&drawings)
+    .bind(&joints)
+    .fetch_all(&mut *tx)
+    .await?;
+    let found: std::collections::BTreeSet<(String, String)> = found
+        .into_iter()
+        .map(|row| (row.get("drawing_no"), row.get("joint_no")))
+        .collect();
+    for request in &parsed.requests {
+        let key = (
+            request.weld_map_drawing_no.trim().to_string(),
+            request.joint_no.trim().to_string(),
+        );
+        if !found.contains(&key) {
+            issues.push((
+                request.source_row,
+                format!(
+                    "Drawing '{}' / joint '{}' is not in this project's weld map.",
+                    key.0, key.1
+                ),
+            ));
+        }
+    }
+
     let stored = crate::db::query(
         "SELECT id, weld_map_drawing_no::text AS drawing_no, joint_no::text AS joint_no,
                 method, request_date FROM qc_inspection WHERE project_id = $1 ORDER BY id",
@@ -322,9 +370,13 @@ pub async fn import_workbook(
     .await?;
     tx.commit().await?;
     Ok(crate::qc::ImportReport {
-        rows: parsed.requests.len() as i32,
-        created_requests,
-        created_facts,
+        row_count: parsed.requests.len() as i32,
+        // The contract has two counters. A QC row creates one inspection
+        // request plus the result/defect facts beside it; the split stays in
+        // the audit document, and the desktop's "N created, M updated" message
+        // now decodes instead of failing after the server committed.
+        created: created_requests,
+        updated: created_facts,
         warnings: parsed.warnings,
     })
 }

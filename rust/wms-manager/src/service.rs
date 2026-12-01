@@ -138,15 +138,19 @@ pub struct ManagerService {
 }
 
 impl ManagerService {
-    pub fn new(db: AdminDb, data_dir: PathBuf, session: Session) -> Self {
-        let config = db.load_config().unwrap_or_default();
-        Self {
+    /// `load_config` answers `default()` only when NO row exists. An error here
+    /// is therefore a real one (database down, corrupt JSON), and the previous
+    /// `unwrap_or_default()` hid it: the Settings form painted defaults, and
+    /// saving one field wrote that whole default object over the real config.
+    pub fn new(db: AdminDb, data_dir: PathBuf, session: Session) -> Result<Self> {
+        let config = db.load_config()?;
+        Ok(Self {
             db,
             data_dir,
             session,
             config,
             server_job: None,
-        }
+        })
     }
 
     pub fn session(&self) -> &Session {
@@ -182,6 +186,11 @@ impl ManagerService {
                 self.config.server.executable.display()
             )));
         }
+        // The read→decide→launch→record window must be ONE critical section
+        // across the UI and the CLI. Without the machine-wide lock both can see
+        // "nothing is running" and start a server; the second record overwrites
+        // the first PID, leaving an orphan on port 5233.
+        let _start_guard = platform::acquire_start_lock()?;
         let state = self.db.process_state()?;
         match core::start_decision(state.as_ref(), &self.config) {
             StartDecision::AlreadyManaged(status) => {
@@ -272,7 +281,16 @@ impl ManagerService {
                     .to_rfc3339(),
             ),
         };
-        self.db.record_process(&state)?;
+        if let Err(error) = self.db.record_process(&state) {
+            // The process is already running. A manager-owned child dies with
+            // its job handle (KILL_ON_JOB_CLOSE), but a detached child would
+            // survive with no row naming it — `stop` could never find it and
+            // the next `start` would hit the busy port. Stop it here.
+            if lifetime == ServerLifetime::Detached {
+                let _ = platform::terminate_owned_process(state.pid);
+            }
+            return Err(error);
+        }
         if lifetime == ServerLifetime::ManagerOwned {
             self.server_job = Some(job);
         }
@@ -394,10 +412,16 @@ impl ManagerService {
         }
         let decision = decide_backup(&wms_core::manager::BackupRequest {
             output_directory: self.config.backup.directory.clone(),
+            // Second-resolution names collided: the UI and `wms-manager backup`
+            // are separate processes with separate `busy` flags, so two runs in
+            // the same second wrote the same file (and the same .dump.part) and
+            // the second rename replaced the first. A short random suffix makes
+            // every backup its own file; the timestamp still sorts sensibly.
             file_name: format!(
-                "wms_{}_{}.dump",
+                "wms_{}_{}_{}.dump",
                 options.database_name,
-                Utc::now().format("%Y%m%d_%H%M%S")
+                Utc::now().format("%Y%m%d_%H%M%S"),
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
             ),
             postgres_data_directory: core::postgres_data_directory(&self.config),
             configured_pg_dump: self.config.postgres.pg_dump_path.clone(),

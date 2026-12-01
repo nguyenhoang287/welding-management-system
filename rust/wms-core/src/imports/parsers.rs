@@ -17,6 +17,24 @@ use crate::registers;
 
 const MAX_HEADER_SCAN: usize = 20;
 
+/// Non-empty rows below a blank separator that the parser is about to stop at.
+/// Used only to warn: the blank-row break deliberately ignores a footer block,
+/// but an accidental blank line in the middle of the table must not drop data
+/// silently.
+fn ignored_rows_after_blank(grid: &Grid, mapped: &[usize], blank_source_row: usize) -> usize {
+    grid.rows
+        .iter()
+        .filter(|row| row.source_row > blank_source_row)
+        .filter(|row| {
+            mapped.iter().any(|column| {
+                !ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref()))
+                    .trim()
+                    .is_empty()
+            })
+        })
+        .count()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterialImportRow {
     pub heat_no: String,
@@ -277,10 +295,23 @@ pub fn parse_materials(grid: &Grid, set: &EntityFieldSet) -> ParseResult<Materia
     for row in grid.rows.iter().skip(header_row + 1) {
         let source_row = row.source_row;
         let blank = mapped.iter().all(|column| {
-            ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref())).is_empty()
+            ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref()))
+                .trim()
+                .is_empty()
         });
         if blank {
             if started {
+                // A blank row ends the table so a footer/signature block is not
+                // parsed as data. That break used to be silent: a blank line in
+                // the MIDDLE of the sheet committed the rows above it and dropped
+                // everything below with no warning. Count what is being left and
+                // say so — a partial register must not look complete.
+                let ignored = ignored_rows_after_blank(grid, &mapped, source_row);
+                if ignored > 0 {
+                    result.warnings.push(format!(
+                        "{ignored} non-empty row(s) below blank row {source_row} were not imported."
+                    ));
+                }
                 break;
             }
             continue;
@@ -494,10 +525,23 @@ pub fn parse_drawings(grid: &Grid, set: &EntityFieldSet) -> ParseResult<DrawingI
     for row in grid.rows.iter().skip(header_row + 1) {
         let source_row = row.source_row;
         let blank = mapped.iter().all(|column| {
-            ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref())).is_empty()
+            ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref()))
+                .trim()
+                .is_empty()
         });
         if blank {
             if started {
+                // A blank row ends the table so a footer/signature block is not
+                // parsed as data. That break used to be silent: a blank line in
+                // the MIDDLE of the sheet committed the rows above it and dropped
+                // everything below with no warning. Count what is being left and
+                // say so — a partial register must not look complete.
+                let ignored = ignored_rows_after_blank(grid, &mapped, source_row);
+                if ignored > 0 {
+                    result.warnings.push(format!(
+                        "{ignored} non-empty row(s) below blank row {source_row} were not imported."
+                    ));
+                }
                 break;
             }
             continue;

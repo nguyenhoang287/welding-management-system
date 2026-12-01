@@ -166,12 +166,6 @@ impl QualificationRangeRules {
         {
             return QualificationDecision::NotEligible;
         }
-        if status.is_some_and(|s| s.eq_ignore_ascii_case("Approved"))
-            && qualification.issued_date.is_none()
-        {
-            return QualificationDecision::NotJudged;
-        }
-
         if !Self::matches_code(
             job.process.as_deref(),
             qualification.process.as_deref(),
@@ -201,6 +195,21 @@ impl QualificationRangeRules {
             } else {
                 QualificationDecision::NotEligible
             };
+        }
+        // A job that names a backing requirement cannot be judged against a
+        // certificate that does not record one. `matches_code(.., false)` treats
+        // one missing side as "not comparable" (true), which let an unrecorded
+        // backing pass as Eligible — the opposite of this module's contract that
+        // missing data is NotJudged. Thickness and outside diameter already
+        // return NotJudged for the same shape of gap.
+        let job_backing = job
+            .backing
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if job_backing.is_some() && !Self::present(qualification.backing.as_deref()) {
+            reasons.push("The qualification does not record backing.".into());
+            return QualificationDecision::NotJudged;
         }
         if !Self::matches_code(
             job.backing.as_deref(),
@@ -462,6 +471,26 @@ mod tests {
         assert_eq!(
             QualificationRangeRules::judge(Some(&flat), Some(&certificate())),
             QualificationDecision::NotEligible
+        );
+    }
+
+    #[test]
+    fn a_job_backing_against_an_unrecorded_certificate_is_not_judged() {
+        // The backing gate used to treat "certificate says nothing" as a pass
+        // (matches_code with require_both = false). Backing changes the welding
+        // process, so silence must be NotJudged, never Eligible.
+        let mut certificate = certificate();
+        certificate.backing = None;
+        assert_eq!(
+            QualificationRangeRules::judge(Some(&job()), Some(&certificate)),
+            QualificationDecision::NotJudged
+        );
+        // With no backing requirement on the job there is nothing to miss.
+        let mut no_requirement = job();
+        no_requirement.backing = None;
+        assert_eq!(
+            QualificationRangeRules::judge(Some(&no_requirement), Some(&certificate)),
+            QualificationDecision::Eligible
         );
     }
 

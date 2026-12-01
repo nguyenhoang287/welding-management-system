@@ -142,20 +142,11 @@ pub async fn list(
          AND ($3::bigint IS NULL OR welder_id = $3)
          AND ($4::bigint IS NULL OR cert_id = $4)
          AND ($5::bigint IS NULL OR task_id = $5)";
-    let total: i64 = crate::db::query(&format!(
-        "SELECT COUNT(*) FROM notification_history WHERE {where_clause}"
-    ))
-    .bind(user.org_id)
-    .bind(&notification_type)
-    .bind(query.welder_id)
-    .bind(query.cert_id)
-    .bind(query.task_id)
-    .fetch_one(&state.pool)
-    .await?
-    .get(0);
-
+    // Window count on the page rows: one statement in the common case, with a
+    // COUNT fallback only when OFFSET lands past the last row.
     let rows = crate::db::query(&format!(
-        "SELECT {COLUMNS} FROM notification_history WHERE {where_clause}
+        "SELECT {COLUMNS}, COUNT(*) OVER () AS total
+         FROM notification_history WHERE {where_clause}
          ORDER BY sent_at DESC, id DESC
          LIMIT NULLIF($6, 0) OFFSET $7"
     ))
@@ -168,6 +159,21 @@ pub async fn list(
     .bind(i64::from(page - 1) * i64::from(page_size))
     .fetch_all(&state.pool)
     .await?;
+    let total = match rows.first() {
+        Some(row) => row.get::<i64, _>("total"),
+        None => {
+            crate::db::query_scalar(&format!(
+                "SELECT COUNT(*) FROM notification_history WHERE {where_clause}"
+            ))
+            .bind(user.org_id)
+            .bind(&notification_type)
+            .bind(query.welder_id)
+            .bind(query.cert_id)
+            .bind(query.task_id)
+            .fetch_one(&state.pool)
+            .await?
+        }
+    };
     let items = rows.into_iter().map(|row| to_dto(&map_row(row))).collect();
     Ok(Json(PagedBody::new(items, total, page, page_size)))
 }

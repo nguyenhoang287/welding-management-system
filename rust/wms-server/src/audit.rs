@@ -162,30 +162,36 @@ pub async fn list(
     page_size: i32,
 ) -> ApiResult<(Vec<AuditEntry>, i64)> {
     let clause = filter.clause();
-    let total: i64 = filter
-        .bind_org(
-            org_id,
-            crate::db::query(&format!("SELECT count(*) FROM audit_log{clause}")),
-        )
-        .fetch_one(pool)
-        .await?
-        .get(0);
     let limit = if page_size > 0 {
         " LIMIT $7 OFFSET $8".to_string()
     } else {
         String::new()
     };
-    let rows = filter
-        .bind_org(
-            org_id,
-            crate::db::query(&format!(
-                "SELECT {COLUMNS} FROM audit_log{clause} ORDER BY created_at DESC, id DESC{limit}"
-            )),
-        )
-        .bind(page_size.max(0) as i64)
-        .bind(((page.max(1) - 1) as i64) * page_size.max(0) as i64)
-        .fetch_all(pool)
-        .await?;
+    // Window count on the page rows: one statement in the common case. Binding
+    // $7/$8 only when the LIMIT clause exists also fixes the old pageSize=0
+    // path, which sent two placeholders the statement did not contain.
+    let page_sql = format!(
+        "SELECT {COLUMNS}, COUNT(*) OVER () AS total
+         FROM audit_log{clause} ORDER BY created_at DESC, id DESC{limit}"
+    );
+    let mut statement = filter.bind_org(org_id, crate::db::query(&page_sql));
+    if page_size > 0 {
+        statement = statement
+            .bind(i64::from(page_size))
+            .bind(((page.max(1) - 1) as i64) * i64::from(page_size));
+    }
+    let rows = statement.fetch_all(pool).await?;
+    let total = match rows.first() {
+        Some(row) => row.get::<i64, _>("total"),
+        None => filter
+            .bind_org(
+                org_id,
+                crate::db::query(&format!("SELECT count(*) FROM audit_log{clause}")),
+            )
+            .fetch_one(pool)
+            .await?
+            .get(0),
+    };
     Ok((rows.into_iter().map(map).collect(), total))
 }
 

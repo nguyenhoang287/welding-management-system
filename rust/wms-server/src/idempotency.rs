@@ -100,7 +100,17 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
 
     // The body has to be read to hash it, then put back: the handler still needs it.
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, 8 * 1024 * 1024).await {
+    // An import is a workbook, and `ApiUpload` accepts up to 64 MiB of it. The
+    // idempotency buffer used to stop at 8 MiB, so the desktop's import — which
+    // always sends a key — failed HERE with a generic 400 before the importer
+    // ever saw the file. Match the upload ceiling on import routes only; ordinary
+    // JSON writes stay small.
+    let limit = if parts.uri.path().to_ascii_lowercase().contains(":import") {
+        64 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+    let bytes = match to_bytes(body, limit).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return ApiError::invalid("body", "The request body could not be read.")
@@ -276,6 +286,35 @@ fn stored_response(
         header::HeaderValue::from_static("application/json"),
     );
     response
+}
+
+/// The contract keeps a completed record for 24 hours; the Rust port never
+/// pruned them, so `idempotency_record` grew by one row per write forever and
+/// every lookup walked an ever-larger index. One hourly pass, plus one at boot,
+/// deletes only records past the replay window. An in-flight claim (NULL status)
+/// older than a day is stale by definition and goes too.
+pub fn spawn_prune_task(pool: crate::db::PgPool) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            tick.tick().await;
+            // `expires_at` is the column the schema indexes for exactly this
+            // sweep, and `claim` writes it as now() + 24 h.
+            match crate::db::query("DELETE FROM idempotency_record WHERE expires_at < now()")
+                .execute(&pool)
+                .await
+            {
+                Ok(result) if result.rows_affected() > 0 => {
+                    tracing::info!(
+                        removed = result.rows_affected(),
+                        "pruned idempotency records past the replay window"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error = %error, "idempotency prune failed"),
+            }
+        }
+    });
 }
 
 async fn lookup(

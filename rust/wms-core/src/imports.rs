@@ -127,10 +127,17 @@ impl ImportCells {
         if index < 0 {
             return String::new();
         }
+        // Trim at the boundary, once. Without it " Current " passed the pure
+        // validator (which trims) and then violated the database CHECK, turning
+        // an import into an opaque 500; " H-1" created a second heat beside
+        // "H-1"; and a cell holding one space counted as a present value and
+        // overwrote the old description with blank-looking text.
         cells
             .get(index as usize)
             .map(|cell| Self::text(cell.as_ref()))
             .unwrap_or_default()
+            .trim()
+            .to_string()
     }
 
     /// Invariant decimal with a DOT separator. A comma is refused outright:
@@ -166,7 +173,12 @@ impl ImportCells {
     }
 
     pub fn blank(value: String) -> Option<String> {
-        if value.is_empty() { None } else { Some(value) }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 }
 

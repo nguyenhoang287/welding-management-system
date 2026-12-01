@@ -327,6 +327,30 @@ pub async fn export_welders(pool: &PgPool, org_id: i64) -> ApiResult<Vec<u8>> {
     bytes("Welders", data)
 }
 
+/// A `Content-Disposition` safe for any download name.
+///
+/// <para>The name carries a project code, and the code is user data: it may hold
+/// `"`, `;`, CR or LF. Building the header with a raw `format!` let a crafted
+/// code inject a second `filename*` parameter, and a CR/LF made `HeaderValue`
+/// reject the whole response — every export of that project became a 500. The
+/// ASCII fallback replaces anything not printable with `_`, and RFC 5987 carries
+/// the real name for clients that understand it.</para>
+pub fn content_disposition(file_name: &str) -> String {
+    let ascii: String = file_name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_graphic() && ch != '"' && ch != '\\' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded =
+        percent_encoding::utf8_percent_encode(file_name, percent_encoding::NON_ALPHANUMERIC);
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
 /// Attach the workbook bytes with the download name the client must preserve.
 pub fn file_response(
     content: Vec<u8>,
@@ -334,7 +358,7 @@ pub fn file_response(
     content_type: &'static str,
 ) -> axum::response::Response {
     use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
-    let disposition = format!("attachment; filename=\"{file_name}\"");
+    let disposition = content_disposition(file_name);
     (
         axum::http::StatusCode::OK,
         [
@@ -352,6 +376,28 @@ mod roster_tests {
 
     fn stamp() -> DateTime<Utc> {
         DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn a_download_name_cannot_inject_a_header() {
+        // A project code is user data. A quote used to start a second
+        // `filename*` parameter and a CR/LF made HeaderValue reject the whole
+        // response, 500ing every export of that project.
+        let value = content_disposition("materials-A\"; filename*=evil\r\nB.xlsx");
+        let (ascii, encoded) = value
+            .split_once("\"; filename*=UTF-8''")
+            .expect("one real filename* parameter");
+        // The opening quote of the REAL parameter is expected; nothing inside
+        // the fallback name may be a quote, CR or LF.
+        let name = ascii
+            .strip_prefix("attachment; filename=\"")
+            .expect("one attachment filename parameter");
+        assert!(!name.contains('"'), "{name}");
+        assert!(!name.contains('\r') && !name.contains('\n'), "{name}");
+        assert!(!encoded.is_empty());
+        // The fallback keeps the readable shape and the encoded half keeps the
+        // exact name for a client that understands RFC 5987.
+        assert!(name.contains("materials-A"));
     }
 
     #[test]

@@ -66,7 +66,9 @@ enum Command {
 struct SetupArgs {
     #[arg(long)]
     username: String,
-    #[arg(long)]
+    // Prefer the env var: an argv password is visible in the process list and
+    // in shell history. `hide_env_values` keeps it out of `--help` output.
+    #[arg(long, env = "WMS_MANAGER_PASSWORD", hide_env_values = true)]
     password: String,
     #[arg(long, default_value = "Administrator")]
     display_name: String,
@@ -189,7 +191,7 @@ enum AdminAction {
     Create {
         #[arg(long)]
         username: String,
-        #[arg(long)]
+        #[arg(long, env = "WMS_MANAGER_PASSWORD", hide_env_values = true)]
         password: String,
         #[arg(long)]
         display_name: Option<String>,
@@ -318,6 +320,9 @@ async fn run() -> core::Result<()> {
                 validate_config(&config, core::postgres_data_directory(&config).as_deref())
                     .err()
                     .map(|error| error.to_string());
+            // Resolve the service name while `config` is still ours: it moves
+            // into the output document below.
+            let postgres = core::service_status_with(&config.postgres.service_name);
             output.success(
                 "status",
                 serde_json::to_value(StatusOutput {
@@ -329,7 +334,10 @@ async fn run() -> core::Result<()> {
                     process: state,
                     api_up,
                     api_latency_ms,
-                    postgres: core::service_status_with("postgresql-x64-17"),
+                    // Follow the configured service, like `wms-manager service
+                    // status` and the UI already do. Hard-coding 17 reported a
+                    // different cluster whenever the operator configured 16.
+                    postgres,
                     admin_count: db.admin_count()?,
                     data_dir,
                 })?,
@@ -339,7 +347,7 @@ async fn run() -> core::Result<()> {
             let session = load_session(&data_dir, database_url.as_deref())?;
             let mut db = open_admin_db(&data_dir, database_url.as_deref())?;
             db.migrate()?;
-            let mut service = ManagerService::new(db, data_dir.clone(), session);
+            let mut service = ManagerService::new(db, data_dir.clone(), session)?;
             let subcommand = match cli.command {
                 Command::Start => service::CliServerCommand::Start,
                 Command::Stop => service::CliServerCommand::Stop,
@@ -393,7 +401,7 @@ async fn run() -> core::Result<()> {
             let session = load_session(&data_dir, database_url.as_deref())?;
             let mut db = open_admin_db(&data_dir, database_url.as_deref())?;
             db.migrate()?;
-            let mut service = ManagerService::new(db, data_dir, session);
+            let mut service = ManagerService::new(db, data_dir, session)?;
             let record = service.create_backup(&core::BackupOptions {
                 database_name: args.database,
                 production_confirmed: args.confirm_production,
@@ -404,7 +412,7 @@ async fn run() -> core::Result<()> {
             let session = load_session(&data_dir, database_url.as_deref())?;
             let mut db = open_admin_db(&data_dir, database_url.as_deref())?;
             db.migrate()?;
-            let mut service = ManagerService::new(db, data_dir, session);
+            let mut service = ManagerService::new(db, data_dir, session)?;
             let message = service.restore_to_clone(&args.target_database, &args.backup)?;
             output.success("restore", serde_json::json!({ "message": message }))
         }
@@ -412,7 +420,7 @@ async fn run() -> core::Result<()> {
             let session = load_session(&data_dir, database_url.as_deref())?;
             let mut db = open_admin_db(&data_dir, database_url.as_deref())?;
             db.migrate()?;
-            let service = ManagerService::new(db, data_dir, session);
+            let service = ManagerService::new(db, data_dir, session)?;
             let matches = service.verify_backup(&args.backup)?;
             output.success("verify", serde_json::json!({ "matches": matches }))
         }

@@ -180,10 +180,10 @@ pub fn cccd_inspect(value: Option<&str>, dob: Option<&str>) -> CccdCheck {
 
 fn parse_dob_year(dob: Option<&str>) -> Option<i32> {
     let dob = dob?.trim();
-    if dob.len() < 4 {
-        return None;
-    }
-    let year: i32 = dob[..4].parse().ok()?;
+    // `get` rather than a byte slice: four bytes can end inside a multi-byte
+    // character ("20年"), and indexing there panics. A non-ASCII date has no
+    // four-digit year to read, so None is the honest answer.
+    let year: i32 = dob.get(..4)?.parse().ok()?;
     (1900..=2100).contains(&year).then_some(year)
 }
 
@@ -204,10 +204,15 @@ fn normalise_origin(value: &str) -> String {
         if matches!(ch, '.' | '_' | '-' | ' ' | '\t' | '\n' | '\r') {
             in_run = true;
         } else {
-            if in_run {
+            // Only separate two words. A leading separator used to push a space
+            // into an empty buffer, so "-Pre-Qualified" normalised to
+            // " pre qualified" — no canonical label matched, and the caller's
+            // default silently turned a Pre-Qualified certificate into a New
+            // Qualified one (and applied the wrong validity rule).
+            if in_run && !out.is_empty() {
                 out.push(' ');
-                in_run = false;
             }
+            in_run = false;
             out.extend(ch.to_lowercase());
         }
     }
@@ -700,6 +705,21 @@ mod tests {
         assert_eq!(origin_canonical(Some("garbage")), None);
         assert_eq!(origin_canonical(Some("")), None);
         assert_eq!(origin_canonical(None), None);
+        // A LEADING separator must not become a leading space: that made the
+        // label unknown and let the caller default a Pre-Qualified certificate
+        // to New Qualified, with the wrong validity rule.
+        for spelling in [
+            "-Pre-Qualified",
+            " Pre-Qualified",
+            "_Pre_Qualified",
+            ".Pre.Qualified",
+        ] {
+            assert_eq!(
+                origin_canonical(Some(spelling)),
+                Some(ORIGIN_PRE_QUALIFIED),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]
