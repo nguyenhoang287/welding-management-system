@@ -331,6 +331,10 @@ pub fn Production(
     #[props(!default)] on_blocked: EventHandler<usize>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(default)] on_notice: EventHandler<String>,
+    /// The QC detail screen is reachable from the board but is no longer a
+    /// nav item of its own.
+    #[props(default)]
+    on_open_evidence: EventHandler<()>,
 ) -> Element {
     let mut rows = use_signal(Vec::<JointProductionDto>::new);
     // The server's own count for the project. It is what the page head states,
@@ -462,7 +466,7 @@ pub fn Production(
 
     rsx! {
         PageHead {
-            title: "Production".to_string(),
+            title: "Weld Production Control".to_string(),
             sub: Some(format!(
                 "{total} joints · the current step is the first one not passed"
             )),
@@ -470,6 +474,11 @@ pub fn Production(
                 class: "btn",
                 onclick: move |_| reload += 1,
                 "Refresh"
+            }
+            button {
+                class: "btn",
+                onclick: move |_| on_open_evidence.call(()),
+                "QC evidence"
             }
             button {
                 class: "btn primary",

@@ -45,6 +45,7 @@ pub mod security;
 pub mod stage_import;
 pub mod tasks;
 pub mod users;
+pub mod weld_summary;
 pub mod welder_detail;
 pub mod weldmap;
 pub mod weldmap_import;

@@ -34,6 +34,7 @@ pub enum Route {
     Dashboard,
     Production,
     WeldMap,
+    WeldSummary,
     Quality,
     Drawings,
     Materials,
@@ -50,7 +51,7 @@ impl Route {
             "Register",
             &[Route::Drawings, Route::Materials, Route::WeldMap],
         ),
-        ("Production", &[Route::Production, Route::Quality]),
+        ("Production", &[Route::Production, Route::WeldSummary]),
         ("Workforce", &[Route::Welders, Route::Certificates]),
         ("Site", &[Route::Waiting]),
     ];
@@ -58,8 +59,9 @@ impl Route {
     pub fn label(self) -> &'static str {
         match self {
             Route::Dashboard => "Dashboard",
-            Route::Production => "Production",
-            Route::WeldMap => "Weld map",
+            Route::Production => "Weld Production Control",
+            Route::WeldMap => "Weld Map",
+            Route::WeldSummary => "Weld Summary",
             Route::Quality => "QC",
             Route::Drawings => "Drawings",
             Route::Materials => "Materials",
@@ -76,6 +78,7 @@ impl Route {
             Route::Dashboard => "layout-dashboard",
             Route::Production => "factory",
             Route::WeldMap => "map",
+            Route::WeldSummary => "file-text",
             Route::Quality => "circle-check",
             Route::Drawings => "pencil-ruler",
             Route::Materials => "package",

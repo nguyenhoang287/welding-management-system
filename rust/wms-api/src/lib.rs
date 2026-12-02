@@ -347,6 +347,22 @@ impl WmsApi {
         .await
     }
 
+    /// The read-only Weld Summary page. Filters are optional; `query` is the
+    /// already-serialised tail after `page/pageSize` (e.g. `&holder=qc`).
+    pub async fn weld_summary(
+        &self,
+        project_code: &str,
+        page: i32,
+        page_size: i32,
+        query: &str,
+    ) -> Result<PagedResult<wms_contract::WeldSummaryRowDto>, ApiFailure> {
+        self.get(&format!(
+            "/api/v1/projects/{}/weld-summary?page={page}&pageSize={page_size}{query}",
+            encode(project_code)
+        ))
+        .await
+    }
+
     /// The project's Weld Map column configuration — the headers the import
     /// matches against and the columns the grid shows. The envelope carries the
     /// project version because the settings live on the project row, so a write

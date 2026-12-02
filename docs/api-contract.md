@@ -640,6 +640,7 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
 | POST | `/api/v1/projects/{code}/joint-production:record` | `{weldMapDrawingNo, jointNo, stage, status: Submitted\|Passed\|Failed, eventDate, welderId?, notes?}` | `201` + joint (trạng thái suy dẫn sau ghi) | `403` sai nửa quyền; `422 rejected_by_rule` sai lượt; `404` mối hàn lạ; `422 validation_failed` sai trường |
 | POST | `/api/v1/projects/{code}/joint-production:submit-batch` | `{stage, joints:[{weldMapDrawingNo, jointNo}], eventDate?, notes?}` | `201` + `{submitted, skipped:[{weldMapDrawingNo, jointNo, reason}]}` | `403` thiếu `production.submit`; `422` khi `stage` là bước của QC |
 | GET | `/api/v1/projects/{code}/joint-production:export` | `format=xlsx\|pdf\|docx`, `drawingNo=`, `jointNo=`, `stage=` | file báo cáo (7 cột bước) | `validation_failed` sai `format` |
+| GET | `/api/v1/projects/{code}/weld-summary` | `drawingNo=`, `holder=construction\|qc`, `stage=`, `q=`, `page`, `pageSize` | sổ tổng hợp chỉ đọc: identity + 7 bước + holder + QC evidence roll-up | `403` thiếu `production.view` |
 
 **Ghi chú:**
 
@@ -1607,19 +1608,20 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 191 | POST | `/api/v1/projects/{code}/qc/jobs/{id}:approve` | Approve/reject job, maker-checker (`quality.approve`) | Nhóm 3b | `qc_job_approval` |
 | 192 | GET | `/api/v1/projects/{code}/qc/jobs/{id}:report` | Báo cáo snapshot của job đã approve (`quality.view`) | Nhóm 3b | `qc_job_approval` + `export_log` |
 | 193 | POST | `/api/v1/projects/{code}/joint-production:submit-batch` | Gửi bước cho một lô mối hàn (`production.submit`) | Nhóm 2b | `joint_stage_event` |
+| 194 | GET | `/api/v1/projects/{code}/weld-summary` | Sổ tổng hợp chỉ đọc (identity + pipeline + QC) | Nhóm 2b | `joint_stage_event` + `qc_inspection` + `qc_hold_event` |
 
-**Tổng: 193 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
-vào server Rust, 02/12/2026): **110 operation đã phục vụ** — 109 operation bằng bề mặt
-API của server .NET cộng một endpoint mới `:submit-batch` — và **83 endpoint còn lại là
-contract-only, chưa có route** (server .NET cũng chưa bao giờ có: bảng tổng hợp này là
-checklist của các wave sau).
+**Tổng: 194 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
+vào server Rust, 02/12/2026): **111 operation đã phục vụ** — 109 operation bằng bề mặt
+API của server .NET cộng hai endpoint mới (`:submit-batch`, `/weld-summary`) — và
+**83 endpoint còn lại là contract-only, chưa có route** (server .NET cũng chưa bao giờ
+có: bảng tổng hợp này là checklist của các wave sau).
 
 | Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
 |---|---|---|---|
 | Auth | 14 | 1 | — (thiếu `GET …/projects/{code}/progress`) |
 | Nhóm 1 | 34 | 10 | `assignment`, `register_entry` |
 | Nhóm 2 | 0 | 11 | `item`, `item_activity`, `weld_event` |
-| Nhóm 2b | 7 | 0 | — |
+| Nhóm 2b | 8 | 0 | — |
 | Nhóm 3 | 0 | 11 | `ndt_result`, `quality_event`, `punch_item` |
 | Nhóm 3b | 18 | 0 | — |
 | Nhóm 4 | 12 | 4 | `item_drawing` |
@@ -1650,8 +1652,8 @@ instance này đang mount, nên nó thu hẹp theo `WMS_WRITE_MODULES`. Script
 đúng (401/400/415/204), **0 lỗi 500**.
 
 **Hai probe `/healthz` + `/readyz` nằm ngoài `/api/v1` (§1.10), không tính vào tổng này.**
-Server Rust (`wms-server`) phục vụ đúng bề mặt API của server .NET và thêm **một** endpoint
-mới trong đợt bàn giao hai phe: `POST …/joint-production:submit-batch` (02/12/2026). Nó cũng
+Server Rust (`wms-server`) phục vụ đúng bề mặt API của server .NET và thêm **hai** endpoint
+mới: `POST …/joint-production:submit-batch` và `GET …/weld-summary` (02/12/2026). Nó cũng
 đã phủ Weld Map reads (settings, rows, batches, source rows) và các route ghi Materials
 create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắt, kể cả khi URL đúng.
 
@@ -1692,6 +1694,7 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D22** | QC vertical slice (25/11/2026) là **evidence layer append-only theo natural key weld map**, không phải trạng thái pipeline thứ hai; chưa phải toàn bộ QC plan | `weld_map_row.id` đổi khi import lại, nên hồ sơ QC phải sống theo `(project_id, weld_map_drawing_no, joint_no)`. Request/result/defect/repair/hold là fact; chỉ hai link suy dẫn `result_inspection_id`/`reexam_inspection_id` chuyển `NULL → fact id` trong transaction ghi. Summary suy dẫn bằng `InspectionLifecycleRules`; QC không tự ghi `joint_stage_event`. Maker-checker chặn người đặt hold tự release nó. Idempotency áp dụng cả bảy write và ràng buộc user-scope từ 0010. Chỉ ghi nhận API/lifecycle; UI, import/export, qualification-range gate và job approval vẫn chưa làm |
 | **D23** | Write pilot Rust (28/11/2026): **Materials create/update/delete** và `joint-production:record` được phép ghi từ `wms-server`, mount khi `WMS_ENABLE_WRITES=true`; không thêm endpoint mới vào hợp đồng | Strangler một module một lần: registers đã parity đọc, nên Materials là bảng ghi đầu tiên; Production là sự kiện append-only nên là bảng thứ hai, dùng chung `wms_core` pipeline rule với dashboard. Flag đọc "permissive" (`true`/`1`/`yes`) — giá trị sai KHÔNG bật ghi ngầm; route vắng mặt khỏi router khi flag tắt (không phải 403) để một deployment chưa qua gate không lộ đường ghi. Path/envelope/status giống hệt .NET ⇒ client không đổi code; **chưa** port import/export/allocations, mọi bảng khác vẫn .NET ghi duy nhất |
 | **D24** | Bàn giao hai phe (02/12/2026): `joint_stage_event.status` thêm `Submitted`; `:record` chọn quyền theo status; pipeline 7 bước (thêm `DimensionAfterWelding`); REJ về bước trước, riêng Visual giữ Visual; `:submit-batch` cho lô | Một người ghi không còn là "QC nghiệm thu": Construction gửi, QC chấm, mỗi nửa một quyền. Bước hiện tại vẫn suy dẫn, không lưu. `Dimension` giữ mã lưu để không phá 18 dòng cũ và file import; nhãn hiển thị mới là "Dim Before Welding". `production.edit` thành reserved, thay bằng `production.submit` + `production.judge` |
+| **D25** | Sổ tổng hợp chỉ đọc (02/12/2026): `GET …/weld-summary` suy dẫn từ CÙNG ledger pipeline + bảng QC (4 query cho toàn dự án, không query theo dòng); desktop có 3 mục nav Weld Map / Weld Production Control / Weld Summary, màn QC chi tiết mở từ board | Không lưu trạng thái thứ hai. Mọi ghi pipeline/QC phải invalidate prefix `weld-summary` — nếu sót, sổ tổng hợp phục vụ dữ liệu cũ vô thời hạn |
 
 ### 7.2 Những chỗ **không chắc**, cần người khác xác nhận
 

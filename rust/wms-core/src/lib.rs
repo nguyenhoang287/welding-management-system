@@ -136,6 +136,15 @@ pub struct JointFlow {
     pub any_failed: bool,
 }
 
+impl From<StageOwner> for wms_contract::StageHolder {
+    fn from(owner: StageOwner) -> Self {
+        match owner {
+            StageOwner::Construction => wms_contract::StageHolder::Construction,
+            StageOwner::Qc => wms_contract::StageHolder::Qc,
+        }
+    }
+}
+
 /// The owner of a step. `Welding` belongs to Construction: the person who
 /// welded also does the first visual check before handing over.
 pub fn owner(stage: JointStage) -> StageOwner {

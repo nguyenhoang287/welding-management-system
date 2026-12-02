@@ -1,0 +1,412 @@
+//! The read-only Weld Summary roll-up.
+//!
+//! <para>One row per weld-map joint: identity, the derived seven-step pipeline
+//! picture and the QC evidence summary. Nothing here is a second source of
+//! truth — the pipeline fields come from the same `wms_core::derive_flow` the
+//! Production screen uses, and the evidence fields are read straight from the
+//! QC tables. The four queries are per PROJECT, not per row: a workshop with
+//! four thousand joints must not pay four thousand round trips.</para>
+
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+use serde::Deserialize;
+use wms_contract::{
+    JointStage, JointStageStateDto, JointStageStatus, WeldSummaryMethodDto, WeldSummaryRowDto,
+};
+
+use crate::db::{PgPool, Row};
+use crate::error::ApiResult;
+use crate::materials::ProjectRef;
+
+#[derive(Debug, Deserialize)]
+pub struct SummaryQuery {
+    #[serde(rename = "drawingNo", default)]
+    pub drawing_no: Option<String>,
+    #[serde(default)]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub page: Option<i32>,
+    #[serde(rename = "pageSize", default)]
+    pub page_size: Option<i32>,
+}
+
+impl SummaryQuery {
+    fn page(&self) -> usize {
+        self.page.unwrap_or(1).max(1) as usize
+    }
+
+    fn size(&self) -> usize {
+        let size = self.page_size.unwrap_or(200);
+        if size <= 0 {
+            200
+        } else {
+            size.min(1000) as usize
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InspectionRow {
+    method: String,
+    result: Option<String>,
+    report_no: Option<String>,
+}
+
+#[derive(Debug)]
+struct StageEvent {
+    id: i64,
+    stage: JointStage,
+    status: JointStageStatus,
+    event_date: Option<NaiveDate>,
+}
+
+#[derive(Debug)]
+struct Joint {
+    drawing_no: String,
+    joint_no: String,
+    piece_mark_no: Option<String>,
+    weld_type: Option<String>,
+    wps_no: Option<String>,
+    length_weld: Option<String>,
+    thickness_weld: Option<String>,
+    inspection_level: Option<String>,
+    utlam: Option<String>,
+    ut: Option<String>,
+    mt: Option<String>,
+    rt: Option<String>,
+    pt: Option<String>,
+    paut: Option<String>,
+    events: Vec<StageEvent>,
+    inspections: Vec<InspectionRow>,
+    open_holds: i32,
+}
+
+fn status(value: &str) -> JointStageStatus {
+    match value {
+        "Submitted" => JointStageStatus::Submitted,
+        "Passed" => JointStageStatus::Passed,
+        _ => JointStageStatus::Failed,
+    }
+}
+
+fn required(value: Option<&String>) -> bool {
+    value
+        .and_then(|text| text.trim().trim_end_matches('%').parse::<f64>().ok())
+        .is_some_and(|percent| percent > 0.0)
+}
+
+fn required_methods(joint: &Joint) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if required(joint.utlam.as_ref()) || required(joint.ut.as_ref()) {
+        out.push("UT");
+    }
+    if required(joint.mt.as_ref()) {
+        out.push("MT");
+    }
+    if required(joint.rt.as_ref()) {
+        out.push("RT");
+    }
+    if required(joint.pt.as_ref()) {
+        out.push("PT");
+    }
+    // PAUT stays a displayed percentage until the NDT method catalogue carries
+    // it; the QC summary drops unknown methods, so adding it here alone would
+    // make every PAUT joint look permanently incomplete.
+    let _ = &joint.paut;
+    out
+}
+
+async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, String), Joint>> {
+    let mut joints: BTreeMap<(String, String), Joint> = BTreeMap::new();
+
+    let rows = crate::db::query(
+        "SELECT DISTINCT ON (m.weld_map_drawing_no, m.joint_no)
+                m.weld_map_drawing_no, m.joint_no, m.piece_mark_no, m.weld_type, m.wps_no,
+                m.length_weld, m.thickness_weld, m.inspection_level,
+                m.utlam_percent, m.ut_percent, m.mt_percent, m.rt_percent, m.pt_percent,
+                m.paut_percent
+         FROM weld_map_row m
+         WHERE m.project_id = $1 AND m.weld_map_drawing_no IS NOT NULL AND m.joint_no IS NOT NULL
+         ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        joints.insert(
+            (drawing_no.clone(), joint_no.clone()),
+            Joint {
+                drawing_no,
+                joint_no,
+                piece_mark_no: row.get("piece_mark_no"),
+                weld_type: row.get("weld_type"),
+                wps_no: row.get("wps_no"),
+                length_weld: row.get("length_weld"),
+                thickness_weld: row.get("thickness_weld"),
+                inspection_level: row.get("inspection_level"),
+                utlam: row.get("utlam_percent"),
+                ut: row.get("ut_percent"),
+                mt: row.get("mt_percent"),
+                rt: row.get("rt_percent"),
+                pt: row.get("pt_percent"),
+                paut: row.get("paut_percent"),
+                events: Vec::new(),
+                inspections: Vec::new(),
+                open_holds: 0,
+            },
+        );
+    }
+
+    let rows = crate::db::query(
+        "SELECT weld_map_drawing_no, joint_no, id, stage, status, event_date
+         FROM joint_stage_event WHERE project_id = $1 ORDER BY id",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        let stage: String = row.get("stage");
+        let Some(stage) = JointStage::parse(&stage) else {
+            continue;
+        };
+        let status_text: String = row.get("status");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.events.push(StageEvent {
+                id: row.get("id"),
+                stage,
+                status: status(&status_text),
+                event_date: row.get("event_date"),
+            });
+        }
+    }
+
+    let rows = crate::db::query(
+        "SELECT i.weld_map_drawing_no, i.joint_no, i.method, r.result, r.report_no
+         FROM qc_inspection i
+         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         WHERE i.project_id = $1 ORDER BY i.id",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.inspections.push(InspectionRow {
+                method: row.get("method"),
+                result: row.get("result"),
+                report_no: row.get("report_no"),
+            });
+        }
+    }
+
+    let rows = crate::db::query(
+        "SELECT h.weld_map_drawing_no, h.joint_no, count(*) AS n
+         FROM qc_hold_event h
+         LEFT JOIN qc_hold_event rel ON rel.hold_id = h.id AND rel.action = 'Release'
+         WHERE h.project_id = $1 AND h.action = 'Set' AND rel.id IS NULL
+           AND h.target_type = 'Joint'
+         GROUP BY h.weld_map_drawing_no, h.joint_no",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.open_holds = row.get("n");
+        }
+    }
+
+    Ok(joints)
+}
+
+fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
+    let required = required_methods(joint);
+    let mut methods: BTreeMap<&str, WeldSummaryMethodDto> = BTreeMap::new();
+    for method in required.iter().copied() {
+        methods.insert(
+            method,
+            WeldSummaryMethodDto {
+                method: method.to_string(),
+                required: true,
+                complete: false,
+                pending: false,
+                report_no: None,
+            },
+        );
+    }
+    for inspection in &joint.inspections {
+        let entry = methods
+            .entry(inspection.method.as_str())
+            .or_insert_with(|| WeldSummaryMethodDto {
+                method: inspection.method.clone(),
+                required: false,
+                complete: false,
+                pending: false,
+                report_no: None,
+            });
+        match inspection.result.as_deref() {
+            Some("Accept") => entry.complete = true,
+            Some("Pending") | None => entry.pending = true,
+            // Reject/Repair/Rework keep the method open until a later Accept
+            // overwrites it; the QC slice owns that loop in full.
+            _ => {}
+        }
+        if entry.report_no.is_none() {
+            entry.report_no = inspection.report_no.clone();
+        }
+    }
+    let complete = !required.is_empty()
+        && required.iter().all(|method| {
+            methods
+                .get(*method)
+                .is_some_and(|entry| entry.complete && !entry.pending)
+        })
+        && joint.open_holds == 0;
+    (methods.into_values().collect(), complete)
+}
+
+/// The Weld Summary page. Filters run AFTER derivation so `holder` and
+/// `stage` mean exactly what the Production board means.
+pub async fn list(
+    pool: &PgPool,
+    project: &ProjectRef,
+    query: &SummaryQuery,
+) -> ApiResult<crate::routes::PagedBody<WeldSummaryRowDto>> {
+    let joints = load(pool, project.id).await?;
+    let drawing = query
+        .drawing_no
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let search = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let holder = query
+        .holder
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let stage = query
+        .stage
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut items: Vec<WeldSummaryRowDto> = Vec::new();
+    for joint in joints.into_values() {
+        if drawing
+            .as_ref()
+            .is_some_and(|value| !joint.drawing_no.to_ascii_lowercase().contains(value))
+        {
+            continue;
+        }
+        if search.as_ref().is_some_and(|value| {
+            !joint.drawing_no.to_ascii_lowercase().contains(value)
+                && !joint.joint_no.to_ascii_lowercase().contains(value)
+                && !joint
+                    .wps_no
+                    .as_deref()
+                    .is_some_and(|wps| wps.to_ascii_lowercase().contains(value))
+        }) {
+            continue;
+        }
+
+        let ledger: Vec<(i64, JointStage, JointStageStatus)> = joint
+            .events
+            .iter()
+            .map(|event| (event.id, event.stage, event.status))
+            .collect();
+        let flow = wms_core::derive_flow(&ledger);
+        let holder_text = flow.holder.map(|owner| match owner {
+            wms_core::StageOwner::Construction => "construction",
+            wms_core::StageOwner::Qc => "qc",
+        });
+        if holder
+            .as_ref()
+            .is_some_and(|value| holder_text != Some(value.as_str()))
+        {
+            continue;
+        }
+        if stage.is_some_and(|value| {
+            flow.current_stage
+                .map(|stage| !stage.label().eq_ignore_ascii_case(value))
+                .unwrap_or(true)
+        }) {
+            continue;
+        }
+
+        let mut latest: BTreeMap<JointStage, &StageEvent> = BTreeMap::new();
+        let mut last_activity: Option<NaiveDate> = None;
+        for event in &joint.events {
+            latest.insert(event.stage, event);
+            if let Some(date) = event.event_date {
+                last_activity = Some(last_activity.map_or(date, |old| old.max(date)));
+            }
+        }
+        let stages: Vec<JointStageStateDto> = JointStage::ALL
+            .into_iter()
+            .filter_map(|stage| {
+                let event = latest.get(&stage)?;
+                Some(JointStageStateDto {
+                    stage,
+                    status: event.status,
+                    last_event_id: Some(event.id),
+                    event_date: event.event_date,
+                    welder_name: None,
+                    notes: None,
+                })
+            })
+            .collect();
+        let (qc_methods, qc_complete) = evidence(&joint);
+
+        items.push(WeldSummaryRowDto {
+            weld_map_drawing_no: joint.drawing_no,
+            joint_no: joint.joint_no,
+            piece_mark_no: joint.piece_mark_no,
+            weld_type: joint.weld_type,
+            wps_no: joint.wps_no,
+            length_weld: joint.length_weld,
+            thickness_weld: joint.thickness_weld,
+            inspection_level: joint.inspection_level,
+            stages,
+            current_stage: flow.current_stage,
+            holder: flow.holder.map(Into::into),
+            rework: flow.rework,
+            all_passed: flow.all_passed,
+            any_failed: flow.any_failed,
+            last_activity_date: last_activity,
+            last_recorded_at: None,
+            qc_methods,
+            qc_complete,
+            open_hold_count: joint.open_holds,
+        });
+    }
+
+    let total = items.len() as i64;
+    let start = (query.page() - 1) * query.size();
+    let items = items.into_iter().skip(start).take(query.size()).collect();
+    Ok(crate::routes::PagedBody::new(
+        items,
+        total,
+        query.page() as i32,
+        query.size() as i32,
+    ))
+}

@@ -57,6 +57,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
             get(list_joint_events),
         )
         .route(
+            "/api/v1/projects/{code}/weld-summary",
+            get(get_weld_summary),
+        )
+        .route(
             "/api/v1/projects/{code}/joint-production:export",
             get(export_joint_production),
         )
@@ -1085,6 +1089,28 @@ impl<T> PagedBody<T> {
             has_more,
         }
     }
+}
+
+/// The read-only Weld Summary. Four project-wide queries, then aggregation in
+/// Rust — no per-joint database round trip.
+async fn get_weld_summary(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<crate::weld_summary::SummaryQuery>,
+) -> ApiResult<Json<PagedBody<wms_contract::WeldSummaryRowDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(
+        &user,
+        &map,
+        &project.code,
+        crate::permissions::PRODUCTION_VIEW,
+    )?;
+    Ok(Json(
+        crate::weld_summary::list(&state.pool, &project, &query).await?,
+    ))
 }
 
 /// The pipeline screen and dashboard use the same joint read model. Returning the

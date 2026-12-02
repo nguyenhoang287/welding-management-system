@@ -6,8 +6,6 @@
 //! database, the account it writes can actually sign in, and it refuses to run
 //! twice.</para>
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use wms_server::bootstrap;
 use wms_server::db::{self, PgPool};
 
@@ -25,14 +23,9 @@ impl ScratchDatabase {
     }
 
     async fn prepare(&mut self, base_url: &str) -> String {
-        self.name = format!(
-            "wms_bootstrap_test_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock is after the Unix epoch")
-                .as_nanos()
-        );
+        // Two tests in this file share a PID and can ask the clock in the same
+        // tick; a UUID keeps their scratch databases distinct.
+        self.name = format!("wms_bootstrap_test_{}", uuid::Uuid::new_v4().simple());
         db::query(&format!("CREATE DATABASE {}", self.name))
             .execute(&self.admin)
             .await

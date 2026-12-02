@@ -71,11 +71,13 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                 "weld-map-settings" => {
                     prefixes.push(format!("/api/v1/projects/{code}/weld-map-rows"))
                 }
-                "joint-production:record" => {
+                "joint-production:record" | "joint-production:submit-batch" => {
                     // A stage verdict moves ONE joint's pipeline, which the screen
                     // reads through the joint-production LIST. The record path is
-                    // never cached, so the write must name the list itself.
+                    // never cached, so the write must name the list itself — and
+                    // the read-only Weld Summary is a second view of that ledger.
                     prefixes.push(format!("/api/v1/projects/{code}/joint-production"));
+                    prefixes.push(format!("/api/v1/projects/{code}/weld-summary"));
                 }
                 "materials:import" => {
                     prefixes.push(format!("/api/v1/projects/{code}/materials"));
@@ -90,7 +92,8 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                     prefixes.push(format!("/api/v1/projects/{code}/qac-batches"));
                 }
                 "joint-stages:import" => {
-                    prefixes.push(format!("/api/v1/projects/{code}/joint-production"))
+                    prefixes.push(format!("/api/v1/projects/{code}/joint-production"));
+                    prefixes.push(format!("/api/v1/projects/{code}/weld-summary"));
                 }
                 "qc/inspections:import" => {
                     prefixes.push(format!("/api/v1/projects/{code}/qc/inspections"));
@@ -182,12 +185,14 @@ pub fn invalidate_for_entity(entity: &str, project_code: Option<&str>) -> Vec<St
             Some(code) => vec![
                 format!("/api/v1/projects/{code}/weld-map-rows"),
                 format!("/api/v1/projects/{code}/qac-batches"),
+                format!("/api/v1/projects/{code}/weld-summary"),
             ],
         },
         "joint_stage_event" => match project {
             None => Vec::new(),
             Some(code) => vec![
                 format!("/api/v1/projects/{code}/joint-production"),
+                format!("/api/v1/projects/{code}/weld-summary"),
                 format!("/api/v1/projects/{code}/dashboard"),
             ],
         },
@@ -198,7 +203,10 @@ pub fn invalidate_for_entity(entity: &str, project_code: Option<&str>) -> Vec<St
         | "qc_hold_event"
         | "qc_job_approval" => match project {
             None => Vec::new(),
-            Some(code) => vec![format!("/api/v1/projects/{code}/qc")],
+            Some(code) => vec![
+                format!("/api/v1/projects/{code}/qc"),
+                format!("/api/v1/projects/{code}/weld-summary"),
+            ],
         },
         "field_set" | "weld_map_settings" => match project {
             None => Vec::new(),

@@ -46,6 +46,7 @@ mod style_contract;
 mod today;
 mod ui;
 mod weld_map_filter;
+mod weld_summary;
 
 use session::{StoredSession, clear as clear_session, load as load_session, save as save_session};
 use ui::{Route, Shell};
@@ -630,6 +631,15 @@ fn App() -> Element {
                             on_blocked: move |count| blocked_count.set(count),
                             on_error: move |message| notify_error.call(message),
                             on_notice: move |message| notify.call(message),
+                            on_open_evidence: move |_| route.set(Route::Quality),
+                        }
+                    },
+                    Route::WeldSummary => rsx! {
+                        weld_summary::WeldSummary {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
                         }
                     },
                     Route::WeldMap => rsx! {

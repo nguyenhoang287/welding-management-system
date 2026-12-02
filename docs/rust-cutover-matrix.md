@@ -234,5 +234,11 @@ Construction và QC dùng chung một tài khoản thì không có kiểm soát 
 | Test `wms-core` | 155 | **164** (+9 luật suy dẫn) |
 | Test workspace | 584 | **593** (+9 luật suy dẫn) |
 
+**S2 (cùng đợt):** `GET …/weld-summary` — 4 query/project, suy dẫn từ cùng `derive_flow` + bảng QC;
+desktop gom thành 3 mục nav (Weld Map / Weld Production Control / Weld Summary), màn QC chi tiết
+mở từ nút trên board. Cache invalidate prefix `weld-summary` cho mọi ghi pipeline/QC.
+Endpoint phục vụ 110 → **111**; contract 193 → **194**. Test không đổi (bổ sung assertion vào
+`read_contract`, không thêm hàm test).
+
 **Bằng chứng:** `cargo test -p wms-core` 164 PASS; `production_write` integration
 (submit → 403 cho tài khoản chỉ có submit → QC pass → batch skip) chạy trên scratch DB.

@@ -500,6 +500,51 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
     );
     assert_eq!(joints["total"], 1);
 
+    // The read-only Weld Summary must have the same joint count and expose the
+    // derived holder + seven stage cells on the wire.
+    let summary = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/weld-summary?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &summary,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(summary["total"], 1);
+    let summary_row = &summary["items"][0];
+    assert_object(
+        summary_row,
+        &[
+            "weldMapDrawingNo",
+            "jointNo",
+            "stages",
+            "currentStage",
+            "holder",
+            "rework",
+            "allPassed",
+            "anyFailed",
+            "qcMethods",
+            "qcComplete",
+            "openHoldCount",
+        ],
+    );
+    assert_eq!(summary_row["holder"], "Qc");
+    assert_eq!(summary_row["currentStage"], "Dimension");
+    // Like the Production pivot, only RECORDED stages travel on the wire; the
+    // screen fills the untouched steps from the seven-step catalogue.
+    assert_eq!(summary_row["stages"].as_array().unwrap().len(), 1);
+    assert_eq!(summary_row["openHoldCount"], 0);
+
     let settings = get_json(
         &app,
         &tokens.access_token,

@@ -183,6 +183,68 @@ pub struct JointStageStateDto {
     pub notes: Option<String>,
 }
 
+/// Whose turn it is on a joint. This is derived from the ledger, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageHolder {
+    Construction,
+    Qc,
+}
+
+/// One required inspection method in the Weld Summary roll-up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeldSummaryMethodDto {
+    pub method: String,
+    pub required: bool,
+    /// The newest result for this method is an Accept.
+    pub complete: bool,
+    /// At least one attempt is still waiting for a result.
+    pub pending: bool,
+    #[serde(rename = "reportNo")]
+    pub report_no: Option<String>,
+}
+
+/// One row of the read-only Weld Summary: weld-map identity, the derived
+/// pipeline picture and the evidence roll-up in one shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeldSummaryRowDto {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+    #[serde(rename = "pieceMarkNo")]
+    pub piece_mark_no: Option<String>,
+    #[serde(rename = "weldType")]
+    pub weld_type: Option<String>,
+    #[serde(rename = "wpsNo")]
+    pub wps_no: Option<String>,
+    #[serde(rename = "lengthWeld")]
+    pub length_weld: Option<String>,
+    #[serde(rename = "thicknessWeld")]
+    pub thickness_weld: Option<String>,
+    #[serde(rename = "inspectionLevel")]
+    pub inspection_level: Option<String>,
+    pub stages: Vec<JointStageStateDto>,
+    #[serde(rename = "currentStage")]
+    pub current_stage: Option<JointStage>,
+    pub holder: Option<StageHolder>,
+    pub rework: bool,
+    #[serde(rename = "allPassed")]
+    pub all_passed: bool,
+    #[serde(rename = "anyFailed")]
+    pub any_failed: bool,
+    #[serde(rename = "lastActivityDate")]
+    pub last_activity_date: Option<NaiveDate>,
+    #[serde(rename = "lastRecordedAt")]
+    #[serde(serialize_with = "opt_wire_time")]
+    pub last_recorded_at: Option<DateTime<Utc>>,
+    #[serde(rename = "qcMethods")]
+    pub qc_methods: Vec<WeldSummaryMethodDto>,
+    #[serde(rename = "qcComplete")]
+    pub qc_complete: bool,
+    #[serde(rename = "openHoldCount")]
+    pub open_hold_count: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JointProductionDto {
     #[serde(rename = "weldMapDrawingNo")]
