@@ -212,6 +212,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
                     post(record_joint_stage),
                 )
                 .route(
+                    "/api/v1/projects/{code}/joint-production:submit-batch",
+                    post(submit_joint_stages),
+                )
+                .route(
                     "/api/v1/projects/{code}/joint-stages:import",
                     post(import_stages_file),
                 );
@@ -729,7 +733,7 @@ async fn dashboard(
              ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC
          ), ev AS (
              SELECT DISTINCT ON (e.weld_map_drawing_no, e.joint_no, e.stage)
-                    e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
+                    e.id, e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
                     e.notes, e.created_at, w.name AS welder_name
              FROM joint_stage_event e
              LEFT JOIN welder w ON w.id = e.welder_id
@@ -767,11 +771,15 @@ async fn dashboard(
             let event_date: Option<chrono::NaiveDate> = row.get("event_date");
             joint.stages.push(wms_contract::JointStageStateDto {
                 stage,
-                status: if status == "Passed" {
-                    wms_contract::JointStageStatus::Passed
-                } else {
-                    wms_contract::JointStageStatus::Failed
+                // `Submitted` must not be folded into `Failed`: the dashboard
+                // would count every hand-over as a defect.
+                status: match status.as_str() {
+                    "Submitted" => wms_contract::JointStageStatus::Submitted,
+                    "Passed" => wms_contract::JointStageStatus::Passed,
+                    _ => wms_contract::JointStageStatus::Failed,
                 },
+                // The dashboard only counts; the event id is not consulted here.
+                last_event_id: None,
                 event_date,
                 welder_name: row.get("welder_name"),
                 notes: row.get("notes"),
@@ -1111,7 +1119,7 @@ async fn list_joints(
              ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC
          ), ev AS (
              SELECT DISTINCT ON (e.weld_map_drawing_no, e.joint_no, e.stage)
-                    e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
+                    e.id, e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
                     e.notes, e.created_at, w.name AS welder_name
              FROM joint_stage_event e
              LEFT JOIN welder w ON w.id = e.welder_id
@@ -1119,7 +1127,7 @@ async fn list_joints(
              ORDER BY e.weld_map_drawing_no, e.joint_no, e.stage, e.id DESC
          )
          SELECT j.weld_map_drawing_no, j.joint_no, j.piece_mark_no, j.weld_type,
-                j.wps_no, j.inspection_level, e.stage, e.status, e.event_date,
+                j.wps_no, j.inspection_level, e.id, e.stage, e.status, e.event_date,
                 e.notes, e.welder_name, e.created_at
          FROM joint j
          LEFT JOIN ev e ON e.weld_map_drawing_no = j.weld_map_drawing_no
@@ -1162,11 +1170,12 @@ async fn list_joints(
             let event_date: Option<chrono::NaiveDate> = row.get("event_date");
             joint.stages.push(wms_contract::JointStageStateDto {
                 stage,
-                status: if status == "Passed" {
-                    wms_contract::JointStageStatus::Passed
-                } else {
-                    wms_contract::JointStageStatus::Failed
+                status: match status.as_str() {
+                    "Submitted" => wms_contract::JointStageStatus::Submitted,
+                    "Passed" => wms_contract::JointStageStatus::Passed,
+                    _ => wms_contract::JointStageStatus::Failed,
                 },
+                last_event_id: row.get("id"),
                 event_date,
                 welder_name: row.get("welder_name"),
                 notes: row.get("notes"),
@@ -1196,10 +1205,10 @@ async fn list_joints(
             joint
                 .stages
                 .sort_by(|left, right| left.stage.label().cmp(right.stage.label()));
-            let summary = wms_core::summarize_states(&joint.stages);
-            joint.current_stage = summary.current_stage;
-            joint.all_passed = summary.all_passed;
-            joint.any_failed = summary.any_failed;
+            let flow = wms_core::derive_flow_states(&joint.stages);
+            joint.current_stage = flow.current_stage;
+            joint.all_passed = flow.all_passed;
+            joint.any_failed = flow.any_failed;
             joint.last_recorded_at = last_recorded
                 .get(&(joint.weld_map_drawing_no.clone(), joint.joint_no.clone()))
                 .copied()
@@ -1450,13 +1459,37 @@ async fn record_joint_stage(
     let user = require_user(user.map(axum::Extension))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     let map = crate::materials::load_permission_map(&state.pool, &user, &project.code).await?;
+    // The status chooses the half of the hand-over: `Submitted` is Construction's
+    // fact, `Passed`/`Failed` is QC's verdict. One path, two explicit gates.
+    let permission = if request.status == wms_contract::JointStageStatus::Submitted {
+        crate::permissions::PRODUCTION_SUBMIT
+    } else {
+        crate::permissions::PRODUCTION_JUDGE
+    };
+    crate::permission_gate::ensure(&user, &map, &project.code, permission)?;
+    let result = crate::production::record(&state.pool, &project, &request, &user).await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+/// Start fabrication on a selection of joints. One transaction; a joint that is
+/// not at the requested step is reported in `skipped` instead of failing the
+/// whole block.
+async fn submit_joint_stages(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::SubmitStageBatchRequest>,
+) -> ApiResult<(StatusCode, Json<wms_contract::SubmitStageBatchResult>)> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    let map = crate::materials::load_permission_map(&state.pool, &user, &project.code).await?;
     crate::permission_gate::ensure(
         &user,
         &map,
         &project.code,
-        crate::permissions::PRODUCTION_EDIT,
+        crate::permissions::PRODUCTION_SUBMIT,
     )?;
-    let result = crate::production::record(&state.pool, &project, &request, &user).await?;
+    let result = crate::production::submit_batch(&state.pool, &project, &request, &user).await?;
     Ok((StatusCode::CREATED, Json(result)))
 }
 

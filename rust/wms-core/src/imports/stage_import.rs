@@ -54,9 +54,17 @@ impl StageImportParseResult {
 
 fn canonical_stage(text: &str) -> Option<JointStage> {
     let wanted = text.replace([' ', '_'], "").to_ascii_lowercase();
-    JointStage::ALL
-        .into_iter()
-        .find(|stage| stage.label().replace([' ', '_'], "").to_ascii_lowercase() == wanted)
+    // Match BOTH the stored spelling ("Dimension") and the display label
+    // ("Dim Before Welding"), because an operator types what the screen shows
+    // while old workbooks still carry the stored spelling.
+    JointStage::ALL.into_iter().find(|stage| {
+        stage.label().replace([' ', '_'], "").to_ascii_lowercase() == wanted
+            || stage
+                .display_label()
+                .replace([' ', '_'], "")
+                .to_ascii_lowercase()
+                == wanted
+    })
 }
 
 fn canonical_status(text: &str) -> Option<wms_contract::JointStageStatus> {

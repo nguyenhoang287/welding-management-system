@@ -414,7 +414,7 @@ impl ReportModel {
     }
 }
 
-const PRODUCTION_HEADINGS: [&str; 12] = [
+const PRODUCTION_HEADINGS: [&str; 13] = [
     "Bản vẽ",
     "Mối hàn",
     "Piece mark",
@@ -426,13 +426,16 @@ const PRODUCTION_HEADINGS: [&str; 12] = [
     "Hàn",
     "Kiểm tra ngoại quan",
     "NDT",
+    "Đo sau khi hàn",
     "Trạng thái",
 ];
 
 fn production_data(report: &ProductionReport) -> wms_file::ReportData {
     use wms_file::ReportColumn;
 
-    let widths = [3.0, 2.0, 2.5, 2.0, 2.0, 2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 2.4];
+    let widths = [
+        3.0, 2.0, 2.5, 2.0, 2.0, 2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 2.4,
+    ];
     let mut data = wms_file::ReportData::new(
         "TIẾN ĐỘ GIA CÔNG MỐI HÀN",
         &report.project_code,
@@ -633,8 +636,8 @@ mod tests {
             }],
         };
         let data = production_model(production).data();
-        assert_eq!(data.columns.len(), 12);
-        assert_eq!(data.rows[0].len(), 12);
+        assert_eq!(data.columns.len(), PRODUCTION_HEADINGS.len());
+        assert_eq!(data.rows[0].len(), PRODUCTION_HEADINGS.len());
         assert_eq!(data.filters[0].label, "Bản vẽ");
         assert_eq!(data.filters[1].label, "Bước");
         assert_eq!(data.rows[0][2].style, wms_file::ReportCellStyle::Missing);

@@ -42,7 +42,7 @@ async fn derived_states(
     joint: &str,
 ) -> ApiResult<Vec<JointStageStateDto>> {
     let rows = crate::db::query(
-        "SELECT DISTINCT ON (stage) stage, status, event_date, notes, created_at
+        "SELECT DISTINCT ON (stage) id, stage, status, event_date, notes, created_at
          FROM joint_stage_event
          WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
          ORDER BY stage, id DESC",
@@ -59,11 +59,12 @@ async fn derived_states(
             let status: String = row.get("status");
             Some(JointStageStateDto {
                 stage: JointStage::parse(&stage)?,
-                status: if status == "Passed" {
-                    wms_contract::JointStageStatus::Passed
-                } else {
-                    wms_contract::JointStageStatus::Failed
+                status: match status.as_str() {
+                    "Submitted" => wms_contract::JointStageStatus::Submitted,
+                    "Passed" => wms_contract::JointStageStatus::Passed,
+                    _ => wms_contract::JointStageStatus::Failed,
                 },
+                last_event_id: row.get("id"),
                 event_date: row.get("event_date"),
                 welder_name: None,
                 notes: row.get("notes"),
@@ -218,6 +219,9 @@ pub async fn import_stages(
         states.push(JointStageStateDto {
             stage: row.stage,
             status: row.status,
+            // The simulated row has no server id yet; the import still uses the
+            // order-free `can_record` rule, so the id is not consulted here.
+            last_event_id: None,
             event_date: Some(event_date),
             welder_name: row.welder_name.clone(),
             notes: row.notes.clone(),

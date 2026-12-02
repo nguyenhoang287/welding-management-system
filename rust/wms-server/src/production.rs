@@ -9,7 +9,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use wms_contract::{
     JointProductionDto, JointStage, JointStageEventDto, JointStageStateDto, JointStageStatus,
-    RecordStageRequest,
+    RecordStageRequest, SubmitStageBatchRequest, SubmitStageBatchResult, SubmitStageSkip,
 };
 
 use crate::db::{PgConnection, PgPool, Row};
@@ -34,6 +34,98 @@ pub async fn joint_exists(
     .await
     .map(|count| count > 0)
     .map_err(ApiError::from)
+}
+
+/// The stored spelling, not the display label.
+fn status_label(status: JointStageStatus) -> &'static str {
+    match status {
+        JointStageStatus::Submitted => "Submitted",
+        JointStageStatus::Passed => "Passed",
+        JointStageStatus::Failed => "Failed",
+    }
+}
+
+/// Unknown spellings cannot reach here (the column CHECK refuses them), but a
+/// missing branch would silently turn a verdict into a failure — so the
+/// fallback is explicit and only reached for `Failed`.
+fn parse_status(value: &str) -> JointStageStatus {
+    match value {
+        "Submitted" => JointStageStatus::Submitted,
+        "Passed" => JointStageStatus::Passed,
+        _ => JointStageStatus::Failed,
+    }
+}
+
+/// One append plus its audit row, shared by the single write and the batch so
+/// the two cannot describe the same fact differently.
+#[allow(clippy::too_many_arguments)]
+async fn insert_event(
+    tx: &mut PgConnection,
+    project: &crate::materials::ProjectRef,
+    drawing_no: &str,
+    joint_no: &str,
+    stage: JointStage,
+    status: JointStageStatus,
+    event_date: NaiveDate,
+    welder_id: Option<i64>,
+    notes: Option<&str>,
+    user: &crate::auth::CurrentUser,
+    operation_id: &str,
+) -> ApiResult<i64> {
+    let row = crate::db::query(
+        "INSERT INTO joint_stage_event
+            (project_id, weld_map_drawing_no, joint_no, stage, status,
+             event_date, welder_id, notes, created_by)
+         VALUES ($1, $2::citext, $3::citext, $4, $5, $6, $7, $8, $9)
+         RETURNING id",
+    )
+    .bind(project.id)
+    .bind(drawing_no)
+    .bind(joint_no)
+    .bind(stage.label())
+    .bind(status_label(status))
+    .bind(event_date)
+    .bind(welder_id)
+    .bind(notes)
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let event_id: i64 = row.get("id");
+
+    let after = serde_json::json!({
+        "id": event_id,
+        "project_id": project.id,
+        "weld_map_drawing_no": drawing_no,
+        "joint_no": joint_no,
+        "stage": stage.label(),
+        "status": status_label(status),
+        "event_date": event_date,
+        "welder_id": welder_id,
+        "notes": notes,
+        "created_by": user.id,
+    });
+    let documents = crate::audit::describe(
+        "joint_stage_event",
+        "create",
+        None,
+        Some(&after),
+        Some(project.org_id),
+    )?;
+    crate::audit::record(
+        &mut *tx,
+        documents.org_id,
+        documents.project_id,
+        Some(operation_id),
+        "joint_stage_event",
+        documents.entity_id.as_deref(),
+        "create",
+        None,
+        None,
+        documents.diff,
+        Some(user.id),
+    )
+    .await?;
+    Ok(event_id)
 }
 
 /// Full append-only history of ONE joint, oldest first. The handler checks the
@@ -81,7 +173,7 @@ async fn load_state(
     joint_no: &str,
 ) -> ApiResult<Vec<JointStageStateDto>> {
     let rows = crate::db::query(
-        "SELECT DISTINCT ON (e.stage) e.stage, e.status, e.event_date, e.notes,
+        "SELECT DISTINCT ON (e.stage) e.id, e.stage, e.status, e.event_date, e.notes,
                 w.name AS welder_name
          FROM joint_stage_event e
          LEFT JOIN welder w ON w.id = e.welder_id
@@ -103,11 +195,8 @@ async fn load_state(
         let status: String = row.get("status");
         states.push(JointStageStateDto {
             stage,
-            status: if status == "Passed" {
-                JointStageStatus::Passed
-            } else {
-                JointStageStatus::Failed
-            },
+            status: parse_status(&status),
+            last_event_id: Some(row.get("id")),
             event_date: row.get("event_date"),
             welder_name: row.get("welder_name"),
             notes: row.get("notes"),
@@ -146,7 +235,7 @@ async fn find_joint(
     // The pipeline screen sorts stage names ordinally — the same order the
     // .NET mapping uses — even though the derived summary uses pipeline order.
     stages.sort_by(|left, right| left.stage.label().cmp(right.stage.label()));
-    let summary = wms_core::summarize_states(&stages);
+    let flow = wms_core::derive_flow_states(&stages);
     let last_activity = stages.iter().filter_map(|state| state.event_date).max();
     let last_recorded: Option<DateTime<Utc>> = crate::db::query_scalar(
         "SELECT max(created_at) FROM joint_stage_event
@@ -166,9 +255,9 @@ async fn find_joint(
         wps_no: row.get("wps_no"),
         inspection_level: row.get("inspection_level"),
         stages,
-        current_stage: summary.current_stage,
-        all_passed: summary.all_passed,
-        any_failed: summary.any_failed,
+        current_stage: flow.current_stage,
+        all_passed: flow.all_passed,
+        any_failed: flow.any_failed,
         last_activity_date: last_activity,
         last_recorded_at: last_recorded,
     })
@@ -213,8 +302,27 @@ pub async fn record(
     let operation_id = crate::materials::new_operation_id();
     let mut tx = pool.begin().await?;
     let state = load_state(&mut tx, project.id, drawing_no, joint_no).await?;
-    let summary = wms_core::summarize_states(&state);
-    if let Err(message) = wms_core::can_record(request.stage, request.status, &summary) {
+    let flow = wms_core::derive_flow_states(&state);
+    // The status picks the half of the hand-over, and therefore the rule: a
+    // hand-over is Construction's fact, a verdict is QC's.
+    let rule = if request.status == JointStageStatus::Submitted {
+        wms_core::can_submit(request.stage, &flow)
+    } else if flow.all_passed {
+        // A finished record can be re-opened only by a failed verdict on a
+        // judged step. The old single-voice rule allowed the same thing; the
+        // hand-over must not take that safety valve away.
+        if request.status == JointStageStatus::Failed && wms_core::judged(request.stage) {
+            Ok(())
+        } else {
+            Err(
+                "A finished joint can only be re-opened by a failed verdict on a judged step."
+                    .to_string(),
+            )
+        }
+    } else {
+        wms_core::can_judge(request.stage, &flow)
+    };
+    if let Err(message) = rule {
         // The transaction has made no write yet; dropping it rolls back the
         // read snapshot and releases every row lock before the refusal is sent.
         drop(tx);
@@ -229,61 +337,18 @@ pub async fn record(
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let row = crate::db::query(
-        "INSERT INTO joint_stage_event
-            (project_id, weld_map_drawing_no, joint_no, stage, status,
-             event_date, welder_id, notes, created_by)
-         VALUES ($1, $2::citext, $3::citext, $4, $5, $6, $7, $8, $9)
-         RETURNING id",
-    )
-    .bind(project.id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .bind(request.stage.label())
-    .bind(if request.status == JointStageStatus::Passed {
-        "Passed"
-    } else {
-        "Failed"
-    })
-    .bind(event_date)
-    .bind(request.welder_id)
-    .bind(notes)
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let event_id: i64 = row.get("id");
-
-    let after = serde_json::json!({
-        "id": event_id,
-        "project_id": project.id,
-        "weld_map_drawing_no": drawing_no,
-        "joint_no": joint_no,
-        "stage": request.stage.label(),
-        "status": if request.status == JointStageStatus::Passed { "Passed" } else { "Failed" },
-        "event_date": event_date,
-        "welder_id": request.welder_id,
-        "notes": notes,
-        "created_by": user.id,
-    });
-    let documents = crate::audit::describe(
-        "joint_stage_event",
-        "create",
-        None,
-        Some(&after),
-        Some(project.org_id),
-    )?;
-    crate::audit::record(
+    insert_event(
         &mut tx,
-        documents.org_id,
-        documents.project_id,
-        Some(&operation_id),
-        "joint_stage_event",
-        documents.entity_id.as_deref(),
-        "create",
-        None,
-        None,
-        documents.diff,
-        Some(user.id),
+        project,
+        drawing_no,
+        joint_no,
+        request.stage,
+        request.status,
+        event_date,
+        request.welder_id,
+        notes,
+        user,
+        &operation_id,
     )
     .await?;
 
@@ -293,4 +358,95 @@ pub async fn record(
         operation_id,
         entity,
     ))
+}
+
+/// "Start fabrication" on a block of joints. A joint that is not at the
+/// requested step is reported in `skipped` — one stale row must not undo the
+/// rest of the selection. Every accepted row still gets its own audit entry.
+pub async fn submit_batch(
+    pool: &PgPool,
+    project: &crate::materials::ProjectRef,
+    request: &SubmitStageBatchRequest,
+    user: &crate::auth::CurrentUser,
+) -> ApiResult<SubmitStageBatchResult> {
+    if wms_core::owner(request.stage) != wms_core::StageOwner::Construction {
+        return Err(ApiError::invalid(
+            "stage",
+            "This step is performed by QC and cannot be submitted by Construction.",
+        ));
+    }
+    if request.joints.is_empty() {
+        return Err(ApiError::invalid("joints", "Select at least one joint."));
+    }
+    if request.joints.len() > 500 {
+        return Err(ApiError::invalid(
+            "joints",
+            "A batch may carry at most 500 joints.",
+        ));
+    }
+
+    let operation_id = crate::materials::new_operation_id();
+    let mut tx = pool.begin().await?;
+    let event_date = request
+        .event_date
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let notes = request
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut submitted = 0i32;
+    let mut skipped = Vec::new();
+
+    for key in &request.joints {
+        let drawing_no = key.weld_map_drawing_no.trim();
+        let joint_no = key.joint_no.trim();
+        let skip = |reason: String| SubmitStageSkip {
+            weld_map_drawing_no: drawing_no.to_string(),
+            joint_no: joint_no.to_string(),
+            reason,
+        };
+        if wms_core::validate_identity(drawing_no, joint_no).is_err() {
+            skipped.push(skip("The joint identity is not valid.".into()));
+            continue;
+        }
+        let exists: i64 = crate::db::query_scalar(
+            "SELECT count(*) FROM weld_map_row
+             WHERE project_id = $1 AND weld_map_drawing_no = $2::citext
+               AND joint_no = $3::citext",
+        )
+        .bind(project.id)
+        .bind(drawing_no)
+        .bind(joint_no)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists == 0 {
+            skipped.push(skip("The joint is not in this project's weld map.".into()));
+            continue;
+        }
+        let state = load_state(&mut tx, project.id, drawing_no, joint_no).await?;
+        let flow = wms_core::derive_flow_states(&state);
+        if let Err(message) = wms_core::can_submit(request.stage, &flow) {
+            skipped.push(skip(message));
+            continue;
+        }
+        insert_event(
+            &mut tx,
+            project,
+            drawing_no,
+            joint_no,
+            request.stage,
+            JointStageStatus::Submitted,
+            event_date,
+            None,
+            notes,
+            user,
+            &operation_id,
+        )
+        .await?;
+        submitted += 1;
+    }
+
+    tx.commit().await?;
+    Ok(SubmitStageBatchResult { submitted, skipped })
 }

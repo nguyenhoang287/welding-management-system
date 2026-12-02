@@ -4966,7 +4966,7 @@ fn RolesPage(
                         if role.is_active { "Active" } else { "Inactive" },
                     ),
                     Cell::num(role.member_count.to_string()),
-                    // Counted against the CODE catalogue, the same 21 keys the
+                    // Counted against the CODE catalogue, the same keys the
                     // dialog offers — never against whatever the row holds.
                     Cell::num(format!(
                         "{}/{}",

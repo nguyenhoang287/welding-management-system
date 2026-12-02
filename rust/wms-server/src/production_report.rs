@@ -60,6 +60,7 @@ pub fn stage_label(stage: JointStage) -> &'static str {
         JointStage::Welding => "Hàn",
         JointStage::Visual => "Kiểm tra ngoại quan",
         JointStage::NDT => "NDT",
+        JointStage::DimensionAfterWelding => "Đo sau khi hàn",
     }
 }
 
@@ -68,6 +69,7 @@ pub fn cell_text(cell: &StageCell) -> String {
         return "—".to_string();
     };
     match cell.status {
+        Some(JointStageStatus::Submitted) => format!("Chờ QC {}", date.format("%d-%m-%Y")),
         Some(JointStageStatus::Passed) => format!("Đạt {}", date.format("%d-%m-%Y")),
         Some(JointStageStatus::Failed) => format!("Hỏng {}", date.format("%d-%m-%Y")),
         None => "—".to_string(),
@@ -92,7 +94,7 @@ fn clean(value: Option<&str>) -> Option<String> {
 }
 
 fn report_row(joint: JointProductionDto) -> ReportRow {
-    let summary = wms_core::summarize_states(&joint.stages);
+    let flow = wms_core::derive_flow_states(&joint.stages);
     let by_stage: BTreeMap<JointStage, &JointStageStateDto> = joint
         .stages
         .iter()
@@ -106,7 +108,7 @@ fn report_row(joint: JointProductionDto) -> ReportRow {
             status: by_stage.get(&stage).map(|state| state.status),
         })
         .collect();
-    let standing = summary
+    let standing = flow
         .current_stage
         .map(|stage| format!("Đang ở: {}", stage_label(stage)))
         .unwrap_or_else(|| "Hoàn thành".to_string());
@@ -117,7 +119,7 @@ fn report_row(joint: JointProductionDto) -> ReportRow {
         weld_type: joint.weld_type,
         wps_no: joint.wps_no,
         standing,
-        any_failed: summary.any_failed,
+        any_failed: flow.any_failed,
         stages,
     }
 }
@@ -145,7 +147,7 @@ pub async fn build(
              ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC
          ), ev AS (
              SELECT DISTINCT ON (e.weld_map_drawing_no, e.joint_no, e.stage)
-                    e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
+                    e.id, e.weld_map_drawing_no, e.joint_no, e.stage, e.status, e.event_date,
                     e.notes, e.created_at, w.name AS welder_name
              FROM joint_stage_event e
              LEFT JOIN welder w ON w.id = e.welder_id
@@ -153,7 +155,7 @@ pub async fn build(
              ORDER BY e.weld_map_drawing_no, e.joint_no, e.stage, e.id DESC
          )
          SELECT j.weld_map_drawing_no, j.joint_no, j.piece_mark_no, j.weld_type,
-                j.wps_no, j.inspection_level, e.stage, e.status, e.event_date,
+                j.wps_no, j.inspection_level, e.id, e.stage, e.status, e.event_date,
                 e.notes, e.welder_name, e.created_at
          FROM joint j
          LEFT JOIN ev e ON e.weld_map_drawing_no = j.weld_map_drawing_no
@@ -206,11 +208,12 @@ pub async fn build(
             let event_date: Option<NaiveDate> = row.get("event_date");
             joint.stages.push(JointStageStateDto {
                 stage,
-                status: if status == "Passed" {
-                    JointStageStatus::Passed
-                } else {
-                    JointStageStatus::Failed
+                status: match status.as_str() {
+                    "Submitted" => JointStageStatus::Submitted,
+                    "Passed" => JointStageStatus::Passed,
+                    _ => JointStageStatus::Failed,
                 },
+                last_event_id: row.get("id"),
                 event_date,
                 welder_name: row.get("welder_name"),
                 notes: row.get("notes"),
@@ -234,10 +237,10 @@ pub async fn build(
     let mut items: Vec<_> = joints
         .into_values()
         .map(|mut joint| {
-            let summary = wms_core::summarize_states(&joint.stages);
-            joint.current_stage = summary.current_stage;
-            joint.all_passed = summary.all_passed;
-            joint.any_failed = summary.any_failed;
+            let flow = wms_core::derive_flow_states(&joint.stages);
+            joint.current_stage = flow.current_stage;
+            joint.all_passed = flow.all_passed;
+            joint.any_failed = flow.any_failed;
             joint.last_recorded_at = last_recorded
                 .get(&(joint.weld_map_drawing_no.clone(), joint.joint_no.clone()))
                 .copied()

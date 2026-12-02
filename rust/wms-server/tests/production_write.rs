@@ -100,13 +100,30 @@ fn migrations() -> Vec<wms_server::migrations::Migration> {
 }
 
 async fn insert_user(pool: &PgPool, org_id: i64, username: &str, display: &str) -> i64 {
+    insert_account(pool, org_id, username, display, "Admin").await
+}
+
+/// A non-admin account: the project role map is the ONLY thing that grants it
+/// anything, which is what makes the permission-split test meaningful.
+async fn insert_operator(pool: &PgPool, org_id: i64, username: &str, display: &str) -> i64 {
+    insert_account(pool, org_id, username, display, "Operator").await
+}
+
+async fn insert_account(
+    pool: &PgPool,
+    org_id: i64,
+    username: &str,
+    display: &str,
+    role: &str,
+) -> i64 {
     db::query_scalar::<_, i64>(
         "INSERT INTO app_user(org_id, username, display_name, role, password_hash)
-         VALUES ($1, $2, $3, 'Admin', $4) RETURNING id",
+         VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
     .bind(org_id)
     .bind(username)
     .bind(display)
+    .bind(role)
     .bind(wms_server::security::hash_password(TEST_PASSWORD, 600_000))
     .fetch_one(pool)
     .await
@@ -206,7 +223,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .fetch_one(pool)
     .await
     .expect("insert role");
-    for key in ["production.view", "production.edit"] {
+    for key in ["production.view", "production.submit", "production.judge"] {
         db::query("INSERT INTO app_role_permission(role_id, permission_key) VALUES ($1, $2)")
             .bind(role_id)
             .bind(key)
@@ -226,6 +243,34 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .await
         .expect("add membership");
     }
+    // A second account holds only the hand-over half. It proves the split is a
+    // permission boundary, not a UI convention.
+    let builder_role: i64 = db::query_scalar(
+        "INSERT INTO app_role(key, name) VALUES ('submit-only', 'Submit only') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("insert submit-only role");
+    for key in ["production.view", "production.submit"] {
+        db::query("INSERT INTO app_role_permission(role_id, permission_key) VALUES ($1, $2)")
+            .bind(builder_role)
+            .bind(key)
+            .execute(pool)
+            .await
+            .expect("grant submit permission");
+    }
+    let builder_id = insert_operator(pool, org_id, "builder", "Builder").await;
+    db::query(
+        "INSERT INTO project_member(org_id, user_id, project_id, role_id) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(org_id)
+    .bind(builder_id)
+    .bind(project_id)
+    .bind(builder_role)
+    .execute(pool)
+    .await
+    .expect("add builder membership");
+
     let batch_id: i64 = db::query_scalar(
         "INSERT INTO qac_import_batch(project_id, dataset_kind, source_name, source_sha256,
                                       source_sheet, project_code, row_count, mapping_revision)
@@ -236,15 +281,19 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .fetch_one(pool)
     .await
     .expect("insert batch");
-    db::query(
-        "INSERT INTO weld_map_row(project_id, weld_map_drawing_no, joint_no, piece_mark_no, batch_id)
-         VALUES ($1, 'WM-1', 'J-1', 'P-1', $2)",
-    )
-    .bind(project_id)
-    .bind(batch_id)
-    .execute(pool)
-    .await
-    .expect("insert joint");
+    for (joint, piece) in [("J-1", "P-1"), ("J-2", "P-2")] {
+        db::query(
+            "INSERT INTO weld_map_row(project_id, weld_map_drawing_no, joint_no, piece_mark_no, batch_id)
+             VALUES ($1, 'WM-1', $2, $3, $4)",
+        )
+        .bind(project_id)
+        .bind(joint)
+        .bind(piece)
+        .bind(batch_id)
+        .execute(pool)
+        .await
+        .expect("insert joint");
+    }
 
     let token = wms_server::auth::Sessions::new(pool)
         .sign_in("admin", TEST_PASSWORD, None)
@@ -255,6 +304,11 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .sign_in("outsider", TEST_PASSWORD, None)
         .await
         .expect("outsider signs in")
+        .access_token;
+    let builder = wms_server::auth::Sessions::new(pool)
+        .sign_in("builder", TEST_PASSWORD, None)
+        .await
+        .expect("builder signs in")
         .access_token;
     let state = |writes: bool, logging: bool| {
         wms_server::AppState::new(
@@ -290,9 +344,10 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         StatusCode::NOT_FOUND
     );
 
+    // Construction's half: declare Cutting done and hand it to QC.
     let body = json!({
         "weldMapDrawingNo": "WM-1", "jointNo": "J-1",
-        "stage": "Cutting", "status": "Passed", "eventDate": "2026-11-28"
+        "stage": "Cutting", "status": "Submitted", "eventDate": "2026-11-28"
     });
     let key = uuid::Uuid::new_v4().to_string();
     let created = send(
@@ -313,9 +368,10 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(created.1["warnings"], json!([]));
     assert!(created.1["recoveryAction"].is_null());
     assert!(created.1["userMessage"].is_null());
-    assert_eq!(created.1["data"]["currentStage"], "Dimension");
+    assert_eq!(created.1["data"]["currentStage"], "Cutting");
     assert_eq!(created.1["data"]["allPassed"], false);
     assert_eq!(created.1["data"]["stages"][0]["stage"], "Cutting");
+    assert_eq!(created.1["data"]["stages"][0]["status"], "Submitted");
     let operation_id = created.1["operationId"].as_str().unwrap().to_string();
 
     // A replay with the same key and bytes returns the STORED response, not a
@@ -335,6 +391,44 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(event_count(pool).await, 1);
     assert_eq!(audit_count(pool).await, 1);
 
+    // The hand-over is Construction's fact. An account holding only that half
+    // cannot turn it into a QC verdict — the 403 comes from the permission, not
+    // from a UI convention.
+    let builder_cannot_judge = send(
+        &app,
+        &builder,
+        "/api/v1/projects/WM/joint-production:record",
+        json!({
+            "weldMapDrawingNo": "WM-1", "jointNo": "J-1",
+            "stage": "Cutting", "status": "Passed", "eventDate": "2026-11-28"
+        }),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(
+        builder_cannot_judge.0,
+        StatusCode::FORBIDDEN,
+        "{builder_cannot_judge:?}"
+    );
+    assert_eq!(event_count(pool).await, 1);
+
+    // QC accepts the hand-over: this is the only write that moves the step.
+    let accepted = send(
+        &app,
+        &token,
+        "/api/v1/projects/WM/joint-production:record",
+        json!({
+            "weldMapDrawingNo": "WM-1", "jointNo": "J-1",
+            "stage": "Cutting", "status": "Passed", "eventDate": "2026-11-28"
+        }),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(accepted.0, StatusCode::CREATED, "{accepted:?}");
+    assert_eq!(accepted.1["data"]["currentStage"], "Dimension");
+    assert_eq!(event_count(pool).await, 2);
+    assert_eq!(audit_count(pool).await, 2);
+
     // A later stage cannot be recorded before the pipeline reaches it.
     let too_early = json!({
         "weldMapDrawingNo": "WM-1", "jointNo": "J-1",
@@ -350,7 +444,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .await;
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(refused.1["error"]["code"], "rejected_by_rule");
-    assert_eq!(event_count(pool).await, 1);
+    assert_eq!(event_count(pool).await, 2);
 
     // Cross-org project codes are 404 before membership or permission is judged.
     let cross_org = send(
@@ -381,8 +475,31 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(next.0, StatusCode::CREATED, "{next:?}");
     assert_eq!(next.1["data"]["currentStage"], "FitUp");
     assert_ne!(next.1["operationId"], json!(operation_id));
-    assert_eq!(event_count(pool).await, 2);
-    assert_eq!(audit_count(pool).await, 2);
+    assert_eq!(event_count(pool).await, 3);
+    assert_eq!(audit_count(pool).await, 3);
+
+    // "Start fabrication" on a selection: one transaction, one skipped row.
+    // J-1 has already moved past Cutting; J-2 has not started.
+    let batch = send(
+        &app,
+        &token,
+        "/api/v1/projects/WM/joint-production:submit-batch",
+        json!({
+            "stage": "Cutting",
+            "joints": [
+                {"weldMapDrawingNo": "WM-1", "jointNo": "J-1"},
+                {"weldMapDrawingNo": "WM-1", "jointNo": "J-2"}
+            ],
+            "eventDate": "2026-11-30"
+        }),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .await;
+    assert_eq!(batch.0, StatusCode::CREATED, "{batch:?}");
+    assert_eq!(batch.1["submitted"], 1);
+    assert_eq!(batch.1["skipped"][0]["jointNo"], "J-1");
+    assert_eq!(event_count(pool).await, 4);
+    assert_eq!(audit_count(pool).await, 4);
 
     // Report downloads are GETs but append export_log + audit facts when the
     // capability is enabled. Shadow mode (the default) stays no-commit.

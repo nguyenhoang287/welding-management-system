@@ -751,6 +751,13 @@ async fn get_json(app: &Router, token: &str, path: &str) -> Value {
         )
         .await
         .expect("response");
-    assert_eq!(response.status(), StatusCode::OK, "request failed: {path}");
-    serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "request failed: {path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
 }

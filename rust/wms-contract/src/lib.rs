@@ -96,16 +96,21 @@ pub enum JointStage {
     Welding,
     Visual,
     NDT,
+    /// The final dimensional check AFTER NDT. The earlier `Dimension` keeps its
+    /// stored spelling because rows, workbooks and reports already carry it;
+    /// only the display label becomes "Dim Before Welding".
+    DimensionAfterWelding,
 }
 
 impl JointStage {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Cutting,
         Self::Dimension,
         Self::FitUp,
         Self::Welding,
         Self::Visual,
         Self::NDT,
+        Self::DimensionAfterWelding,
     ];
 
     pub fn label(self) -> &'static str {
@@ -116,6 +121,19 @@ impl JointStage {
             Self::Welding => "Welding",
             Self::Visual => "Visual",
             Self::NDT => "NDT",
+            Self::DimensionAfterWelding => "DimensionAfterWelding",
+        }
+    }
+
+    /// The words the screen and the reports use. `label()` stays the STORED
+    /// spelling, because existing workbooks and rows spell the first dimension
+    /// check "Dimension"; renaming it there would stop those files importing.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Dimension => "Dim Before Welding",
+            Self::FitUp => "Fit-up",
+            Self::DimensionAfterWelding => "Dim After Welding",
+            other => other.label(),
         }
     }
 
@@ -130,6 +148,7 @@ impl JointStage {
             "Welding" => Some(Self::Welding),
             "Visual" => Some(Self::Visual),
             "NDT" => Some(Self::NDT),
+            "DimensionAfterWelding" => Some(Self::DimensionAfterWelding),
             _ => None,
         }
     }
@@ -137,6 +156,9 @@ impl JointStage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum JointStageStatus {
+    /// Construction has finished the step and handed it to QC. It is a fact of
+    /// the hand-over, not a verdict: only QC may move it to Passed or Failed.
+    Submitted,
     Passed,
     Failed,
 }
@@ -145,6 +167,15 @@ pub enum JointStageStatus {
 pub struct JointStageStateDto {
     pub stage: JointStage,
     pub status: JointStageStatus,
+    /// The id of the newest event for this stage. The client needs it to order
+    /// a hand-over against the rejection that preceded it when it replays the
+    /// outbox offline; the server always sets it.
+    #[serde(
+        rename = "lastEventId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_event_id: Option<i64>,
     #[serde(rename = "eventDate")]
     pub event_date: Option<NaiveDate>,
     #[serde(rename = "welderName")]
@@ -194,6 +225,44 @@ pub struct RecordStageRequest {
     pub welder_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+}
+
+/// One joint in a bulk hand-over from the Weld Map screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JointKey {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+}
+
+/// "Start fabrication" on a selection of joints: one request, one transaction,
+/// one audit entry. A joint already past the requested step is reported in
+/// `skipped` instead of failing the whole batch — the person selected a block,
+/// and one stale row must not undo the rest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitStageBatchRequest {
+    pub stage: JointStage,
+    pub joints: Vec<JointKey>,
+    #[serde(rename = "eventDate", skip_serializing_if = "Option::is_none")]
+    pub event_date: Option<NaiveDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitStageSkip {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubmitStageBatchResult {
+    pub submitted: i32,
+    pub skipped: Vec<SubmitStageSkip>,
 }
 
 /// One row of a joint stage history, oldest first. Mirrors the .NET

@@ -96,27 +96,39 @@ pub fn apply_optimistically(joints: &mut [JointProductionDto], request: &RecordS
         joint.weld_map_drawing_no == request.weld_map_drawing_no
             && joint.joint_no == request.joint_no
     }) {
+        // The server assigns the real id. Locally a monotonic guess is enough:
+        // the flow only compares "is this hand-over newer than the rejection it
+        // follows", and the next server read replaces the guess.
+        let next_id = joint
+            .stages
+            .iter()
+            .filter_map(|state| state.last_event_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
         if let Some(state) = joint
             .stages
             .iter_mut()
             .find(|state| state.stage == request.stage)
         {
             state.status = request.status;
+            state.last_event_id = Some(next_id);
             state.event_date = request.event_date;
             state.notes = request.notes.clone();
         } else {
             joint.stages.push(wms_contract::JointStageStateDto {
                 stage: request.stage,
                 status: request.status,
+                last_event_id: Some(next_id),
                 event_date: request.event_date,
                 welder_name: None,
                 notes: request.notes.clone(),
             });
         }
-        let summary = wms_core::summarize_states(&joint.stages);
-        joint.current_stage = summary.current_stage;
-        joint.all_passed = summary.all_passed;
-        joint.any_failed = summary.any_failed;
+        let flow = wms_core::derive_flow_states(&joint.stages);
+        joint.current_stage = flow.current_stage;
+        joint.all_passed = flow.all_passed;
+        joint.any_failed = flow.any_failed;
     }
 }
 

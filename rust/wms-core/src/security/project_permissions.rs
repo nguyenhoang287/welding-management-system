@@ -20,6 +20,12 @@ pub const QUALITY_VIEW: &str = "quality.view";
 pub const QUALITY_EDIT: &str = "quality.edit";
 pub const QUALITY_APPROVE: &str = "quality.approve";
 pub const PRODUCTION_VIEW: &str = "production.view";
+/// Construction's half of the hand-over: declaring a work step done.
+pub const PRODUCTION_SUBMIT: &str = "production.submit";
+/// QC's half: accepting or rejecting a step that is waiting for inspection.
+pub const PRODUCTION_JUDGE: &str = "production.judge";
+/// The old single-voice key. Kept so stored assignments survive, but reserved:
+/// it no longer grants either half of the hand-over.
 pub const PRODUCTION_EDIT: &str = "production.edit";
 pub const WPS_VIEW: &str = "wps.view";
 pub const WPS_EDIT: &str = "wps.edit";
@@ -29,7 +35,7 @@ pub const TASK_VIEW: &str = "task.view";
 pub const TASK_EDIT: &str = "task.edit";
 pub const EXPORT_RUN: &str = "export.run";
 
-pub const ALL_KEYS: [&str; 21] = [
+pub const ALL_KEYS: [&str; 23] = [
     PROJECT_VIEW,
     PROJECT_EDIT,
     DRAWING_VIEW,
@@ -40,6 +46,8 @@ pub const ALL_KEYS: [&str; 21] = [
     WELDMAP_EDIT,
     WELDMAP_IMPORT,
     PRODUCTION_VIEW,
+    PRODUCTION_SUBMIT,
+    PRODUCTION_JUDGE,
     PRODUCTION_EDIT,
     QUALITY_VIEW,
     QUALITY_EDIT,
@@ -53,7 +61,8 @@ pub const ALL_KEYS: [&str; 21] = [
     EXPORT_RUN,
 ];
 
-pub const RESERVED_KEYS: [&str; 8] = [
+pub const RESERVED_KEYS: [&str; 9] = [
+    PRODUCTION_EDIT,
     WELDMAP_EDIT,
     WPS_VIEW,
     WPS_EDIT,

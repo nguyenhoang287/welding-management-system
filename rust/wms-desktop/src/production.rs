@@ -787,19 +787,18 @@ impl PartialEq for StoreHandle {
 /// current one is offered, because a failure found on a passed step is how the
 /// pipeline walks back for rework. A step ahead of the pipeline is not, because
 /// nothing not yet reached can have a verdict.</para>
-fn recordable_stages(summary: &wms_core::JointStageSummary) -> Vec<JointStage> {
-    let Some(current) = summary.current_stage else {
-        // Every step has passed. A FAILED verdict on any of them is exactly how
-        // the pipeline re-opens, so all six stay on offer; `can_record` still
-        // refuses a PASSING verdict on a finished joint.
-        return JointStage::ALL.to_vec();
-    };
-    let reached = JointStage::ALL
-        .iter()
-        .position(|candidate| *candidate == current)
-        .map(|index| index + 1)
-        .unwrap_or(1);
-    JointStage::ALL[..reached].to_vec()
+fn recordable_stages(flow: &wms_core::JointFlow) -> Vec<JointStage> {
+    match flow.current_stage {
+        // The hand-over has one step on offer: the one whose turn it is.
+        Some(current) => vec![current],
+        // Every step passed. A FAILED verdict on a judged step is how a defect
+        // found after completion re-opens the record; the derivation then sends
+        // the joint back one step.
+        None => JointStage::ALL
+            .into_iter()
+            .filter(|stage| wms_core::judged(*stage))
+            .collect(),
+    }
 }
 
 #[component]
@@ -824,14 +823,14 @@ fn RecordDialog(
     #[props(!default)] on_blocked: EventHandler<usize>,
     #[props(!default)] on_error: EventHandler<String>,
 ) -> Element {
-    let summary = wms_core::summarize_states(&row.stages);
-    let current_stage = summary.current_stage;
+    let flow = wms_core::derive_flow_states(&row.stages);
+    let current_stage = flow.current_stage;
     // The current step unless the joint is finished — then the last one, because
     // that is where a re-opening failure is usually found.
     let default_stage = current_stage
         .or_else(|| JointStage::ALL.last().copied())
         .unwrap_or(JointStage::Cutting);
-    let offered = recordable_stages(&summary);
+    let offered = recordable_stages(&flow);
     let options: Vec<(String, String)> = offered
         .iter()
         .map(|candidate| {
@@ -850,6 +849,11 @@ fn RecordDialog(
     let mut status = use_signal(|| {
         if current_stage.is_none() {
             JointStageStatus::Failed
+        } else if current_stage
+            .is_some_and(|stage| wms_core::owner(stage) == wms_core::StageOwner::Construction)
+        {
+            // Construction's half: declaring the work done and handing it over.
+            JointStageStatus::Submitted
         } else {
             JointStageStatus::Passed
         }
@@ -907,10 +911,15 @@ fn RecordDialog(
                                 };
                                 stage.set(next);
                                 problem.set(None);
-                                status.set(if current_stage == Some(next) {
-                                    JointStageStatus::Passed
-                                } else {
+                                status.set(if current_stage == Some(next)
+                                    && wms_core::owner(next)
+                                        == wms_core::StageOwner::Construction
+                                {
+                                    JointStageStatus::Submitted
+                                } else if current_stage.is_none() {
                                     JointStageStatus::Failed
+                                } else {
+                                    JointStageStatus::Passed
                                 });
                             },
                         }
@@ -927,25 +936,38 @@ fn RecordDialog(
 
                     div { class: "field",
                         span { class: "field-label", "Result" }
-                        // Two choices, both worth a button of their own: a
-                        // dropdown holding "Passed / Failed" hides half the
-                        // decision behind a click. aria-pressed tells a screen
-                        // reader which one is armed.
-                        div { class: "seg",
-                            button {
-                                class: "seg-item",
-                                r#type: "button",
-                                disabled: Some(stage()) != current_stage,
-                                "aria-pressed": if status() == JointStageStatus::Passed { "true" } else { "false" },
-                                onclick: move |_| status.set(JointStageStatus::Passed),
-                                "Passed"
+                        // Construction's half is one declaration; QC's half is
+                        // the two-verdict choice. Showing both to both parties is
+                        // exactly what the old single-voice ledger looked like.
+                        if wms_core::owner(stage()) == wms_core::StageOwner::Construction
+                            && current_stage == Some(stage())
+                        {
+                            div { class: "seg",
+                                button {
+                                    class: "seg-item",
+                                    r#type: "button",
+                                    "aria-pressed": "true",
+                                    onclick: move |_| status.set(JointStageStatus::Submitted),
+                                    "Submit for QC"
+                                }
                             }
-                            button {
-                                class: "seg-item",
-                                r#type: "button",
-                                "aria-pressed": if status() == JointStageStatus::Failed { "true" } else { "false" },
-                                onclick: move |_| status.set(JointStageStatus::Failed),
-                                "Failed"
+                        } else {
+                            div { class: "seg",
+                                button {
+                                    class: "seg-item",
+                                    r#type: "button",
+                                    disabled: current_stage != Some(stage()),
+                                    "aria-pressed": if status() == JointStageStatus::Passed { "true" } else { "false" },
+                                    onclick: move |_| status.set(JointStageStatus::Passed),
+                                    "Passed"
+                                }
+                                button {
+                                    class: "seg-item",
+                                    r#type: "button",
+                                    "aria-pressed": if status() == JointStageStatus::Failed { "true" } else { "false" },
+                                    onclick: move |_| status.set(JointStageStatus::Failed),
+                                    "Failed"
+                                }
                             }
                         }
                         // The chosen result is stated once, in words, instead of
@@ -996,7 +1018,6 @@ fn RecordDialog(
                             let project_code = project_code.clone();
                             let drawing = drawing.clone();
                             let joint = joint.clone();
-                            let summary = summary.clone();
                             move |_| {
                                 if busy() { return; }
                                 let chosen = stage();
@@ -1004,9 +1025,22 @@ fn RecordDialog(
                                 // queue: a request it would refuse must not become
                                 // an outbox entry parked as failed, which would hold
                                 // every later write for this joint behind it.
-                                if let Err(message) =
-                                    wms_core::can_record(chosen, status(), &summary)
-                                {
+                                let verdict = if status() == JointStageStatus::Submitted {
+                                    wms_core::can_submit(chosen, &flow)
+                                } else if flow.all_passed {
+                                    // A finished record can be re-opened only by a
+                                    // failed verdict on a judged step.
+                                    if status() == JointStageStatus::Failed
+                                        && wms_core::judged(chosen)
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err("A finished joint can only be re-opened by a failed verdict on a judged step.".to_string())
+                                    }
+                                } else {
+                                    wms_core::can_judge(chosen, &flow)
+                                };
+                                if let Err(message) = verdict {
                                     problem.set(Some(message));
                                     return;
                                 }
@@ -1103,7 +1137,11 @@ fn RecordDialog(
                                 });
                             }
                         },
-                        "Record {crate::stage_label(stage())}"
+                        if status() == JointStageStatus::Submitted {
+                            "Submit {crate::stage_label(stage())}"
+                        } else {
+                            "Record {crate::stage_label(stage())}"
+                        }
                     }
                 }
             }
@@ -1124,6 +1162,7 @@ fn blank_as_dash(value: &str) -> String {
 
 fn status_label(status: JointStageStatus) -> &'static str {
     match status {
+        JointStageStatus::Submitted => "submitted for QC",
         JointStageStatus::Passed => "passed",
         JointStageStatus::Failed => "failed",
     }
@@ -1801,6 +1840,7 @@ mod tests {
             .map(|(stage, status)| JointStageStateDto {
                 stage: *stage,
                 status: *status,
+                last_event_id: None,
                 event_date: None,
                 welder_name: None,
                 notes: None,
@@ -1863,15 +1903,15 @@ mod tests {
         assert!(!is_stalled(&fresh));
     }
 
-    /// The dialog must offer the current step AND the ones already passed — the
-    /// repair loop records a failure where the defect was found — but never a step
-    /// the joint has not reached. The rule is `can_record`, kept where it lives.
+    /// The dialog offers exactly the step whose turn it is: a hand-over has one
+    /// action, a QC verdict has two, and a step ahead of the pipeline has none.
     #[test]
-    fn the_dialog_offers_the_current_step_and_the_passed_ones() {
-        let summary = wms_core::summarize_states(&[
+    fn the_dialog_offers_only_the_step_whose_turn_it_is() {
+        let flow = wms_core::derive_flow_states(&[
             JointStageStateDto {
                 stage: JointStage::Cutting,
                 status: JointStageStatus::Passed,
+                last_event_id: Some(1),
                 event_date: None,
                 welder_name: None,
                 notes: None,
@@ -1879,51 +1919,63 @@ mod tests {
             JointStageStateDto {
                 stage: JointStage::Dimension,
                 status: JointStageStatus::Passed,
+                last_event_id: Some(2),
                 event_date: None,
                 welder_name: None,
                 notes: None,
             },
         ]);
-        let offered = recordable_stages(&summary);
-        assert_eq!(
-            offered,
-            vec![
-                JointStage::Cutting,
-                JointStage::Dimension,
-                JointStage::FitUp
-            ]
-        );
+        let offered = recordable_stages(&flow);
+        assert_eq!(offered, vec![JointStage::FitUp]);
+        assert!(wms_core::can_submit(JointStage::FitUp, &flow).is_ok());
+        assert!(wms_core::can_submit(JointStage::Welding, &flow).is_err());
 
-        // Every offered step passes the domain rule for at least one verdict, and
-        // the step ahead of the pipeline passes for none of them.
-        for stage in &offered {
-            assert!(
-                wms_core::can_record(*stage, JointStageStatus::Failed, &summary).is_ok(),
-                "{stage:?} was offered but cannot carry a failure"
-            );
-        }
-        assert!(
-            wms_core::can_record(JointStage::Welding, JointStageStatus::Failed, &summary).is_err()
+        // A finished record offers only the judged steps, because a failed
+        // verdict there is how a late defect re-opens the pipeline.
+        let done = wms_core::derive_flow_states(
+            &JointStage::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, stage)| JointStageStateDto {
+                    stage,
+                    status: JointStageStatus::Passed,
+                    last_event_id: Some(index as i64 + 1),
+                    event_date: None,
+                    welder_name: None,
+                    notes: None,
+                })
+                .collect::<Vec<_>>(),
         );
+        let offered = recordable_stages(&done);
+        assert!(offered.contains(&JointStage::NDT));
+        assert!(!offered.contains(&JointStage::Welding));
     }
 
-    /// A joint with all six steps passed used to open a dialog with nothing in it,
-    /// so a defect found after NDT could not be recorded at all. All six steps stay
-    /// offered, and only a FAILED verdict is legal there.
+    /// A joint with every step passed used to open a dialog with nothing in it,
+    /// so a defect found after NDT could not be recorded at all. The judged steps
+    /// stay offered, because a FAILED verdict there is how the record re-opens.
     #[test]
     fn a_finished_joint_can_still_record_a_reopening_failure() {
-        let summary =
-            wms_core::summarize_states(&JointStage::ALL.map(|stage| JointStageStateDto {
-                stage,
-                status: JointStageStatus::Passed,
-                event_date: None,
-                welder_name: None,
-                notes: None,
-            }));
-        assert!(summary.all_passed);
-        assert_eq!(recordable_stages(&summary), JointStage::ALL.to_vec());
-        assert!(wms_core::can_record(JointStage::NDT, JointStageStatus::Failed, &summary).is_ok());
-        assert!(wms_core::can_record(JointStage::NDT, JointStageStatus::Passed, &summary).is_err());
+        let done = wms_core::derive_flow_states(
+            &JointStage::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, stage)| JointStageStateDto {
+                    stage,
+                    status: JointStageStatus::Passed,
+                    last_event_id: Some(index as i64 + 1),
+                    event_date: None,
+                    welder_name: None,
+                    notes: None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert!(done.all_passed);
+        let offered = recordable_stages(&done);
+        assert!(offered.contains(&JointStage::NDT));
+        assert!(!offered.contains(&JointStage::Welding));
+        assert!(wms_core::judged(JointStage::NDT));
+        assert!(!wms_core::judged(JointStage::Welding));
     }
 
     /// A transport blip the drain parked for later still counts as "this write is

@@ -197,3 +197,42 @@ và `wms.ps1` gom các bước setup về một entry point (`doctor` / `db` / `
   repo). Cả ba giờ đọc `CARGO_TARGET_DIR`, mặc định vẫn là `rust\target`.
 - `docs/admin-panel.md` còn lệnh `dotnet run`/`dotnet test` đã chết; đã đổi sang lệnh
   Rust thật (`wms-manager setup`, `cargo test`).
+
+## Đợt 14 — bàn giao hai phe cho pipeline mối hàn (02/12/2026)
+
+**Vấn đề:** pipeline cũ có một người ghi. Ai giữ `production.edit` cũng ghi thẳng
+`Passed/Failed` ở bước hiện tại, nên "QC nghiệm thu" chỉ là tên quyền, không phải sự kiện.
+Construction và QC dùng chung một tài khoản thì không có kiểm soát nào cả.
+
+**Đã làm:**
+
+- Migration `0023_weld_pipeline_handshake.sql`: `status` nhận `Submitted`; `stage` nhận
+  `DimensionAfterWelding` (mã `Dimension` giữ nguyên cho dữ liệu cũ); gán
+  `production.submit` / `production.judge` cho vai trò seed. `production.edit` thành
+  **reserved** trong catalogue code — dữ liệu gán cũ vẫn còn nhưng không còn hiệu lực.
+- `wms-core`: `StageOwner`, `StageState`, `JointFlow`, `derive_flow`, `can_submit`,
+  `can_judge`, `owner`, `judged`, `rework_target`. Bước hiện tại và người giữ suy dẫn
+  mỗi lần đọc; không lưu trạng thái thứ hai.
+- Pipeline 7 bước: `Cutting → Dimension (Dim Before Welding) → FitUp → Welding → Visual →
+  NDT → DimensionAfterWelding (Dim After Welding)`. `Welding` không có verdict riêng:
+  `Submitted(Welding)` tự đưa sang `Visual`.
+- ACC mới chuyển bước. REJ đưa mối hàn về bước trước (`rework_target`); riêng Visual giữ
+  Visual. Sau khi bước trước Passed lại, mối hàn quay lại bước bị REJ để làm/kiểm lại.
+- `:record` nhận cả ba status, chọn quyền theo status (`Submitted` ⇒ submit,
+  `Passed/Failed` ⇒ judge). Thêm `:submit-batch` cho "Bắt đầu gia công" trên một lựa chọn:
+  một transaction, dòng sai bước vào `skipped`, tối đa 500 dòng.
+- Desktop: dialog hiện có thêm nút **Submit for QC** khi bước đang là lượt của Construction;
+  optimistic update dùng `derive_flow_states` và `lastEventId`.
+
+**Đo được:**
+
+| | Trước | Sau |
+|---|---|---|
+| Bước pipeline | 6 | **7** |
+| Trạng thái mỗi bước | 2 (`Passed/Failed`) | **3** (`Submitted/Passed/Failed`) |
+| Endpoint phục vụ | 109 | **110** (`+ :submit-batch`) |
+| Test `wms-core` | 155 | **164** (+9 luật suy dẫn) |
+| Test workspace | 584 | **593** (+9 luật suy dẫn) |
+
+**Bằng chứng:** `cargo test -p wms-core` 164 PASS; `production_write` integration
+(submit → 403 cho tài khoản chỉ có submit → QC pass → batch skip) chạy trên scratch DB.

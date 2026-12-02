@@ -21,7 +21,7 @@ Baseline 01/12/2026: commit local, **không push** trừ khi được yêu cầu
 ```
 rust/               11 crate: contract · core · file · api · sync · storage · ui ·
                     desktop · server · manager · smoke
-db/migrations       SQL server, ledger `schema_migration`, tới 0022 (56 bảng)
+db/migrations       SQL server, ledger `schema_migration`, tới 0023 (56 bảng)
 db/migrations-admin ledger RIÊNG `admin_schema_migration`: 0001 admin_*, 0002 manager backup_history
 docs/               api-contract · admin-panel · desktop-sync-plan · rust-cutover-matrix ·
                     p5-cutover · p5-manager-parity · dotnet-removed (các plan cũ = lịch sử)
@@ -62,7 +62,7 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (02/12/2026): workspace **584 PASS / 0 fail** (wms-server 181, wms-core 155, wms-manager 50, wms-ui 3),
+Gate gần nhất (02/12/2026): workspace **593 PASS / 0 fail** (wms-server 181, wms-core 164, wms-manager 50, wms-ui 3),
 fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -108,9 +108,13 @@ fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.
   key `(project_id, weld_map_drawing_no, joint_no)`. Write là fact, idempotent user-scope; trùng
   `reportNo`/repair hoặc vi phạm luật → **422**, KHÔNG 409. Maker-checker chặn self-release hold.
   Job approval snapshot bất biến; qualification thiếu dữ liệu → `NotJudged`, không suy ra `Eligible`.
-- **Pipeline hàn**: 6 bước `Cutting→Dimension→FitUp→Welding→Visual→NDT` append-only trong
-  `joint_stage_event`, neo weld-map (`weld_map_drawing_no` + `joint_no`). Trạng thái hiện tại do
-  luật suy dẫn; UI optimistic dùng CHÍNH luật đó. Report 3 format tiếng Việt.
+- **Pipeline hàn**: 7 bước `Cutting→Dimension (Dim Before Welding)→FitUp→Welding→Visual→NDT→
+  DimensionAfterWelding (Dim After Welding)` append-only trong `joint_stage_event`, neo weld-map
+  (`weld_map_drawing_no` + `joint_no`). **Bàn giao hai phe**: `Submitted` = Construction gửi
+  (`production.submit`), `Passed/Failed` = QC chấm (`production.judge`); `production.edit` là reserved.
+  ACC mới chuyển bước; REJ về bước trước (`rework_target`), riêng Visual giữ Visual. `Welding` tự
+  sang `Visual` khi gửi. Trạng thái + người giữ suy dẫn bằng `wms_core::derive_flow`; UI optimistic
+  dùng CHÍNH luật đó. Report 3 format tiếng Việt (7 cột bước).
 - **Sync/outbox**: mọi write desktop đi qua outbox → `drain_outbox`, không gọi create trực tiếp.
   Cache invalidation ở `wms_sync::cache_keys`: thêm collection/endpoint mới phải thêm nhánh
   `invalidate_for`. Prefix LIKE có ESCAPE — mã dự án chứa `%`/`_` không được nới rộng phạm vi xoá.

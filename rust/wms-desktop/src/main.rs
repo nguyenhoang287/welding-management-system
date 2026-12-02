@@ -920,11 +920,12 @@ pub async fn refresh_counts(
 pub fn stage_label(stage: wms_contract::JointStage) -> &'static str {
     match stage {
         wms_contract::JointStage::Cutting => "Cutting",
-        wms_contract::JointStage::Dimension => "Dimension",
+        wms_contract::JointStage::Dimension => "Dim before welding",
         wms_contract::JointStage::FitUp => "Fit up",
         wms_contract::JointStage::Welding => "Welding",
         wms_contract::JointStage::Visual => "Visual",
         wms_contract::JointStage::NDT => "NDT",
+        wms_contract::JointStage::DimensionAfterWelding => "Dim after welding",
     }
 }
 
