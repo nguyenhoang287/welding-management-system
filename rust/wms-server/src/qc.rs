@@ -212,6 +212,7 @@ pub(crate) fn method_of_db(value: &str) -> Option<InspectionMethod> {
         "PT" => Some(InspectionMethod::PT),
         "PMI" => Some(InspectionMethod::PMI),
         "PWHT" => Some(InspectionMethod::PWHT),
+        "PAUT" => Some(InspectionMethod::PAUT),
         _ => None,
     }
 }
@@ -226,6 +227,7 @@ fn method_label(value: InspectionMethod) -> &'static str {
         InspectionMethod::PT => "PT",
         InspectionMethod::PMI => "PMI",
         InspectionMethod::PWHT => "PWHT",
+        InspectionMethod::PAUT => "PAUT",
     }
 }
 
@@ -980,6 +982,9 @@ async fn joint_required_methods(
     }
     if required("pt_percent") {
         methods.push(InspectionMethods::PT.to_string());
+    }
+    if required("paut_percent") {
+        methods.push(InspectionMethods::PAUT.to_string());
     }
     Ok(methods)
 }

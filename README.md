@@ -14,7 +14,7 @@ binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiế
 | **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
 | **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
 | **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **593 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **594 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
 
 ## Layout
 

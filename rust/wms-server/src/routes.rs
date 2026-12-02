@@ -61,6 +61,22 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
             get(get_weld_summary),
         )
         .route(
+            "/api/v1/projects/{code}/weld-summary:report",
+            get(export_weld_summary),
+        )
+        .route(
+            "/api/v1/projects/{code}/ndt-requests",
+            get(list_ndt_requests),
+        )
+        .route(
+            "/api/v1/projects/{code}/ndt-requests/{id}",
+            get(get_ndt_request),
+        )
+        .route(
+            "/api/v1/projects/{code}/ndt-requests/{id}/export",
+            get(export_ndt_request),
+        )
+        .route(
             "/api/v1/projects/{code}/joint-production:export",
             get(export_joint_production),
         )
@@ -361,6 +377,14 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
 
         if modules.allows(crate::config::WriteModules::QC) {
             api = api
+                .route(
+                    "/api/v1/projects/{code}/ndt-requests",
+                    post(create_ndt_request),
+                )
+                .route(
+                    "/api/v1/projects/{code}/ndt-requests/{id}/apply",
+                    post(apply_ndt_request),
+                )
                 // QC evidence writes: mounted ONLY with the write flag. The pure
                 // rules, gates, org fence and audit live in `qc`; the Idempotency-Key
                 // middleware already covers every POST here.
@@ -1091,6 +1115,67 @@ impl<T> PagedBody<T> {
     }
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct WeldSummaryReportQuery {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(rename = "drawingNo", default)]
+    drawing_no: Option<String>,
+    #[serde(default)]
+    holder: Option<String>,
+}
+
+/// The Vietnamese Weld Summary document in all three formats. Every matching
+/// joint is included — a signed record never stops at the first page.
+async fn export_weld_summary(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<WeldSummaryReportQuery>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(
+        &user,
+        &map,
+        &project.code,
+        crate::permissions::PRODUCTION_VIEW,
+    )?;
+    let format = wms_file::DocumentFormat::parse(query.format.as_deref()).map_err(|error| {
+        ApiError::validation(std::collections::BTreeMap::from([(
+            "format".to_string(),
+            error.to_string(),
+        )]))
+    })?;
+    let filter = crate::weld_summary::SummaryQuery {
+        drawing_no: query.drawing_no.clone(),
+        holder: query.holder.clone(),
+        stage: None,
+        q: None,
+        page: None,
+        page_size: None,
+    };
+    let rows = crate::weld_summary::report_rows(&state.pool, &project, &filter).await?;
+    let data = crate::weld_summary::report_data(
+        &project,
+        &rows,
+        query.drawing_no.as_deref(),
+        query.holder.as_deref(),
+    );
+    let rendered =
+        wms_file::render_data(format, &format!("wms-weld-summary-{}", project.code), &data)
+            .map_err(|error| ApiError::new_internal(error.to_string()))?;
+    Ok(axum::response::Response::builder()
+        .header(CONTENT_TYPE, rendered.content_type)
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", rendered.file_name),
+        )
+        .body(axum::body::Body::from(rendered.content))
+        .expect("report response"))
+}
 /// The read-only Weld Summary. Four project-wide queries, then aggregation in
 /// Rust — no per-joint database round trip.
 async fn get_weld_summary(
@@ -1497,6 +1582,95 @@ async fn record_joint_stage(
     Ok((StatusCode::CREATED, Json(result)))
 }
 
+async fn list_ndt_requests(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+) -> ApiResult<Json<Vec<wms_contract::qc::NdtRequestDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    Ok(Json(
+        crate::ndt_request::list(&state.pool, project.id).await?,
+    ))
+}
+
+async fn get_ndt_request(
+    State(state): State<AppState>,
+    ApiPath((code, id)): ApiPath<(String, i64)>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+) -> ApiResult<Json<wms_contract::qc::NdtRequestDto>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    let rows = crate::ndt_request::list(&state.pool, project.id).await?;
+    rows.into_iter()
+        .find(|row| row.id == id)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("The NDT request was not found."))
+}
+
+async fn export_ndt_request(
+    State(state): State<AppState>,
+    ApiPath((code, id)): ApiPath<(String, i64)>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    let content = crate::ndt_request::export(&state.pool, &project, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("The NDT request was not found."))?;
+    let name = format!("ndt-request-{}-{}.xlsx", project.code, id);
+    Ok(axum::response::Response::builder()
+        .header(
+            CONTENT_TYPE,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .body(axum::body::Body::from(content))
+        .expect("xlsx response"))
+}
+
+async fn create_ndt_request(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::qc::CreateNdtRequestRequest>,
+) -> ApiResult<(StatusCode, Json<wms_contract::qc::CreateNdtRequestResult>)> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    let map = crate::materials::load_permission_map(&state.pool, &user, &project.code).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_EDIT)?;
+    let result = crate::ndt_request::create(&state.pool, &project, &request, &user).await?;
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+async fn apply_ndt_request(
+    State(state): State<AppState>,
+    ApiPath((code, id)): ApiPath<(String, i64)>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+) -> ApiResult<Json<wms_contract::qc::ApplyNdtRequestResult>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_EDIT)?;
+    crate::permission_gate::ensure(
+        &user,
+        &map,
+        &project.code,
+        crate::permissions::PRODUCTION_JUDGE,
+    )?;
+    let result = crate::ndt_request::apply(&state.pool, &project, id, &user).await?;
+    Ok(Json(result))
+}
 /// Start fabrication on a selection of joints. One transaction; a joint that is
 /// not at the requested step is reported in `skipped` instead of failing the
 /// whole block.

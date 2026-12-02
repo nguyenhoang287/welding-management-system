@@ -77,6 +77,7 @@ pub fn WeldSummary(
     api: ReadSignal<Arc<WmsApi>>,
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
+    #[props(default)] on_notice: EventHandler<String>,
 ) -> Element {
     let mut rows = use_signal(Vec::<WeldSummaryRowDto>::new);
     let mut loading = use_signal(|| true);
@@ -86,6 +87,8 @@ pub fn WeldSummary(
     let mut search = use_signal(String::new);
     let mut selected = use_signal(|| None::<WeldSummaryRowDto>);
     let mut reload = use_signal(|| 0u32);
+    let folder = use_signal(|| crate::files::ExportFolder(None));
+    let exporting = use_signal(|| false);
 
     let loader_code = project_code.clone();
 
@@ -184,6 +187,25 @@ pub fn WeldSummary(
                 class: "btn",
                 onclick: move |_| reload += 1,
                 if offline() { "Retry (offline)" } else { "Reload" }
+            }
+            for format in ["xlsx", "pdf", "docx"] {
+                button {
+                    key: "{format}",
+                    class: "btn",
+                    onclick: {
+                        let client = api.read().clone();
+                        let code = project_code.clone();
+                        let path = format!(
+                            "/api/v1/projects/{}/weld-summary:report?format={format}",
+                            urlencoding::encode(&code)
+                        );
+                        let on_error = on_error;
+                        move |_| crate::files::save_download(
+                            client.clone(), path.clone(), folder, exporting, on_notice, on_error,
+                        )
+                    },
+                    "Export {format}"
+                }
             }
         }
 

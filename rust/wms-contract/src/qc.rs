@@ -14,10 +14,11 @@ pub enum InspectionMethod {
     PT,
     PMI,
     PWHT,
+    PAUT,
 }
 
 impl InspectionMethod {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::FitUp,
         Self::VT,
         Self::RT,
@@ -26,6 +27,7 @@ impl InspectionMethod {
         Self::PT,
         Self::PMI,
         Self::PWHT,
+        Self::PAUT,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl InspectionMethod {
             Self::PT => "PT",
             Self::PMI => "PMI",
             Self::PWHT => "PWHT",
+            Self::PAUT => "PAUT",
         }
     }
 }
@@ -605,4 +608,66 @@ mod tests {
         assert!(blockers.contains(&ApprovalBlocker::SelfApproval));
         assert!(approval_blockers(true, false, 0, 7, 8, 1).is_empty());
     }
+}
+
+/// One line of an NDT Request: the inspection is created Pending, and the
+/// vendor fills Result/ReportNo into the same workbook that comes back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NdtRequestLineDto {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+    pub method: String,
+    #[serde(rename = "coveragePercent")]
+    #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
+    pub coverage_percent: Option<Decimal>,
+    #[serde(rename = "requestId")]
+    pub request_id: String,
+    pub result: Option<String>,
+    #[serde(rename = "reportNo")]
+    pub report_no: Option<String>,
+}
+
+/// The Request document: header plus its Pending inspection lines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NdtRequestDto {
+    pub id: i64,
+    #[serde(rename = "requestNo")]
+    pub request_no: String,
+    #[serde(rename = "requestDate")]
+    pub request_date: NaiveDate,
+    #[serde(rename = "issuedTo")]
+    pub issued_to: Option<String>,
+    pub notes: Option<String>,
+    #[serde(rename = "createdAt", serialize_with = "wire_time")]
+    pub created_at: DateTime<Utc>,
+    pub lines: Vec<NdtRequestLineDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateNdtRequestRequest {
+    pub joints: Vec<crate::JointKey>,
+    #[serde(rename = "requestDate", skip_serializing_if = "Option::is_none")]
+    pub request_date: Option<NaiveDate>,
+    #[serde(rename = "requestNo", skip_serializing_if = "Option::is_none")]
+    pub request_no: Option<String>,
+    #[serde(rename = "issuedTo", skip_serializing_if = "Option::is_none")]
+    pub issued_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateNdtRequestResult {
+    pub request: NdtRequestDto,
+    pub skipped: Vec<crate::SubmitStageSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyNdtRequestResult {
+    pub passed: i32,
+    pub failed: i32,
+    #[serde(rename = "notReady")]
+    pub not_ready: Vec<String>,
 }

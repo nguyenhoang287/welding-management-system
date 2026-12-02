@@ -363,6 +363,47 @@ impl WmsApi {
         .await
     }
 
+    /// Create an NDT Request from a selection of joints at the NDT step.
+    pub async fn create_ndt_request(
+        &self,
+        project_code: &str,
+        request: &wms_contract::qc::CreateNdtRequestRequest,
+    ) -> Result<wms_contract::qc::CreateNdtRequestResult, ApiFailure> {
+        self.post(
+            &format!("/api/v1/projects/{}/ndt-requests", encode(project_code)),
+            request,
+        )
+        .await
+    }
+
+    /// List the NDT Requests of this project.
+    pub async fn ndt_requests(
+        &self,
+        project_code: &str,
+    ) -> Result<Vec<wms_contract::qc::NdtRequestDto>, ApiFailure> {
+        self.get(&format!(
+            "/api/v1/projects/{}/ndt-requests",
+            encode(project_code)
+        ))
+        .await
+    }
+
+    /// Turn the imported evidence into pipeline verdicts.
+    pub async fn apply_ndt_request(
+        &self,
+        project_code: &str,
+        id: i64,
+    ) -> Result<wms_contract::qc::ApplyNdtRequestResult, ApiFailure> {
+        self.post(
+            &format!(
+                "/api/v1/projects/{}/ndt-requests/{id}/apply",
+                encode(project_code)
+            ),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     /// The project's Weld Map column configuration — the headers the import
     /// matches against and the columns the grid shows. The envelope carries the
     /// project version because the settings live on the project row, so a write

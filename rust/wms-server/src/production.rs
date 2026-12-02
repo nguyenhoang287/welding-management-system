@@ -59,7 +59,7 @@ fn parse_status(value: &str) -> JointStageStatus {
 /// One append plus its audit row, shared by the single write and the batch so
 /// the two cannot describe the same fact differently.
 #[allow(clippy::too_many_arguments)]
-async fn insert_event(
+pub(crate) async fn insert_event(
     tx: &mut PgConnection,
     project: &crate::materials::ProjectRef,
     drawing_no: &str,
@@ -166,7 +166,7 @@ pub async fn list_events(
         })
         .collect())
 }
-async fn load_state(
+pub(crate) async fn load_state(
     executor: &mut PgConnection,
     project_id: i64,
     drawing_no: &str,

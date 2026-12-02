@@ -167,7 +167,7 @@ async fn migrations_are_idempotent_and_leave_the_contract_schema() {
         .fetch_one(&pool)
         .await
         .expect("count public tables");
-        assert_eq!(table_count, 56, "the contract schema must stay complete");
+        assert_eq!(table_count, 57, "the contract schema must stay complete");
         let ledger_count: i64 = db::query_scalar("SELECT count(*) FROM schema_migration")
             .fetch_one(&pool)
             .await

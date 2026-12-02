@@ -335,6 +335,7 @@ pub fn Production(
     /// nav item of its own.
     #[props(default)]
     on_open_evidence: EventHandler<()>,
+    #[props(default)] on_open_ndt: EventHandler<()>,
 ) -> Element {
     let mut rows = use_signal(Vec::<JointProductionDto>::new);
     // The server's own count for the project. It is what the page head states,
@@ -479,6 +480,11 @@ pub fn Production(
                 class: "btn",
                 onclick: move |_| on_open_evidence.call(()),
                 "QC evidence"
+            }
+            button {
+                class: "btn",
+                onclick: move |_| on_open_ndt.call(()),
+                "NDT requests"
             }
             button {
                 class: "btn primary",

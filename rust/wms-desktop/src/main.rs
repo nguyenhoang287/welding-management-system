@@ -34,6 +34,7 @@ use wms_sync::SyncStore;
 mod dashboard;
 mod files;
 mod logging;
+mod ndt;
 mod pending;
 mod pending_writes;
 mod production;
@@ -632,6 +633,16 @@ fn App() -> Element {
                             on_error: move |message| notify_error.call(message),
                             on_notice: move |message| notify.call(message),
                             on_open_evidence: move |_| route.set(Route::Quality),
+                            on_open_ndt: move |_| route.set(Route::NdtRequests),
+                        }
+                    },
+                    Route::NdtRequests => rsx! {
+                        ndt::NdtRequests {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
                         }
                     },
                     Route::WeldSummary => rsx! {
@@ -640,6 +651,7 @@ fn App() -> Element {
                             api: api.read().clone(),
                             store: store.read().clone(),
                             on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
                         }
                     },
                     Route::WeldMap => rsx! {

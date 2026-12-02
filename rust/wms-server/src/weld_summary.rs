@@ -278,13 +278,13 @@ fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
     (methods.into_values().collect(), complete)
 }
 
-/// The Weld Summary page. Filters run AFTER derivation so `holder` and
-/// `stage` mean exactly what the Production board means.
-pub async fn list(
+/// All matching rows, unpaginated. The report needs every joint, not the
+/// first page; a signed fabrication record must not silently stop at 200 rows.
+async fn collect(
     pool: &PgPool,
     project: &ProjectRef,
     query: &SummaryQuery,
-) -> ApiResult<crate::routes::PagedBody<WeldSummaryRowDto>> {
+) -> ApiResult<Vec<WeldSummaryRowDto>> {
     let joints = load(pool, project.id).await?;
     let drawing = query
         .drawing_no
@@ -400,13 +400,135 @@ pub async fn list(
         });
     }
 
-    let total = items.len() as i64;
+    Ok(items)
+}
+
+/// The Weld Summary page. Filters run AFTER derivation so `holder` and
+/// `stage` mean exactly what the Production board means.
+pub async fn list(
+    pool: &PgPool,
+    project: &ProjectRef,
+    query: &SummaryQuery,
+) -> ApiResult<crate::routes::PagedBody<WeldSummaryRowDto>> {
+    let all = collect(pool, project, query).await?;
+    let total = all.len() as i64;
     let start = (query.page() - 1) * query.size();
-    let items = items.into_iter().skip(start).take(query.size()).collect();
+    let items = all.into_iter().skip(start).take(query.size()).collect();
     Ok(crate::routes::PagedBody::new(
         items,
         total,
         query.page() as i32,
         query.size() as i32,
     ))
+}
+
+/// Every matching row for the report, in the same order as the screen.
+pub async fn report_rows(
+    pool: &PgPool,
+    project: &ProjectRef,
+    query: &SummaryQuery,
+) -> ApiResult<Vec<WeldSummaryRowDto>> {
+    collect(pool, project, query).await
+}
+
+/// The Vietnamese Weld Summary report: identity, the derived pipeline picture
+/// and the QC roll-up in one structured document.
+pub fn report_data(
+    project: &ProjectRef,
+    rows: &[WeldSummaryRowDto],
+    drawing_filter: Option<&str>,
+    holder_filter: Option<&str>,
+) -> wms_file::ReportData {
+    use wms_contract::StageHolder;
+    use wms_file::{ReportCell, ReportColumn};
+
+    let headings = [
+        "Bản vẽ",
+        "Mối hàn",
+        "Piece mark",
+        "WPS",
+        "Bước hiện tại",
+        "Người giữ",
+        "Cắt",
+        "Đo trước hàn",
+        "Ráp kiểm",
+        "Hàn",
+        "Visual",
+        "NDT",
+        "Đo sau hàn",
+        "QC",
+        "Hold",
+    ];
+    let widths = [
+        2.2, 1.4, 2.0, 1.6, 2.2, 1.8, 1.8, 2.0, 1.8, 1.8, 1.8, 1.8, 2.0, 1.4, 1.0,
+    ];
+    let mut data = wms_file::ReportData::new(
+        "TỔNG HỢP MỐI HÀN",
+        &project.code,
+        &project.name,
+        chrono::Utc::now(),
+    )
+    .sheet_name("Tong hop moi han")
+    .columns(
+        headings
+            .into_iter()
+            .enumerate()
+            .map(|(index, heading)| ReportColumn::new(heading).width(widths[index]).centered()),
+    );
+    if let Some(drawing) = drawing_filter.filter(|value| !value.trim().is_empty()) {
+        data = data.filter("Bản vẽ", drawing);
+    }
+    if let Some(holder) = holder_filter.filter(|value| !value.trim().is_empty()) {
+        data = data.filter("Người giữ", holder);
+    }
+    for row in rows {
+        let verdict = |stage: JointStage| -> String {
+            row.stages
+                .iter()
+                .find(|state| state.stage == stage)
+                .map(|state| match state.status {
+                    wms_contract::JointStageStatus::Submitted => "Chờ QC".to_string(),
+                    wms_contract::JointStageStatus::Passed => "Đạt".to_string(),
+                    wms_contract::JointStageStatus::Failed => "Hỏng".to_string(),
+                })
+                .unwrap_or_else(|| "—".to_string())
+        };
+        let holder = match row.holder {
+            Some(StageHolder::Construction) => "Construction",
+            Some(StageHolder::Qc) => "QC",
+            None => "Xong",
+        };
+        let current = row
+            .current_stage
+            .map(crate::production_report::stage_label)
+            .unwrap_or("Xong");
+        let current_cell = if row.any_failed {
+            ReportCell::failure(current)
+        } else {
+            current.into()
+        };
+        data = data.row(vec![
+            row.weld_map_drawing_no.clone().into(),
+            row.joint_no.clone().into(),
+            row.piece_mark_no.clone().unwrap_or_default().into(),
+            row.wps_no.clone().unwrap_or_default().into(),
+            current_cell,
+            holder.into(),
+            verdict(JointStage::Cutting).into(),
+            verdict(JointStage::Dimension).into(),
+            verdict(JointStage::FitUp).into(),
+            verdict(JointStage::Welding).into(),
+            verdict(JointStage::Visual).into(),
+            verdict(JointStage::NDT).into(),
+            verdict(JointStage::DimensionAfterWelding).into(),
+            (if row.qc_complete {
+                "Đầy đủ"
+            } else {
+                "Chưa đủ"
+            })
+            .into(),
+            row.open_hold_count.to_string().into(),
+        ]);
+    }
+    data
 }

@@ -1,7 +1,7 @@
 # Weld Map ba phân vùng — Weld Map · Weld Production Control · Weld Summary
 
 **Ngày:** 02/12/2026 (bản 2 — sau khi chốt 5 điểm)
-**Trạng thái:** S1 + S2 **đã triển khai 02/12/2026** (migration 0023, luật suy dẫn, `/weld-summary`, 3 nav); S3–S4 còn là kế hoạch
+**Trạng thái:** S1 – S4 **đã triển khai 02/12/2026** (migration 0023 + 0024, luật suy dẫn, `/weld-summary`, 3 nav, Request NDT, báo cáo 3 format)
 **Phạm vi:** `joint_stage_event`, `qc_inspection`, ba màn hình trong desktop
 **Ngoài phạm vi:** nhóm endpoint contract-only `item` / `ndt_result` / `assignment`, blob store
 
@@ -299,8 +299,8 @@ Weld Production Control
 |---|---|---|---|
 | **S1 ✅** | Migration 0023 (7 bước + `Submitted` + quyền); `derive_flow` / `can_submit` / `can_judge`; `:record` nhận cả ba status; `:submit-batch`; **nút Gửi bước tối thiểu trong dialog hiện có** để app không bị khoá | unit mọi nhánh; integration DB-gated 422/403/404 | tắt module `production` |
 | **S2 ✅** | `/weld-summary`; 3 nav + board; worklist `holder` | read model + optimistic; 3–4 query/trang | ẩn nav |
-| **S3** | Migration 0024 + `qc_ndt_request`; tạo/xuất Request; `:apply`; PAUT | import/export round-trip; verdict từ evidence | tắt module `qc` |
-| **S4** | Báo cáo Weld Summary xlsx/pdf/docx; docs `api-contract` §3.2b/§3.3b; `rust-cutover-matrix` | golden report + `verify-api.py` | — |
+| **S3 ✅** | Migration 0024 + `qc_ndt_request`; tạo/xuất Request; `:apply`; PAUT | import/export round-trip; verdict từ evidence | tắt module `qc` |
+| **S4 ✅** | Báo cáo Weld Summary xlsx/pdf/docx; docs `api-contract` §3.2b/§3.3b; `rust-cutover-matrix` | golden report + `verify-api.py` | — |
 
 Mỗi slice: `fmt → check → clippy → test`, cập nhật `docs/api-contract.md` trong cùng commit,
 ghi số test thật.

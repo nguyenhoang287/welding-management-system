@@ -240,5 +240,16 @@ mở từ nút trên board. Cache invalidate prefix `weld-summary` cho mọi ghi
 Endpoint phục vụ 110 → **111**; contract 193 → **194**. Test không đổi (bổ sung assertion vào
 `read_contract`, không thêm hàm test).
 
+**S3 + S4 (cùng đợt):** `0024_ndt_request.sql` (thêm PAUT vào 2 CHECK, bảng `qc_ndt_request`,
+FK `qc_inspection.ndt_request_id`). Endpoint `:submit-batch` → `POST/GET /ndt-requests`,
+`GET /ndt-requests/{id}/export`, `POST /ndt-requests/{id}/apply`, `GET /weld-summary:report`.
+Export Request chính là workbook import QC — nhà thầu điền Result/ReportNo rồi trả lại.
+PAUT vào catalogue contract/core/server; `InspectionMethods::ALL` 8 → 9.
+Desktop: màn NDT requests mở từ nút trên board (chọn lô → tạo Request → xuất → nhập → apply),
+và 3 nút xuất báo cáo trên Weld Summary.
+Test: `ndt_request` integration (tạo → export PK zip → apply 422 khi Pending → ghi result →
+apply 200 → verdict Passed). Gate: 593 → **594 PASS**. Endpoint phục vụ 111 → **117**;
+contract 194 → **200**.
+
 **Bằng chứng:** `cargo test -p wms-core` 164 PASS; `production_write` integration
 (submit → 403 cho tài khoản chỉ có submit → QC pass → batch skip) chạy trên scratch DB.

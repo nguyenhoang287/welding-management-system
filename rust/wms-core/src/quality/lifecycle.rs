@@ -35,11 +35,13 @@ impl InspectionMethods {
     pub const PT: &'static str = "PT";
     pub const PMI: &'static str = "PMI";
     pub const PWHT: &'static str = "PWHT";
+    /// Phased-array UT from the weld map's PAUT percentage column.
+    pub const PAUT: &'static str = "PAUT";
 
     /// Every known method. Ordinal equality, exactly like .NET's
     /// `StringComparer.Ordinal` lookup — the catalogue is code, the database
     /// only assigns, so an unknown string can never pass as a method.
-    pub const ALL: [&'static str; 8] = [
+    pub const ALL: [&'static str; 9] = [
         Self::FIT_UP,
         Self::VT,
         Self::RT,
@@ -48,6 +50,7 @@ impl InspectionMethods {
         Self::PT,
         Self::PMI,
         Self::PWHT,
+        Self::PAUT,
     ];
 
     pub fn is_known(method: Option<&str>) -> bool {
@@ -59,7 +62,7 @@ impl InspectionMethods {
     pub fn is_ndt(method: &str) -> bool {
         matches!(
             method,
-            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI
+            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT
         )
     }
 
@@ -71,7 +74,7 @@ impl InspectionMethods {
         match method {
             Self::FIT_UP => Some("FitUp"),
             Self::VT => Some("Visual"),
-            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI => Some("NDT"),
+            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT => Some("NDT"),
             _ => None,
         }
     }
@@ -1345,7 +1348,7 @@ mod tests {
     fn catalogues_match_the_dotnet_vocabularies() {
         assert_eq!(
             InspectionMethods::ALL,
-            ["FitUp", "VT", "RT", "UT", "MT", "PT", "PMI", "PWHT"]
+            ["FitUp", "VT", "RT", "UT", "MT", "PT", "PMI", "PWHT", "PAUT"]
         );
         assert!(InspectionMethods::is_known(Some("RT")));
         assert!(!InspectionMethods::is_known(Some("rt")));

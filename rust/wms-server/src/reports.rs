@@ -131,6 +131,7 @@ impl QcRow {
             wms_contract::qc::InspectionMethod::PT => "PT",
             wms_contract::qc::InspectionMethod::PMI => "PMI",
             wms_contract::qc::InspectionMethod::PWHT => "PWHT",
+            wms_contract::qc::InspectionMethod::PAUT => "PAUT",
         };
         let result = match evidence.result {
             wms_contract::qc::InspectionResult::Pending => "Pending",
