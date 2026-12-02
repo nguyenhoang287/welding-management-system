@@ -782,6 +782,60 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 
+/* --------------------------------------------------------------- board --- */
+/* One lane per drawing, seven step cells plus a terminal Done cell. The first
+   column and the header row stay put while the board scrolls sideways: a joint
+   without its drawing label is just another number. */
+.board { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
+.board-scroll { overflow-x: auto; }
+.board-grid {
+    display: grid;
+    grid-template-columns: 160px repeat(7, minmax(170px, 1fr)) 150px;
+    min-width: 1560px;
+}
+.board-corner, .stage-head {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 10px 12px; font-size: 12px; font-weight: 600;
+    letter-spacing: .03em; text-transform: uppercase; color: var(--muted);
+}
+.board-corner { left: 0; z-index: 3; border-right: 1px solid var(--border); }
+.stage-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    border-left: 1px solid var(--border);
+}
+.stage-head.done { background: var(--ok-soft); color: var(--ok-ink); }
+.stage-count { font-size: 11px; padding: 2px 6px; border-radius: 10px; background: var(--neutral-soft); }
+.stage-head.done .stage-count { background: var(--ok); color: var(--on-primary); }
+.lane-label {
+    position: sticky; left: 0; z-index: 1;
+    background: var(--surface); border-right: 1px solid var(--border);
+    border-bottom: 1px solid var(--border); padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 2px; min-width: 0;
+}
+.lane-name {
+    font-family: var(--mono); font-size: 13px; font-weight: 600;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.lane-count { font-size: 11px; color: var(--muted); }
+.stage-cell {
+    border-left: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    padding: 8px; display: flex; flex-direction: column; gap: 8px; min-height: 72px;
+}
+.stage-cell.cell-done { background: var(--ok-soft); }
+.board-card {
+    border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface);
+    padding: 8px; display: flex; flex-direction: column; gap: 5px; cursor: pointer;
+}
+.board-card:hover { border-color: var(--border-strong); background: var(--hover); }
+.card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.card-joint { font-family: var(--mono); font-size: 13px; font-weight: 600; }
+.card-sub, .card-meta, .card-badge, .card-flag { font-size: 11px; color: var(--muted); }
+.card-meta { display: flex; gap: 2px; flex-wrap: wrap; }
+.card-badge { padding: 2px 6px; border-radius: 10px; background: var(--neutral-soft); align-self: flex-start; }
+.card-flag { color: var(--warn-ink); font-weight: 600; }
+.board-card .btn.sm { align-self: flex-start; }
+
 @media (max-width: 1023.98px) {
     .shell { display: block; height: auto; min-height: 100vh; overflow: visible; }
     .page-shell > .page { overflow: visible; }

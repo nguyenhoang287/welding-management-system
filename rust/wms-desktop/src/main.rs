@@ -31,6 +31,7 @@ use wms_api::WmsApi;
 use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 
+mod board;
 mod dashboard;
 mod files;
 mod logging;

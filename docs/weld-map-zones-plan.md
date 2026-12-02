@@ -1,7 +1,7 @@
 # Weld Map ba phân vùng — Weld Map · Weld Production Control · Weld Summary
 
 **Ngày:** 02/12/2026 (bản 2 — sau khi chốt 5 điểm)
-**Trạng thái:** S1 – S4 **đã triển khai 02/12/2026** (migration 0023 + 0024, luật suy dẫn, `/weld-summary`, 3 nav, Request NDT, báo cáo 3 format)
+**Trạng thái:** S1 – S4 **đã triển khai 02/12/2026** (migration 0023 + 0024, luật suy dẫn, `/weld-summary`, 3 nav, Request NDT, báo cáo 3 format, board 7 bước trên cả hai màn)
 **Phạm vi:** `joint_stage_event`, `qc_inspection`, ba màn hình trong desktop
 **Ngoài phạm vi:** nhóm endpoint contract-only `item` / `ndt_result` / `assignment`, blob store
 
@@ -334,3 +334,20 @@ ghi số test thật.
 
 Không còn câu hỏi treo. Bước tiếp theo: **S1** — migration 0023 (7 bước + `Submitted` + quyền)
 → hàm suy dẫn trong `wms-core` → `:submit` / `:submit-batch` / đổi luật `:record` → test.
+
+---
+
+## 5. Board 7 bước (cập nhật sau khi chạy thử 02/12/2026)
+
+Khi chạy thử, cả **Weld Production Control** và **Weld Summary** mới chỉ là bảng grid các cột định danh (`PROJECTCODE`, `FACILITYCODE`, `AFCDRAWINGNO`, …) phải cuộn ngang — không trả lời được câu "mối hàn đang ở bước nào". Hai màn đã đổi sang **swimlane board** dùng chung `rust/wms-desktop/src/board.rs`:
+
+| Thành phần | Cách đọc |
+|---|---|
+| Một hàng (lane) | Một `weldMapDrawingNo`, hiện số mối hàn ở đầu hàng |
+| 7 cột | Đúng thứ tự `JointStage::ALL`: Cutting → Dim before → Fit-up → Welding → Visual → NDT → Dim after |
+| Cột **Done** | Các mối đã Passed cả 7 bước; vẫn bấm được để ghi lại lỗi phát hiện sau NDT |
+| Một thẻ | Một joint: trạng thái (Submitted/Passed/Failed/Rework/Stalled), phe giữ (Construction/QC), ngày hoạt động cuối |
+| Weld Production Control | Bấm thẻ/nút mở `RecordDialog` — vẫn đi qua outbox và luật `wms_core` |
+| Weld Summary | Bấm thẻ mở drawer timeline + QC evidence; lọc theo phe và theo bước; 3 nút xuất báo cáo |
+
+Board không tự suy luận bước: caller đưa vào `wms_core::derive_flow_states`, nên thẻ trên màn hình không thể lệch ledger dù có ghi offline chờ drain.

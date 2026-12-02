@@ -15,6 +15,7 @@ use wms_contract::{PagedResult, StageHolder, WeldSummaryRowDto};
 use wms_storage::SqliteStore;
 use wms_sync::{SyncStore, cache_keys};
 
+use crate::board::{self, CardView};
 use crate::ui::{EmptyState, Forbidden, PageHead, SkeletonRows};
 
 const PAGE_SIZE: i32 = 500;
@@ -55,6 +56,19 @@ fn method_verdict(complete: bool, pending: bool) -> &'static str {
     }
 }
 
+fn activity_label(date: Option<chrono::NaiveDate>) -> String {
+    let Some(date) = date else {
+        return "—".to_string();
+    };
+    let days = (crate::today::local_today() - date).num_days();
+    match days {
+        0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        n if n > 0 => format!("{n} d ago"),
+        _ => date.to_string(),
+    }
+}
+
 fn holder_text(holder: Option<StageHolder>) -> &'static str {
     match holder {
         Some(StageHolder::Construction) => "Construction",
@@ -84,6 +98,7 @@ pub fn WeldSummary(
     let mut offline = use_signal(|| false);
     let mut failure = use_signal(|| None::<WmsFailure>);
     let mut holder = use_signal(|| HolderFilter::All);
+    let mut stage_filter = use_signal(|| "All".to_string());
     let mut search = use_signal(String::new);
     let mut selected = use_signal(|| None::<WeldSummaryRowDto>);
     let mut reload = use_signal(|| 0u32);
@@ -167,6 +182,92 @@ pub fn WeldSummary(
                     .is_some_and(|wps| wps.to_ascii_lowercase().contains(&term))
         })
         .collect();
+    let stage_options: Vec<(String, String)> = {
+        let mut options = vec![
+            ("All".to_string(), "All steps".to_string()),
+            ("Done".to_string(), "Done".to_string()),
+        ];
+        for stage in board::STAGES {
+            options.push((format!("{stage:?}"), crate::stage_label(stage).to_string()));
+        }
+        options
+    };
+    let chosen_stage = stage_filter();
+    let visible: Vec<WeldSummaryRowDto> = visible
+        .into_iter()
+        .filter(|row| {
+            if chosen_stage == "All" {
+                true
+            } else if chosen_stage == "Done" {
+                row.all_passed
+            } else {
+                wms_contract::JointStage::parse(&chosen_stage)
+                    .is_some_and(|stage| row.current_stage == Some(stage))
+            }
+        })
+        .collect();
+    let (lanes, counts) = board::build_lanes(
+        &visible,
+        |row| &row.weld_map_drawing_no,
+        |row| &row.joint_no,
+        |row| {
+            if row.all_passed {
+                board::STAGES.len()
+            } else {
+                row.current_stage
+                    .and_then(|stage| {
+                        board::STAGES
+                            .iter()
+                            .position(|candidate| *candidate == stage)
+                    })
+                    .unwrap_or(0)
+            }
+        },
+        |row| {
+            let flow = wms_core::derive_flow_states(&row.stages);
+            let (state, tone) = if row.all_passed {
+                ("Done", "ok")
+            } else if row.any_failed {
+                ("Failed", "bad")
+            } else if flow.rework {
+                ("Rework", "warn")
+            } else if flow.current_stage.is_some_and(|stage| {
+                row.stages.iter().any(|item| {
+                    item.stage == stage && item.status == wms_contract::JointStageStatus::Submitted
+                })
+            }) {
+                ("Submitted", "info")
+            } else {
+                ("In progress", "info")
+            };
+            let badge = if row.open_hold_count > 0 {
+                format!("Hold {}", row.open_hold_count)
+            } else if row.qc_complete {
+                "QC complete".to_string()
+            } else if row.qc_methods.iter().any(|method| method.pending) {
+                "QC pending".to_string()
+            } else {
+                String::new()
+            };
+            let sub = row
+                .wps_no
+                .clone()
+                .or_else(|| row.piece_mark_no.clone())
+                .unwrap_or_default();
+            CardView {
+                key: format!("{}/{}", row.weld_map_drawing_no, row.joint_no),
+                joint: row.joint_no.clone(),
+                sub,
+                state: state.to_string(),
+                tone: tone.to_string(),
+                holder: holder_text(row.holder).to_string(),
+                activity: activity_label(row.last_activity_date),
+                rework: flow.rework,
+                badge,
+                action: String::new(),
+            }
+        },
+    );
     let shown = visible.len();
     let total = rows().len();
     let failure_now = failure();
@@ -222,6 +323,11 @@ pub fn WeldSummary(
                     }
                 }
             }
+            crate::ui::Select {
+                value: stage_filter(),
+                options: stage_options,
+                on_change: move |next| stage_filter.set(next),
+            }
             input {
                 class: "inp",
                 r#type: "search",
@@ -243,39 +349,20 @@ pub fn WeldSummary(
                 detail: Some("Import a Weld Map or check the filter.".to_string()),
             }
         } else {
-            div { class: "panel scroll",
-                table { class: "grid",
-                    thead {
-                        tr {
-                            th { "Drawing" }
-                            th { "Joint" }
-                            th { "Piece mark" }
-                            th { "WPS" }
-                            th { "Current step" }
-                            th { "Holder" }
-                            th { "QC" }
-                            th { "Hold" }
+            div { class: "card",
+                board::StageBoard {
+                    lanes,
+                    counts,
+                    on_card: move |key: String| {
+                        if let Some(row) = rows
+                            .read()
+                            .iter()
+                            .find(|row| format!("{}/{}", row.weld_map_drawing_no, row.joint_no) == key)
+                            .cloned()
+                        {
+                            selected.set(Some(row));
                         }
-                    }
-                    tbody {
-                        for row in visible {
-                            tr {
-                                key: "{row.weld_map_drawing_no}/{row.joint_no}",
-                                onclick: move |_| selected.set(Some(row.clone())),
-                                td { {row.weld_map_drawing_no.clone()} }
-                                td { {row.joint_no.clone()} }
-                                td { {row.piece_mark_no.clone().unwrap_or_else(|| "—".into())} }
-                                td { {row.wps_no.clone().unwrap_or_else(|| "—".into())} }
-                                td {
-                                    if row.rework { "↩ " }
-                                    {row.current_stage.map(crate::stage_label).unwrap_or("Done")}
-                                }
-                                td { {holder_text(row.holder)} }
-                                td { if row.qc_complete { "Complete" } else { "Open" } }
-                                td { {row.open_hold_count.to_string()} }
-                            }
-                        }
-                    }
+                    },
                 }
             }
         }

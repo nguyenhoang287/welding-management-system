@@ -30,8 +30,9 @@ use wms_contract::{
 use wms_storage::SqliteStore;
 use wms_sync::{OutboxStatus, SyncStore};
 
+use crate::board::{self, CardView};
 use crate::pending::{PendingStageWrite, apply_optimistically};
-use crate::ui::{self, EmptyState, Forbidden, PageHead, Pill, SkeletonRows};
+use crate::ui::{self, EmptyState, Forbidden, PageHead, SkeletonRows};
 use crate::weld_map_filter::{
     ColumnFilter, ColumnFilters, DisplayColumn, FilterValue, active_filter_count, default_columns,
     distinct_values, effective_columns, filter_rows, parse_number_bound,
@@ -465,6 +466,86 @@ pub fn Production(
     // empty project, whatever `total` happens to be.
     let failure = load_failure();
 
+    // The board is a different question from the register: WHERE each joint is,
+    // grouped by drawing. Both the card and the cell come from the SAME derived
+    // flow the server and the record dialog use, so an optimistic write cannot
+    // leave the card in a column the ledger disagrees with.
+    let (lanes, counts) = board::build_lanes(
+        &visible,
+        |row| &row.weld_map_drawing_no,
+        |row| &row.joint_no,
+        |row| {
+            if row.all_passed {
+                board::STAGES.len()
+            } else {
+                row.current_stage
+                    .and_then(|stage| {
+                        board::STAGES
+                            .iter()
+                            .position(|candidate| *candidate == stage)
+                    })
+                    .unwrap_or(0)
+            }
+        },
+        |row| {
+            let flow = wms_core::derive_flow_states(&row.stages);
+            let (state, tone) = if row.all_passed {
+                ("Done", "ok")
+            } else if row.any_failed {
+                ("Failed", "bad")
+            } else if is_stalled(row) {
+                ("Stalled", "warn")
+            } else if flow.current_stage.is_some_and(|stage| {
+                row.stages
+                    .iter()
+                    .any(|item| item.stage == stage && item.status == JointStageStatus::Submitted)
+            }) {
+                ("Submitted", "info")
+            } else {
+                ("In progress", "info")
+            };
+            let holder = match flow.holder {
+                Some(wms_core::StageOwner::Construction) => "Construction",
+                Some(wms_core::StageOwner::Qc) => "QC",
+                None => "Done",
+            };
+            let sub = row
+                .wps_no
+                .clone()
+                .or_else(|| row.piece_mark_no.clone())
+                .unwrap_or_default();
+            let action = if row.all_passed {
+                "Record failure".to_string()
+            } else if let Some(stage) = row.current_stage {
+                format!("Record {}", crate::stage_label(stage))
+            } else {
+                String::new()
+            };
+            CardView {
+                key: format!("{}/{}", row.weld_map_drawing_no, row.joint_no),
+                joint: row.joint_no.clone(),
+                sub,
+                state: state.to_string(),
+                tone: tone.to_string(),
+                holder: holder.to_string(),
+                activity: activity_label(row.last_activity_date),
+                rework: flow.rework,
+                badge: String::new(),
+                action,
+            }
+        },
+    );
+    let open = move |key: String| {
+        if let Some(row) = rows
+            .read()
+            .iter()
+            .find(|row| format!("{}/{}", row.weld_map_drawing_no, row.joint_no) == key)
+            .cloned()
+        {
+            recording.set(Some(row));
+        }
+    };
+
     rsx! {
         PageHead {
             title: "Weld Production Control".to_string(),
@@ -637,64 +718,11 @@ pub fn Production(
             }
         } else {
             div { class: "card",
-                div { class: "tbl-wrap",
-                    table { class: "tbl",
-                        thead { tr {
-                            th { "Drawing" }
-                            th { "Joint" }
-                            th { "WPS" }
-                            th { "Current step" }
-                            th { "State" }
-                            th { "Last activity" }
-                            th { class: "r", "" }
-                        } }
-                        tbody {
-                            for row in visible {
-                                tr { key: "{row.weld_map_drawing_no}/{row.joint_no}",
-                                    td { class: "mono", "{row.weld_map_drawing_no}" }
-                                    td { class: "mono", "{row.joint_no}" }
-                                    td { class: "mono",
-                                        {row.wps_no.clone().unwrap_or_else(|| "—".into())}
-                                    }
-                                    td {
-                                        {row.current_stage
-                                            .map(crate::stage_label)
-                                            .unwrap_or("—")}
-                                    }
-                                    td { StatePill { row: row.clone() } }
-                                    td { class: "num",
-                                        {activity_label(row.last_activity_date)}
-                                    }
-                                    td { class: "r",
-                                        // A finished joint still needs a way in: a
-                                        // defect found after NDT is recorded as a
-                                        // failure on a passed step, which is how the
-                                        // pipeline re-opens. Hiding the button made
-                                        // that walk-back impossible from this screen.
-                                        if row.all_passed {
-                                            button {
-                                                class: "btn sm",
-                                                onclick: {
-                                                    let row = row.clone();
-                                                    move |_| recording.set(Some(row.clone()))
-                                                },
-                                                "Record a failure"
-                                            }
-                                        } else if let Some(stage) = row.current_stage {
-                                            button {
-                                                class: "btn sm",
-                                                onclick: {
-                                                    let row = row.clone();
-                                                    move |_| recording.set(Some(row.clone()))
-                                                },
-                                                "Record {crate::stage_label(stage)}"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                board::StageBoard {
+                    lanes,
+                    counts,
+                    on_card: open,
+                    on_action: open,
                 }
             }
         }
@@ -731,22 +759,6 @@ pub fn Production(
                 on_error,
             }
         }
-    }
-}
-
-/// The state column. Three states, three pictures: done, failed, in progress —
-/// and the words are always inside the pill so it survives a black-and-white
-/// screen or a colour-blind reader.
-#[component]
-fn StatePill(row: JointProductionDto) -> Element {
-    if row.all_passed {
-        rsx! { Pill { tone: "ok".to_string(), label: "Done".to_string() } }
-    } else if row.any_failed {
-        rsx! { Pill { tone: "bad".to_string(), label: "Failed".to_string() } }
-    } else if is_stalled(&row) {
-        rsx! { Pill { tone: "warn".to_string(), label: "Stalled".to_string() } }
-    } else {
-        rsx! { Pill { tone: "info".to_string(), label: "In progress".to_string() } }
     }
 }
 
