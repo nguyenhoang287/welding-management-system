@@ -313,6 +313,12 @@ fn editable(key: &str) -> bool {
 }
 
 fn width_style(column: ColumnSpec) -> String {
+    // Pinned columns take their width from CSS: left:220px on the Joint column
+    // only lines up if Drawing is exactly the width the stylesheet says. An
+    // inline width from the catalogue would silently move the seam.
+    if matches!(column.key, "drawingNo" | "jointNo") {
+        return String::new();
+    }
     let px = (column.width * 7.0).clamp(60.0, 320.0);
     format!("min-width:{px:.0}px;max-width:{px:.0}px;")
 }
@@ -1261,6 +1267,21 @@ pub fn DataControl(
         }
     };
 
+    // The group strip is a colspan row; compute its spans before RSX so the
+    // pinned Drawing/Joint columns are not counted twice. RSX `for` bodies
+    // only accept markup, not local `let` bindings.
+    let mut group_headers: Vec<(&'static str, usize)> = Vec::new();
+    for (index, (group, count)) in groups.iter().enumerate() {
+        let col_span = if index == 0 {
+            count.saturating_sub(2)
+        } else {
+            *count
+        };
+        if col_span > 0 {
+            group_headers.push((*group, col_span));
+        }
+    }
+
     rsx! {
         PageHead {
             title: "Data Control".to_string(),
@@ -1409,8 +1430,14 @@ pub fn DataControl(
                     table { class: "tbl data-control-table",
                         thead {
                             tr { class: "dc-group-row",
-                                for (group, span) in groups.iter() {
-                                    th { key: "{group}", colspan: "{span}", class: "dc-group", "{group}" }
+                                // One sticky cell for the two pinned columns.
+                                // The first group's colspan shrinks by the same
+                                // two columns so no group is counted twice.
+                                th { class: "dc-group dc-group-pinned", colspan: "2",
+                                    if let Some((first, _)) = groups.first() { "{first}" }
+                                }
+                                for (group, col_span) in group_headers.iter() {
+                                    th { key: "{group}", colspan: "{col_span}", class: "dc-group", "{group}" }
                                 }
                             }
                             tr {

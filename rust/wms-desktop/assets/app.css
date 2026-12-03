@@ -963,7 +963,9 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 .data-control-table thead tr.dc-group-row th {
     top: 0;
-    z-index: 4;
+    /* Header must paint ABOVE the pinned body cells (z-index 5), or scrolling
+       lets a data row cover the sticky header. */
+    z-index: 8;
     height: 28px;
     padding: 4px 8px;
     font-size: 10px;
@@ -974,7 +976,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 .data-control-table thead tr:last-child th {
     top: 28px;
-    z-index: 3;
+    z-index: 7;
 }
 .data-control-table tbody td {
     padding: 0;
@@ -1020,7 +1022,8 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     left: auto;
     z-index: auto;
 }
-.data-control-table .dc-drawing {
+.data-control-table thead th.dc-drawing,
+.data-control-table tbody td.dc-drawing {
     position: sticky;
     left: 0;
     z-index: 5;
@@ -1029,7 +1032,8 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     background: var(--surface);
     box-shadow: 1px 0 0 var(--border);
 }
-.data-control-table .dc-joint {
+.data-control-table thead th.dc-joint,
+.data-control-table tbody td.dc-joint {
     position: sticky;
     left: 220px;
     z-index: 5;
@@ -1040,8 +1044,18 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 .data-control-table thead .dc-drawing,
 .data-control-table thead .dc-joint {
-    z-index: 6;
+    z-index: 9;
     background: var(--bg);
+}
+/* The group row is a colspan strip, so its cells scroll away horizontally.
+   One pinned cell keeps the group band continuous over Drawing/Joint. */
+.data-control-table thead th.dc-group-pinned {
+    position: sticky;
+    left: 0;
+    z-index: 9;
+    min-width: 310px;
+    max-width: 310px;
+    background: var(--hover);
 }
 .data-control-table thead th.dc-active-col {
     background: var(--primary-soft);
