@@ -21,7 +21,7 @@ Baseline 01/12/2026: commit local, **không push** trừ khi được yêu cầu
 ```
 rust/               11 crate: contract · core · file · api · sync · storage · ui ·
                     desktop · server · manager · smoke
-db/migrations       SQL server, ledger `schema_migration`, tới 0024 (57 bảng)
+db/migrations       SQL server, ledger `schema_migration`, tới 0025 (58 bảng nghiệp vụ + ledger = 59)
 db/migrations-admin ledger RIÊNG `admin_schema_migration`: 0001 admin_*, 0002 manager backup_history
 docs/               api-contract · admin-panel · desktop-sync-plan · rust-cutover-matrix ·
                     p5-cutover · p5-manager-parity · dotnet-removed (các plan cũ = lịch sử)
@@ -62,8 +62,10 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (03/12/2026): workspace **635 PASS / 0 fail** (wms-server 190, wms-core 168, wms-desktop 103, wms-api 21, wms-manager 50, wms-ui 3),
-fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
+Gate gần nhất (04/12/2026): workspace **635 PASS / 0 fail** (wms-server 191, wms-core 168,
+wms-desktop 103, wms-api 21, wms-manager 50, wms-sync 36, wms-contract 26, wms-file 15,
+wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả
+README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
 

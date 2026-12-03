@@ -1297,21 +1297,27 @@ pub fn QcGrid(
     };
 
     rsx! {
+        div { class: "dc-page",
         PageHead {
             title: kind.title().to_string(),
-            sub: Some(if kind == QcGridKind::Ndt {
-                format!(
+            sub: Some(match kind {
+                QcGridKind::Ndt => format!(
                     "{} joints · {} columns · select a row, then Enter report",
                     total(),
                     columns.len()
-                )
-            } else {
-                format!(
+                ),
+                QcGridKind::WeldSummary => format!(
+                    "{} joints · {} columns · read-only roll-up",
+                    total(),
+                    columns.len()
+                ),
+                _ => format!(
                     "{} joints · {} columns · Excel-style entry",
                     total(),
                     columns.len()
-                )
+                ),
             }),
+            compact: true,
             if let Some(actions) = header_actions {
                 {actions}
             }
@@ -1338,28 +1344,30 @@ pub fn QcGrid(
                 onclick: move |_| picker_open.set(!picker_open()),
                 "Columns"
             }
-            button {
-                class: "btn",
-                onclick: {
-                    let client = client.clone();
-                    let local = local.clone();
-                    let code = code.clone();
-                    move |_| {
-                        paste_from_clipboard(
-                            kind,
-                            client.clone(),
-                            local.clone(),
-                            code.clone(),
-                            rows,
-                            hidden,
-                            active,
-                            on_error,
-                            on_notice,
-                            reload,
-                        );
-                    }
-                },
-                "Paste from Excel"
+            if !kind.read_only() {
+                button {
+                    class: "btn",
+                    onclick: {
+                        let client = client.clone();
+                        let local = local.clone();
+                        let code = code.clone();
+                        move |_| {
+                            paste_from_clipboard(
+                                kind,
+                                client.clone(),
+                                local.clone(),
+                                code.clone(),
+                                rows,
+                                hidden,
+                                active,
+                                on_error,
+                                on_notice,
+                                reload,
+                            );
+                        }
+                    },
+                    "Paste from Excel"
+                }
             }
         }
 
@@ -1876,6 +1884,7 @@ pub fn QcGrid(
                     "Next"
                 }
             }
+        }
         }
     }
 }

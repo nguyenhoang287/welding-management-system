@@ -464,6 +464,13 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     gap: 16px; flex-wrap: wrap;
 }
 .page-head h1 { font-size: 20px; font-weight: 600; letter-spacing: -.01em; }
+/* A grid page is a working surface, not a document: keep the title block one
+   compact line and let the rows keep the height. */
+.page-head.compact { align-items: center; gap: 8px; }
+.page-head.compact h1 { font-size: 15px; }
+.page-head.compact .page-sub { font-size: 11px; margin-top: 0; }
+.page-head.compact .head-actions { gap: 6px; }
+.page-head.compact .btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
 .page-sub { font-size: 13px; color: var(--muted); margin-top: 2px; text-wrap: pretty; }
 .head-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
 
@@ -935,10 +942,51 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 /* --- QC Data Control: the 104-column master grid ------------------------- */
 /* The customer's workbook is the layout; the grid scrolls instead of
    squeezing 104 headers into a laptop. Drawing and Joint stay put. */
+/* A grid page is a full-height work surface: header and pager keep their
+   natural height, the card takes the rest, and the rows scroll inside it. This
+   is why the shell no longer reserves a guessed 310px below the toolbar. */
+.dc-page {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    height: calc(100vh - 60px);
+    min-height: 0;
+    gap: 8px;
+}
+/* A grid route is a work surface: 20px top and 8px bottom is the whole frame.
+   The card takes every remaining pixel and the pager sits on the bottom edge. */
+.page.page-grid {
+    padding-bottom: 8px;
+    overflow: hidden;
+}
+.page-grid .dc-page {
+    height: calc(100vh - 28px);
+}
+.dc-page .toolbar {
+    gap: 8px;
+}
+.dc-page .toolbar .inp,
+.dc-page .toolbar .sel-btn {
+    height: 30px;
+}
+.dc-page .dc-pager {
+    padding: 6px 0 0;
+}
+.dc-page .dc-grid-card {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
 .dc-scroll {
     max-height: calc(100vh - 310px);
     overflow: auto;
     overscroll-behavior: contain;
+}
+.dc-page .dc-scroll {
+    flex: 1;
+    min-height: 0;
+    max-height: none;
 }
 .dc-scroll:focus {
     outline: none;

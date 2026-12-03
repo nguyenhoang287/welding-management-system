@@ -1261,6 +1261,7 @@ pub fn DataControl(
     };
 
     rsx! {
+        div { class: "dc-page",
         PageHead {
             title: "Data Control".to_string(),
             sub: Some(format!(
@@ -1268,6 +1269,7 @@ pub fn DataControl(
                 total(),
                 columns.len()
             )),
+            compact: true,
             button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
             button {
                 class: "btn",
@@ -1804,6 +1806,7 @@ pub fn DataControl(
                     "Next"
                 }
             }
+        }
         }
     }
 }

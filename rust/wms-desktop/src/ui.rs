@@ -143,6 +143,17 @@ pub fn Shell(
 
     let close_drawer = move |_| drawer_open.set(false);
     let open_drawer = move |_| drawer_open.set(true);
+    // The QC workbooks are full-height grids; their page does not need the
+    // generous bottom padding a document screen wants.
+    let grid_page = matches!(
+        route,
+        Route::DataControl
+            | Route::FitUpReport
+            | Route::VisualReport
+            | Route::NdtRequests
+            | Route::WeldSummary
+    );
+    let page_class = if grid_page { "page page-grid" } else { "page" };
 
     rsx! {
         div { class: "shell", "data-drawer": if drawer_open() { "true" } else { "false" },
@@ -237,7 +248,7 @@ pub fn Shell(
                     pending: pending_count,
                     blocked: blocked_count,
                 }
-                main { class: "page", {children} }
+                main { class: "{page_class}", {children} }
             }
         }
     }

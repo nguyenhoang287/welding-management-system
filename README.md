@@ -9,12 +9,12 @@ binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiế
 
 | | |
 |---|---|
-| **Server** | Rust/Axum, API `http://127.0.0.1:5233`, catalogue `GET /openapi/v1.json`, PostgreSQL `5433`, 56 bảng qua migration 0022 |
+| **Server** | Rust/Axum, API `http://127.0.0.1:5233`, catalogue `GET /openapi/v1.json`, PostgreSQL `5433`, 59 bảng (58 nghiệp vụ + `schema_migration`) qua migration 0025 |
 | **Client** | Rust + Dioxus Desktop (`rust/wms-desktop`) |
 | **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
 | **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
 | **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất: **635 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất (04/12/2026): **635 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
 
 ## Layout
 
@@ -32,7 +32,7 @@ rust/                 11-crate workspace
   wms-manager/        quản lý server/admin (SQLite hoặc PostgreSQL admin_* store)
   wms-smoke/          parity/write/QC/idempotency gate qua HTTP thật
 db/
-  migrations/         migration server, ledger `schema_migration`, tới 0022 (56 bảng)
+  migrations/         migration server, ledger `schema_migration`, tới 0025 (59 bảng, gồm ledger)
   migrations-admin/   ledger riêng `admin_schema_migration` (admin_* + manager backup_history)
 docs/                 API contract, kế hoạch, ma trận cutover, bằng chứng P5
 scripts/              tiện ích verify/seed (Python/PowerShell), không build .NET

@@ -46,10 +46,18 @@ pub fn Pill(tone: PillTone, label: String) -> Element {
 pub fn PageHead(
     title: String,
     #[props(default)] sub: Option<String>,
+    /// A dense screen (a data grid) spends less height on the title block.
+    #[props(default = false)]
+    compact: bool,
     #[props(default)] children: Option<Element>,
 ) -> Element {
+    let head_class = if compact {
+        "page-head compact"
+    } else {
+        "page-head"
+    };
     rsx! {
-        div { class: "page-head",
+        div { class: "{head_class}",
             div {
                 h1 { "{title}" }
                 if let Some(sub) = sub {
