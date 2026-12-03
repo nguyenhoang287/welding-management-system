@@ -936,10 +936,6 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 /* The customer's workbook is the layout; the grid scrolls instead of
    squeezing 104 headers into a laptop. Drawing and Joint stay put. */
 .dc-scroll {
-    /* The two frozen columns share one source of truth for width and offset.
-       Every other rule below reads these, so the seam cannot drift. */
-    --dc-drawing-w: 220px;
-    --dc-joint-w: 90px;
     max-height: calc(100vh - 310px);
     overflow: auto;
     overscroll-behavior: contain;
@@ -947,46 +943,67 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .dc-scroll:focus {
     outline: none;
 }
+/* Both tables live in one scroller. The left pane sticks as a DIV, so its
+   header and body cannot drift apart the way sticky table cells did. */
+.dc-grid-card {
+    padding: 0;
+    overflow: hidden;
+}
+.dc-grid-inner {
+    display: flex;
+    width: max-content;
+    min-width: 100%;
+}
+.dc-left {
+    position: sticky;
+    left: 0;
+    z-index: 9;
+    flex: none;
+    width: calc(var(--dc-drawing-w) + var(--dc-joint-w));
+    background: var(--surface);
+    box-shadow: 1px 0 0 var(--border-strong);
+}
+.dc-right {
+    flex: 1 0 auto;
+    min-width: 0;
+}
 .data-control-table {
     border-collapse: separate;
     border-spacing: 0;
     min-width: max-content;
 }
-/* One sticky header row, not a colspan group strip. A group strip cannot be
-   frozen column-by-column: its cell sits over columns 1-2 while the frozen
-   columns are 3-4, so the two never travel together. Putting the group label
-   inside each header cell makes every frozen column carry its own band. */
+/* One header row per table, labelled with the exact field name from the
+   workbook. Only vertical sticky is needed here; horizontal pinning belongs
+   to the .dc-left pane above. */
 .data-control-table thead th {
     position: sticky;
     top: 0;
-    /* Above every body cell, including the pinned ones (z-index 5). */
     z-index: 8;
+    height: 28px;
     background: var(--bg);
     border-bottom: 1px solid var(--border);
     border-right: 1px solid var(--border);
-    padding: 5px 8px;
+    padding: 0 8px;
     font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .data-control-table thead th:last-child {
     border-right: 0;
 }
-.dc-head {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    white-space: nowrap;
+/* The shared .tbl pins its first column. Both panes are pinned as DIVs now,
+   so no cell inside either table may be sticky horizontally. */
+.data-control-table thead th:first-child:not(.dc-drawing):not(.dc-joint) {
+    /* Keep the vertical sticky from the base rule; only undo the
+       horizontal pin of the shared .tbl first column. */
+    left: auto;
 }
-.dc-head-group {
-    font-size: 10px;
-    font-weight: 500;
-    letter-spacing: .05em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-.dc-head-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text);
+.data-control-table tbody td:first-child:not(.dc-drawing):not(.dc-joint) {
+    position: static;
+    left: auto;
+    z-index: auto;
 }
 .data-control-table tbody td {
     padding: 0;
@@ -1023,39 +1040,16 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .data-control-table tbody tr.dc-active-row td.dc-readonly-cell {
     background: var(--bg);
 }
-/* The shared .tbl rule makes its FIRST column sticky. In Data Control the
-   first column is IsSubContractor, not the drawing: let it scroll away and
-   keep only Drawing/Joint pinned. */
-.data-control-table thead th:first-child:not(.dc-drawing),
-.data-control-table tbody td:first-child:not(.dc-drawing) {
-    position: static;
-    left: auto;
-    z-index: auto;
-}
-.data-control-table thead th.dc-drawing,
-.data-control-table tbody td.dc-drawing {
-    position: sticky;
-    left: 0;
-    z-index: 5;
+/* The left pane owns horizontal pinning; these two classes only set widths. */
+.data-control-table .dc-drawing {
+    width: var(--dc-drawing-w);
     min-width: var(--dc-drawing-w);
     max-width: var(--dc-drawing-w);
-    background: var(--surface);
-    box-shadow: 1px 0 0 var(--border);
 }
-.data-control-table thead th.dc-joint,
-.data-control-table tbody td.dc-joint {
-    position: sticky;
-    left: var(--dc-drawing-w);
-    z-index: 5;
+.data-control-table .dc-joint {
+    width: var(--dc-joint-w);
     min-width: var(--dc-joint-w);
     max-width: var(--dc-joint-w);
-    background: var(--surface);
-    box-shadow: 1px 0 0 var(--border);
-}
-.data-control-table thead .dc-drawing,
-.data-control-table thead .dc-joint {
-    z-index: 9;
-    background: var(--bg);
 }
 
 .data-control-table thead th.dc-active-col {

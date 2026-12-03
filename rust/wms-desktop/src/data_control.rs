@@ -1385,30 +1385,88 @@ pub fn DataControl(
                 detail: Some("Import a Weld Map or clear the filters.".to_string()),
             }
         } else {
-            div { class: "card",
+            div { class: "card dc-grid-card",
                 div {
                     class: "dc-scroll",
                     tabindex: "0",
                     onkeydown: keyboard,
-                    table { class: "tbl data-control-table",
-                        thead {
-                            tr {
-                                for column in columns.iter() {
-                                    {
-                                        let mut head_class = cell_class(*column).to_string();
-                                        if active_key == Some(column.key) {
-                                            head_class.push_str(" dc-active-col");
-                                        }
-                                        rsx! {
-                                            th {
-                                                key: "{column.key}",
-                                                scope: "col",
-                                                class: "{head_class}",
-                                                style: "{width_style(*column)}",
-                                                title: "{column.header}",
-                                                div { class: "dc-head",
-                                                    span { class: "dc-head-group", "{column.group}" }
-                                                    span { class: "dc-head-label", "{column.header}" }
+                    div { class: "dc-grid-inner",
+                        // Frozen pane. Sticky is on this DIV, not on table cells:
+                        // a 104-column table with separate borders cannot keep
+                        // header cells and body cells pinned in step.
+                        div { class: "dc-left",
+                            table { class: "tbl data-control-table dc-left-table",
+                                thead { tr {
+                                    th { class: "dc-drawing", scope: "col", "Drawing No." }
+                                    th { class: "dc-joint", scope: "col", "Joint No." }
+                                } }
+                                tbody {
+                                    for (left_row_index, row) in rows_now.iter().enumerate() {
+                                        {
+                                            let row_id = row_key(row);
+                                            let row_active = active_cell
+                                                .as_ref()
+                                                .is_some_and(|cell| cell.row == row_id);
+                                            rsx! {
+                                                tr {
+                                                    key: "{row_id}",
+                                                    class: if row_active { "dc-active-row" } else { "" },
+                                                    for (column_index, field) in ["drawingNo", "jointNo"].iter().enumerate() {
+                                                        {
+                                                            let key = (*field).to_string();
+                                                            let value = row.values.get(*field).cloned().unwrap_or_default();
+                                                            let is_active = active_cell
+                                                                .as_ref()
+                                                                .is_some_and(|cell| cell.row == row_id && cell.key == key);
+                                                            let in_range = selection.is_some_and(
+                                                                |(first_row, last_row, first_column, last_column)| {
+                                                                    left_row_index >= first_row
+                                                                        && left_row_index <= last_row
+                                                                        && column_index >= first_column
+                                                                        && column_index <= last_column
+                                                                }
+                                                            );
+                                                            let mut class_name = if column_index == 0 {
+                                                                "dc-drawing".to_string()
+                                                            } else {
+                                                                "dc-joint".to_string()
+                                                            };
+                                                            if in_range {
+                                                                class_name.push_str(" dc-selected");
+                                                            }
+                                                            let mut cell_active = active;
+                                                            let mut cell_anchor = anchor;
+                                                            let row_for_click = row_id.clone();
+                                                            let key_for_click = key.clone();
+                                                            let value_for_click = value.clone();
+                                                            rsx! {
+                                                                td { key: "{key}", class: "{class_name}",
+                                                                    div {
+                                                                        class: "dc-cell ro",
+                                                                        role: "gridcell",
+                                                                        title: "{value}",
+                                                                        "aria-current": if is_active { "true" } else { "false" },
+                                                                        onclick: move |event| {
+                                                                            if !event.modifiers().shift() || cell_anchor().is_none() {
+                                                                                cell_anchor.set(Some(CellRef {
+                                                                                    row: row_for_click.clone(),
+                                                                                    key: key_for_click.clone(),
+                                                                                }));
+                                                                            }
+                                                                            cell_active.set(Some(ActiveCell {
+                                                                                row: row_for_click.clone(),
+                                                                                key: key_for_click.clone(),
+                                                                                draft: value_for_click.clone(),
+                                                                                original: value_for_click.clone(),
+                                                                                editing: false,
+                                                                            }));
+                                                                        },
+                                                                        "{value}"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1416,6 +1474,30 @@ pub fn DataControl(
                                 }
                             }
                         }
+                        div { class: "dc-right",
+                            table { class: "tbl data-control-table dc-right-table",
+                                thead {
+                                    tr {
+                                        for column in columns.iter().skip(2) {
+                                            {
+                                                let mut head_class = cell_class(*column).to_string();
+                                                if active_key == Some(column.key) {
+                                                    head_class.push_str(" dc-active-col");
+                                                }
+                                                rsx! {
+                                                    th {
+                                                        key: "{column.key}",
+                                                        scope: "col",
+                                                        class: "{head_class}",
+                                                        style: "{width_style(*column)}",
+                                                        title: "{column.header}",
+                                                        "{column.header}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                         tbody {
                             for (row_index, row) in rows_now.iter().enumerate() {
                                 {
@@ -1427,7 +1509,7 @@ pub fn DataControl(
                                         tr {
                                             key: "{row_id}",
                                             class: if row_active { "dc-active-row" } else { "" },
-                                            for (column_index, column) in columns.iter().enumerate() {
+                                            for (column_index, column) in columns.iter().enumerate().skip(2) {
                                                 {
                                                     let key = column.key.to_string();
                                                     let value = row.values.get(column.key).cloned().unwrap_or_default();
@@ -1581,6 +1663,8 @@ pub fn DataControl(
                         }
                     }
                 }
+            }
+            }
             }
 
             div { class: "dc-pager",
