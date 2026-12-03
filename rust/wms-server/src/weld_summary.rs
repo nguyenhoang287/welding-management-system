@@ -225,7 +225,10 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
         let drawing_no: String = row.get("weld_map_drawing_no");
         let joint_no: String = row.get("joint_no");
         if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
-            joint.open_holds = row.get("n");
+            // COUNT(*) is BIGINT; open_holds is an i32 on the DTO. Decode as
+            // i64 and narrow explicitly instead of letting tokio-postgres panic
+            // on an INT8 -> INT4 mismatch at runtime.
+            joint.open_holds = row.get::<i64, _>("n") as i32;
         }
     }
 
