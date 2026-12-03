@@ -331,20 +331,6 @@ fn cell_class(column: ColumnSpec) -> &'static str {
     }
 }
 
-fn group_spans(columns: &[ColumnSpec]) -> Vec<(&'static str, usize)> {
-    let mut groups: Vec<(&'static str, usize)> = Vec::new();
-    for column in columns {
-        if let Some(last) = groups.last_mut() {
-            if last.0 == column.group {
-                last.1 += 1;
-                continue;
-            }
-        }
-        groups.push((column.group, 1));
-    }
-    groups
-}
-
 fn visible_columns(hidden: &BTreeSet<String>) -> Vec<ColumnSpec> {
     DATA_CONTROL_COLUMNS
         .iter()
@@ -994,7 +980,6 @@ pub fn DataControl(
 
     let user_hidden = hidden();
     let columns = visible_columns(&user_hidden);
-    let groups = group_spans(&columns);
     let current_page = page();
     let page_count = ((total() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
     let status_options = vec![
@@ -1267,21 +1252,6 @@ pub fn DataControl(
         }
     };
 
-    // The group strip is a colspan row; compute its spans before RSX so the
-    // pinned Drawing/Joint columns are not counted twice. RSX `for` bodies
-    // only accept markup, not local `let` bindings.
-    let mut group_headers: Vec<(&'static str, usize)> = Vec::new();
-    for (index, (group, count)) in groups.iter().enumerate() {
-        let col_span = if index == 0 {
-            count.saturating_sub(2)
-        } else {
-            *count
-        };
-        if col_span > 0 {
-            group_headers.push((*group, col_span));
-        }
-    }
-
     rsx! {
         PageHead {
             title: "Data Control".to_string(),
@@ -1396,13 +1366,6 @@ pub fn DataControl(
             span { class: "result-note num", "Page {current_page} of {page_count}" }
         }
 
-        div { class: "dc-hints",
-            span { "Click a cell, then type to replace it." }
-            span { kbd { "Enter" } " next row" }
-            span { kbd { "Tab" } " next cell" }
-            span { kbd { "Ctrl+V" } " paste a block from Excel" }
-            span { class: "dc-hint-muted", "Grey cells are append-only QC evidence." }
-        }
 
         if let Some(Failure::Forbidden) = failure_now {
             Forbidden {
@@ -1429,17 +1392,6 @@ pub fn DataControl(
                     onkeydown: keyboard,
                     table { class: "tbl data-control-table",
                         thead {
-                            tr { class: "dc-group-row",
-                                // One sticky cell for the two pinned columns.
-                                // The first group's colspan shrinks by the same
-                                // two columns so no group is counted twice.
-                                th { class: "dc-group dc-group-pinned", colspan: "2",
-                                    if let Some((first, _)) = groups.first() { "{first}" }
-                                }
-                                for (group, col_span) in group_headers.iter() {
-                                    th { key: "{group}", colspan: "{col_span}", class: "dc-group", "{group}" }
-                                }
-                            }
                             tr {
                                 for column in columns.iter() {
                                     {
@@ -1454,7 +1406,10 @@ pub fn DataControl(
                                                 class: "{head_class}",
                                                 style: "{width_style(*column)}",
                                                 title: "{column.header}",
-                                                "{column.header}"
+                                                div { class: "dc-head",
+                                                    span { class: "dc-head-group", "{column.group}" }
+                                                    span { class: "dc-head-label", "{column.header}" }
+                                                }
                                             }
                                         }
                                     }

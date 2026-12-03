@@ -93,6 +93,10 @@
     --sidebar-w: 240px;
     --rail-w: 64px;
     --head-h: 56px;
+    /* The two frozen columns of the 104-column Data Control grid. One pair of
+       values drives both their width and the second column's left offset. */
+    --dc-drawing-w: 220px;
+    --dc-joint-w: 90px;
 
     /* --- elevation -----------------------------------------------------------
      * The only two shadows in the product: popovers (menus, small panels) and

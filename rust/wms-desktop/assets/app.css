@@ -936,6 +936,10 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 /* The customer's workbook is the layout; the grid scrolls instead of
    squeezing 104 headers into a laptop. Drawing and Joint stay put. */
 .dc-scroll {
+    /* The two frozen columns share one source of truth for width and offset.
+       Every other rule below reads these, so the seam cannot drift. */
+    --dc-drawing-w: 220px;
+    --dc-joint-w: 90px;
     max-height: calc(100vh - 310px);
     overflow: auto;
     overscroll-behavior: contain;
@@ -948,35 +952,41 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border-spacing: 0;
     min-width: max-content;
 }
+/* One sticky header row, not a colspan group strip. A group strip cannot be
+   frozen column-by-column: its cell sits over columns 1-2 while the frozen
+   columns are 3-4, so the two never travel together. Putting the group label
+   inside each header cell makes every frozen column carry its own band. */
 .data-control-table thead th {
     position: sticky;
     top: 0;
-    z-index: 3;
+    /* Above every body cell, including the pinned ones (z-index 5). */
+    z-index: 8;
     background: var(--bg);
     border-bottom: 1px solid var(--border);
     border-right: 1px solid var(--border);
-    padding: 6px 8px;
+    padding: 5px 8px;
     font-size: 11px;
 }
 .data-control-table thead th:last-child {
     border-right: 0;
 }
-.data-control-table thead tr.dc-group-row th {
-    top: 0;
-    /* Header must paint ABOVE the pinned body cells (z-index 5), or scrolling
-       lets a data row cover the sticky header. */
-    z-index: 8;
-    height: 28px;
-    padding: 4px 8px;
+.dc-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    white-space: nowrap;
+}
+.dc-head-group {
     font-size: 10px;
+    font-weight: 500;
     letter-spacing: .05em;
     text-transform: uppercase;
     color: var(--muted);
-    background: var(--hover);
 }
-.data-control-table thead tr:last-child th {
-    top: 28px;
-    z-index: 7;
+.dc-head-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
 }
 .data-control-table tbody td {
     padding: 0;
@@ -1016,8 +1026,8 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 /* The shared .tbl rule makes its FIRST column sticky. In Data Control the
    first column is IsSubContractor, not the drawing: let it scroll away and
    keep only Drawing/Joint pinned. */
-.data-control-table thead th:first-child,
-.data-control-table tbody td:first-child {
+.data-control-table thead th:first-child:not(.dc-drawing),
+.data-control-table tbody td:first-child:not(.dc-drawing) {
     position: static;
     left: auto;
     z-index: auto;
@@ -1027,18 +1037,18 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     position: sticky;
     left: 0;
     z-index: 5;
-    min-width: 220px;
-    max-width: 220px;
+    min-width: var(--dc-drawing-w);
+    max-width: var(--dc-drawing-w);
     background: var(--surface);
     box-shadow: 1px 0 0 var(--border);
 }
 .data-control-table thead th.dc-joint,
 .data-control-table tbody td.dc-joint {
     position: sticky;
-    left: 220px;
+    left: var(--dc-drawing-w);
     z-index: 5;
-    min-width: 90px;
-    max-width: 90px;
+    min-width: var(--dc-joint-w);
+    max-width: var(--dc-joint-w);
     background: var(--surface);
     box-shadow: 1px 0 0 var(--border);
 }
@@ -1047,16 +1057,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     z-index: 9;
     background: var(--bg);
 }
-/* The group row is a colspan strip, so its cells scroll away horizontally.
-   One pinned cell keeps the group band continuous over Drawing/Joint. */
-.data-control-table thead th.dc-group-pinned {
-    position: sticky;
-    left: 0;
-    z-index: 9;
-    min-width: 310px;
-    max-width: 310px;
-    background: var(--hover);
-}
+
 .data-control-table thead th.dc-active-col {
     background: var(--primary-soft);
     color: var(--primary-ink);
@@ -1109,32 +1110,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .dc-cell-input[readonly] {
     cursor: cell;
 }
-.dc-hints {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px 16px;
-    margin: -2px 0 12px;
-    font-size: 12px;
-    color: var(--muted);
-}
-.dc-hints kbd {
-    display: inline-block;
-    min-width: 18px;
-    padding: 0 4px;
-    border: 1px solid var(--border-strong);
-    border-bottom-width: 2px;
-    border-radius: 4px;
-    background: var(--surface);
-    color: var(--muted-ink);
-    font-family: var(--mono);
-    font-size: 10px;
-    line-height: 16px;
-    text-align: center;
-}
-.dc-hint-muted {
-    margin-left: auto;
-}
+
 .dc-picker-panel {
     position: fixed;
     top: 96px;
