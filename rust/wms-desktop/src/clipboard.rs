@@ -77,9 +77,72 @@ pub fn read_text() -> Result<String, String> {
     result
 }
 
+/// Put plain text on the clipboard. The grid uses this for Ctrl+C so a copied
+/// range round-trips into Excel as tab-separated cells instead of the single
+/// flattened line a browser paste event would hand back.
+#[cfg(windows)]
+pub fn write_text(text: &str) -> Result<(), String> {
+    use std::time::Duration;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = units.len().saturating_mul(2);
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return Err("Another program is using the clipboard. Try again.".into());
+    }
+
+    let result = (|| -> Result<(), String> {
+        unsafe { EmptyClipboard() }
+            .map_err(|error| format!("The clipboard could not be cleared: {error}"))?;
+        // CF_UNICODETEXT must stay moveable: the system takes ownership on a
+        // successful SetClipboardData and frees it when another app pastes.
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+            .map_err(|error| format!("The clipboard could not allocate memory: {error}"))?;
+        let pointer = unsafe { GlobalLock(memory) } as *mut u16;
+        if pointer.is_null() {
+            let _ = unsafe { GlobalFree(Some(memory)) };
+            return Err("The clipboard memory could not be locked.".into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len()) };
+        let _ = unsafe { GlobalUnlock(memory) };
+        match unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))) } {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let _ = unsafe { GlobalFree(Some(memory)) };
+                Err(format!("The clipboard could not be written: {error}"))
+            }
+        }
+    })();
+
+    // Close even when the write failed: the clipboard is a global lock.
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
 /// The desktop build is Windows-only; this keeps a non-Windows compile honest
 /// instead of hiding a second clipboard implementation nobody tests.
 #[cfg(not(windows))]
 pub fn read_text() -> Result<String, String> {
     Err("Reading the clipboard is only available on Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn write_text(_text: &str) -> Result<(), String> {
+    Err("Writing the clipboard is only available on Windows.".into())
 }

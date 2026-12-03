@@ -555,7 +555,14 @@ fn App() -> Element {
     let role_value = role();
 
     rsx! {
-        if restoring() {
+        // The native WebView2 context menu offers Cut/Copy/Paste in a form that
+        // flattens a spreadsheet block into one line. Disable it everywhere and
+        // let the grid own those operations with its own keyboard handlers.
+        // display:contents keeps this wrapper out of every layout calculation.
+        div {
+            style: "display: contents",
+            oncontextmenu: move |event| event.prevent_default(),
+            if restoring() {
             div { class: "auth",
                 div { class: "auth-card restoring-card", role: "status", "aria-live": "polite",
                     span { class: "spinner", "aria-hidden": "true" }
@@ -705,6 +712,7 @@ fn App() -> Element {
                     },
                 }
             }
+        }
         }
     }
 }

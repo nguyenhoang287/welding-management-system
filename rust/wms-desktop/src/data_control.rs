@@ -53,6 +53,137 @@ impl ActiveCell {
     }
 }
 
+/// The fixed corner of a Shift+click range. ActiveCell stays the moving end,
+/// so every existing arrow/Tab handler keeps working without knowing about a
+/// selection.
+#[derive(Debug, Clone, PartialEq)]
+struct CellRef {
+    row: String,
+    key: String,
+}
+
+/// Inclusive rectangle of a selection in visible-grid indices. Both corners
+/// must still be on this page; a stale corner simply means no range.
+fn selection_bounds(
+    anchor: &CellRef,
+    focus: &ActiveCell,
+    rows: &[DataControlRowDto],
+    columns: &[ColumnSpec],
+) -> Option<(usize, usize, usize, usize)> {
+    let anchor_row = rows.iter().position(|row| row_key(row) == anchor.row)?;
+    let focus_row = rows.iter().position(|row| row_key(row) == focus.row)?;
+    let anchor_column = columns.iter().position(|column| column.key == anchor.key)?;
+    let focus_column = columns.iter().position(|column| column.key == focus.key)?;
+    Some((
+        anchor_row.min(focus_row),
+        anchor_row.max(focus_row),
+        anchor_column.min(focus_column),
+        anchor_column.max(focus_column),
+    ))
+}
+
+/// A range as Excel writes it: tabs between columns, newlines between rows and
+/// quoted fields when a value contains a tab, a newline or a quote.
+fn selection_tsv(
+    rows: &[DataControlRowDto],
+    columns: &[ColumnSpec],
+    bounds: (usize, usize, usize, usize),
+) -> String {
+    let (row_start, row_end, column_start, column_end) = bounds;
+    let mut out = String::new();
+    for row in rows.iter().take(row_end + 1).skip(row_start) {
+        for (index, column) in columns
+            .iter()
+            .enumerate()
+            .take(column_end + 1)
+            .skip(column_start)
+        {
+            if index > column_start {
+                out.push('\t');
+            }
+            let value = row.values.get(column.key).map(String::as_str).unwrap_or("");
+            if value.chars().any(|c| matches!(c, '\t' | '\n' | '\r' | '"')) {
+                out.push('"');
+                out.push_str(&value.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(value);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Excel's Ctrl+D copies the top row of a range down. With one cell selected
+/// there is no range, so the cell directly above is the source. Read-only
+/// columns are skipped: the QC evidence there is append-only and cannot be
+/// overwritten by a keyboard shortcut.
+fn fill_plan(
+    rows: &[DataControlRowDto],
+    columns: &[ColumnSpec],
+    bounds: (usize, usize, usize, usize),
+) -> Vec<DataControlPatch> {
+    let (row_start, row_end, column_start, column_end) = bounds;
+    let source_index = if row_start == row_end {
+        row_start.saturating_sub(1)
+    } else {
+        row_start
+    };
+    let Some(source) = rows.get(source_index) else {
+        return Vec::new();
+    };
+    // One patch per row, same shape as plan_paste: a single failed PATCH can
+    // then be retried as one unit instead of half a filled row landing twice.
+    let mut changed: Vec<(usize, BTreeMap<String, Option<String>>)> = Vec::new();
+    for row_index in row_start..=row_end {
+        let Some(row) = rows.get(row_index) else {
+            continue;
+        };
+        if row_key(row) == row_key(source) {
+            continue;
+        }
+        for column in columns.iter().take(column_end + 1).skip(column_start) {
+            if !editable(column.key) {
+                continue;
+            }
+            let value = source.values.get(column.key).cloned().unwrap_or_default();
+            let cleaned = value.trim();
+            let current = row
+                .values
+                .get(column.key)
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            if cleaned == current {
+                continue;
+            }
+            let next = (!cleaned.is_empty()).then(|| cleaned.to_string());
+            match changed.iter_mut().find(|(index, _)| *index == row_index) {
+                Some((_, values)) => {
+                    values.insert(column.key.to_string(), next);
+                }
+                None => {
+                    changed.push((row_index, BTreeMap::from([(column.key.to_string(), next)])));
+                }
+            }
+        }
+    }
+    changed
+        .into_iter()
+        .filter_map(|(row_index, values)| {
+            let row = rows.get(row_index)?;
+            Some(DataControlPatch {
+                drawing_no: row.drawing_no.clone(),
+                joint_no: row.joint_no.clone(),
+                version: row.version,
+                values,
+                reason: None,
+            })
+        })
+        .collect()
+}
+
 /// One pending PATCH. The outbox stores the method and body, so this screen
 /// reuses the same drain as every other write; no new outbox command exists.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -678,6 +809,61 @@ fn paste_from_clipboard(
     );
 }
 
+/// Ctrl+C replaces the browser context menu's Copy. A copy always produces
+/// TSV, so a range pasted into Excel lands in the same cells it came from.
+fn copy_selection(
+    rows: &[DataControlRowDto],
+    columns: &[ColumnSpec],
+    anchor: &CellRef,
+    cell: &ActiveCell,
+    on_error: EventHandler<String>,
+    on_notice: EventHandler<String>,
+) {
+    let Some(bounds) = selection_bounds(anchor, cell, rows, columns) else {
+        return;
+    };
+    let text = selection_tsv(rows, columns, bounds);
+    let cells = (bounds.1 - bounds.0 + 1) * (bounds.3 - bounds.2 + 1);
+    match crate::clipboard::write_text(&text) {
+        Ok(()) => on_notice.call(format!("Copied {cells} cell(s).")),
+        Err(error) => on_error.call(error),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_down(
+    client: Arc<WmsApi>,
+    local: Arc<SqliteStore>,
+    project_code: String,
+    rows: &[DataControlRowDto],
+    columns: &[ColumnSpec],
+    anchor: &CellRef,
+    cell: &ActiveCell,
+    on_error: EventHandler<String>,
+    on_notice: EventHandler<String>,
+    reload: Signal<u32>,
+) {
+    let Some(bounds) = selection_bounds(anchor, cell, rows, columns) else {
+        return;
+    };
+    let patches = fill_plan(rows, columns, bounds);
+    if patches.is_empty() {
+        on_notice.call("Nothing to fill from the cell above.".into());
+        return;
+    }
+    let written = patches.len();
+    queue_patches(
+        client,
+        local,
+        project_code,
+        patches,
+        format!("Filled {written} cell(s) from the cell above."),
+        on_error,
+        on_notice,
+        reload,
+    );
+}
+
 #[component]
 pub fn DataControl(
     project_code: String,
@@ -697,6 +883,7 @@ pub fn DataControl(
     let mut hidden = use_signal(BTreeSet::<String>::new);
     let mut picker_open = use_signal(|| false);
     let mut active = use_signal(|| None::<ActiveCell>);
+    let mut anchor = use_signal(|| None::<CellRef>);
     let mut reload = use_signal(|| 0u32);
 
     let loader_code = project_code.clone();
@@ -788,6 +975,17 @@ pub fn DataControl(
         }
     });
 
+    // A filter or page change can drop the fixed corner of a Shift+click range.
+    // Dropping the range is kinder than silently copying a different rectangle.
+    use_effect(move || {
+        let present = anchor()
+            .as_ref()
+            .is_some_and(|cell| rows().iter().any(|row| row_key(row) == cell.row));
+        if anchor().is_some() && !present {
+            anchor.set(None);
+        }
+    });
+
     let user_hidden = hidden();
     let columns = visible_columns(&user_hidden);
     let groups = group_spans(&columns);
@@ -805,6 +1003,11 @@ pub fn DataControl(
     let code = project_code.clone();
     let active_cell = active();
     let active_key = active_cell.as_ref().map(|cell| cell.key.as_str());
+    let anchor_cell = anchor();
+    let selection = match (&anchor_cell, &active_cell) {
+        (Some(anchor), Some(focus)) => selection_bounds(anchor, focus, &rows_now, &columns),
+        _ => None,
+    };
 
     // One keyboard owner for the whole sheet. The selected input keeps focus;
     // its keydown bubbles here, so moving a cell does not rebuild 104 handlers.
@@ -813,6 +1016,7 @@ pub fn DataControl(
         let local = local.clone();
         let code = code.clone();
         let mut active = active;
+        let anchor = anchor;
         let rows = rows;
         let hidden = hidden;
         let reload = reload;
@@ -821,20 +1025,58 @@ pub fn DataControl(
                 return;
             };
             if event.modifiers().ctrl() {
-                if matches!(event.key(), Key::Character(ref text) if text.eq_ignore_ascii_case("v"))
-                {
-                    event.prevent_default();
-                    paste_from_clipboard(
-                        client.clone(),
-                        local.clone(),
-                        code.clone(),
-                        rows,
-                        hidden,
-                        active,
-                        on_error,
-                        on_notice,
-                        reload,
-                    );
+                match event.key() {
+                    Key::Character(text) if text.eq_ignore_ascii_case("v") => {
+                        event.prevent_default();
+                        paste_from_clipboard(
+                            client.clone(),
+                            local.clone(),
+                            code.clone(),
+                            rows,
+                            hidden,
+                            active,
+                            on_error,
+                            on_notice,
+                            reload,
+                        );
+                    }
+                    // A single cell has no range; use the cell itself as both
+                    // corners so copy still works without a Shift+click.
+                    Key::Character(text) if text.eq_ignore_ascii_case("c") && !cell.editing => {
+                        event.prevent_default();
+                        let corner = anchor().unwrap_or(CellRef {
+                            row: cell.row.clone(),
+                            key: cell.key.clone(),
+                        });
+                        copy_selection(
+                            &rows(),
+                            &visible_columns(&hidden()),
+                            &corner,
+                            &cell,
+                            on_error,
+                            on_notice,
+                        );
+                    }
+                    Key::Character(text) if text.eq_ignore_ascii_case("d") && !cell.editing => {
+                        event.prevent_default();
+                        let corner = anchor().unwrap_or(CellRef {
+                            row: cell.row.clone(),
+                            key: cell.key.clone(),
+                        });
+                        fill_down(
+                            client.clone(),
+                            local.clone(),
+                            code.clone(),
+                            &rows(),
+                            &visible_columns(&hidden()),
+                            &corner,
+                            &cell,
+                            on_error,
+                            on_notice,
+                            reload,
+                        );
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -1193,7 +1435,7 @@ pub fn DataControl(
                             }
                         }
                         tbody {
-                            for row in rows_now.iter() {
+                            for (row_index, row) in rows_now.iter().enumerate() {
                                 {
                                     let row_id = row_key(row);
                                     let row_active = active_cell
@@ -1203,7 +1445,7 @@ pub fn DataControl(
                                         tr {
                                             key: "{row_id}",
                                             class: if row_active { "dc-active-row" } else { "" },
-                                            for column in columns.iter() {
+                                            for (column_index, column) in columns.iter().enumerate() {
                                                 {
                                                     let key = column.key.to_string();
                                                     let value = row.values.get(column.key).cloned().unwrap_or_default();
@@ -1219,6 +1461,15 @@ pub fn DataControl(
                                                         value.clone()
                                                     };
                                                     let mut cell_class_name = cell_class(*column).to_string();
+                                                    let in_range = selection.is_some_and(|(first_row, last_row, first_column, last_column)| {
+                                                        row_index >= first_row
+                                                            && row_index <= last_row
+                                                            && column_index >= first_column
+                                                            && column_index <= last_column
+                                                    });
+                                                    if in_range {
+                                                        cell_class_name.push_str(" dc-selected");
+                                                    }
                                                     if !can_edit {
                                                         cell_class_name.push_str(" dc-readonly-cell");
                                                     }
@@ -1314,7 +1565,17 @@ pub fn DataControl(
                                                                     title: if can_edit { value_for_title } else { format!("{value_for_title} — append-only QC evidence") },
                                                                     onclick: {
                                                                         let value = value_for_click;
-                                                                        move |_| {
+                                                                        let mut anchor_for_click = anchor;
+                                                                        let row_for_anchor = row_id.clone();
+                                                                        let key_for_anchor = key.clone();
+                                                                        move |event| {
+                                                                            // Shift+click extends the range; a plain click starts a new one.
+                                                                            if !event.modifiers().shift() || anchor_for_click().is_none() {
+                                                                                anchor_for_click.set(Some(CellRef {
+                                                                                    row: row_for_anchor.clone(),
+                                                                                    key: key_for_anchor.clone(),
+                                                                                }));
+                                                                            }
                                                                             active_for_cell.set(Some(ActiveCell {
                                                                                 row: row_id.clone(),
                                                                                 key: key.clone(),
@@ -1477,6 +1738,73 @@ mod tests {
         );
         assert!(!plan.patches[0].values.contains_key("utResult"));
         assert_eq!(plan.patches[1].version, 7);
+    }
+
+    #[test]
+    fn a_copied_range_quotes_tabs_and_newlines() {
+        let rows = vec![
+            row(
+                "D-1",
+                "J-1",
+                1,
+                &[("wpsNo", "a\tb"), ("weldPosition", "3G")],
+            ),
+            row(
+                "D-1",
+                "J-2",
+                2,
+                &[("wpsNo", "say \"hi\""), ("weldPosition", "5G")],
+            ),
+        ];
+        let columns = vec![column("wpsNo", "WPS"), column("weldPosition", "Position")];
+        assert_eq!(
+            selection_tsv(&rows, &columns, (0, 1, 0, 1)),
+            "\"a\tb\"\t3G\n\"say \"\"hi\"\"\"\t5G\n"
+        );
+    }
+
+    #[test]
+    fn fill_down_copies_the_top_row_and_skips_read_only_cells() {
+        let rows = vec![
+            row(
+                "D-1",
+                "J-1",
+                1,
+                &[
+                    ("wpsNo", "WPS-1"),
+                    ("utResult", "ACC"),
+                    ("weldPosition", "3G"),
+                ],
+            ),
+            row(
+                "D-1",
+                "J-2",
+                2,
+                &[("wpsNo", ""), ("utResult", ""), ("weldPosition", "")],
+            ),
+            row(
+                "D-1",
+                "J-3",
+                3,
+                &[("wpsNo", ""), ("utResult", ""), ("weldPosition", "")],
+            ),
+        ];
+        let columns = vec![
+            column("wpsNo", "WPS"),
+            column("utResult", "UT Result"),
+            column("weldPosition", "Position"),
+        ];
+        let patches = fill_plan(&rows, &columns, (0, 2, 0, 2));
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].version, 2);
+        assert_eq!(patches[0].values["wpsNo"].as_deref(), Some("WPS-1"));
+        assert_eq!(patches[0].values["weldPosition"].as_deref(), Some("3G"));
+        assert!(!patches[0].values.contains_key("utResult"));
+        assert_eq!(patches[1].version, 3);
+        // One selected cell has no range: the cell above is the source.
+        let single = fill_plan(&rows, &columns, (1, 1, 0, 0));
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].values["wpsNo"].as_deref(), Some("WPS-1"));
     }
 
     #[test]
