@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wms_contract::qc::{
     AddDefectRequest, ApproveJobRequest, CreateInspectionRequest, CreateJobApprovalRequest,
-    CreateRepairRequest, RecordInspectionResultRequest, ReleaseHoldRequest, SetHoldRequest,
+    CreateRepairRequest, RecordInspectionReportRequest, RecordInspectionResultRequest,
+    ReleaseHoldRequest, SetHoldRequest,
 };
 use wms_sync::{OutboxEntry, OutboxStatus, resource_key};
 
@@ -32,6 +33,27 @@ impl PendingQcWrite {
     ) -> Result<Self, serde_json::Error> {
         let path = format!(
             "/api/v1/projects/{}/qc/inspections",
+            urlencoding::encode(&project_code)
+        );
+        Self::new(
+            project_code,
+            request.weld_map_drawing_no.clone(),
+            request.joint_no.clone(),
+            "POST",
+            path,
+            &request,
+        )
+    }
+
+    /// One NDT report: the server reuses the open attempt for that method,
+    /// or opens one, then appends the result and its defects. A single outbox
+    /// entry means a retry cannot split the report into two attempts.
+    pub fn report(
+        project_code: String,
+        request: RecordInspectionReportRequest,
+    ) -> Result<Self, serde_json::Error> {
+        let path = format!(
+            "/api/v1/projects/{}/qc/inspections:record",
             urlencoding::encode(&project_code)
         );
         Self::new(
@@ -237,6 +259,37 @@ impl PendingQcWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_report_is_one_queued_entry_on_the_record_route() {
+        let write = PendingQcWrite::report(
+            "P-1".into(),
+            wms_contract::qc::RecordInspectionReportRequest {
+                weld_map_drawing_no: "WM-1".into(),
+                joint_no: "J-1".into(),
+                method: wms_contract::qc::InspectionMethod::UT,
+                inspection_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                request_date: None,
+                request_no: None,
+                report_no: Some("UT-1".into()),
+                acceptance_standard: Some("ASME IX".into()),
+                acceptance_clause: Some("QW-191".into()),
+                result: wms_contract::qc::InspectionResult::Accept,
+                inspector: Some("QC".into()),
+                notes: None,
+                coverage_percent: None,
+                defects: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(write.path.ends_with("/qc/inspections:record"));
+        assert!(write.resource_key.contains("WM-1"));
+        assert!(write.resource_key.contains("J-1"));
+        assert_eq!(
+            write.idempotency_key,
+            write.to_entry().headers["Idempotency-Key"]
+        );
+    }
 
     #[test]
     fn queued_qc_write_keeps_stable_key_and_joint_resource() {

@@ -79,8 +79,9 @@ use wms_contract::qc::{
     AddDefectRequest, ApproveJobRequest, CheckQualificationRequest, CreateInspectionRequest,
     CreateJobApprovalRequest, CreateRepairRequest, DefectDto, HoldDto, InspectionDto,
     InspectionMethod, InspectionResult, JobApprovalDto, JobApprovalEvidenceDto,
-    JobApprovalSnapshotJointDto, JointQcSummaryDto, MethodSummaryDto, QualificationDto,
-    RecordInspectionResultRequest, ReleaseHoldRequest, RepairDto, SetHoldRequest,
+    JobApprovalSnapshotJointDto, JointQcSummaryDto, MethodSummaryDto, NewInspectionDefect,
+    QualificationDto, RecordInspectionReportRequest, RecordInspectionResultRequest,
+    ReleaseHoldRequest, RepairDto, SetHoldRequest,
 };
 use wms_core::quality::{
     InspectionDefectInput, InspectionEvidenceInput, InspectionLifecycleRules, InspectionMethods,
@@ -2494,6 +2495,251 @@ pub async fn record_result(
     to_inspection_dto(&after)
 }
 
+/// Record one NDT report for a joint in one call. The open attempt for that
+/// method is reused when it exists; otherwise a request is opened first. A
+/// report number already stored for the same joint/method is replayed so a
+/// retried save cannot create a second result; the same number on another
+/// joint/method is the normal 422 unique violation. Defects are appended to
+/// the result and deduplicated by their full shape, which makes the retry
+/// after a partial failure safe.
+pub async fn record_report(
+    pool: &PgPool,
+    project: &ProjectRef,
+    request: &RecordInspectionReportRequest,
+    user: &CurrentUser,
+    map: &PermissionMap,
+) -> ApiResult<InspectionDto> {
+    gate_edit(user, map, project)?;
+    let drawing = request.weld_map_drawing_no.trim().to_string();
+    let joint = request.joint_no.trim().to_string();
+    if drawing.is_empty() {
+        return Err(ApiError::invalid(
+            "weldMapDrawingNo",
+            "Drawing is required.",
+        ));
+    }
+    if joint.is_empty() {
+        return Err(ApiError::invalid("jointNo", "Joint is required."));
+    }
+    if !matches!(
+        request.method,
+        InspectionMethod::UT
+            | InspectionMethod::PAUT
+            | InspectionMethod::RT
+            | InspectionMethod::MT
+            | InspectionMethod::PT
+            | InspectionMethod::MTAG
+    ) {
+        return Err(ApiError::invalid(
+            "method",
+            "NDT reports use UT, PAUT, RT, MT, PT or MTAG.",
+        ));
+    }
+    let input = InspectionResultInput {
+        inspection_id: None,
+        inspection_date: Some(request.inspection_date),
+        report_no: request.report_no.clone(),
+        acceptance_standard: request.acceptance_standard.clone(),
+        acceptance_clause: request.acceptance_clause.clone(),
+        result: Some(result_label(request.result).to_string()),
+        inspector: request.inspector.clone(),
+        notes: request.notes.clone(),
+    };
+    let errors = InspectionLifecycleRules::validate_result(Some(&input));
+    if !errors.is_empty() {
+        return Err(ApiError::validation(errors));
+    }
+    for defect in &request.defects {
+        let errors = InspectionLifecycleRules::validate_defect(Some(&InspectionDefectInput {
+            inspection_id: None,
+            defect_type: Some(defect.defect_type.clone()),
+            location: Some(defect.location.clone()),
+            size: defect.size.map(decimal_of),
+            length: defect.length.map(decimal_of),
+            unit: defect.unit.clone(),
+            notes: defect.notes.clone(),
+        }));
+        if !errors.is_empty() {
+            return Err(ApiError::validation(errors));
+        }
+    }
+
+    if let Some(report_no) =
+        InspectionLifecycleRules::normalize_report_no(request.report_no.as_deref())
+    {
+        if let Some(existing) = read_inspection_by_report(pool, project.id, report_no).await? {
+            if !existing.weld_map_drawing_no.eq_ignore_ascii_case(&drawing)
+                || !existing.joint_no.eq_ignore_ascii_case(&joint)
+                || !existing
+                    .method
+                    .eq_ignore_ascii_case(method_label(request.method))
+            {
+                return Err(ApiError::unique_violation(
+                    Some("reportNo"),
+                    format!(
+                        "Report number '{report_no}' already belongs to inspection {}.",
+                        existing.id
+                    ),
+                ));
+            }
+            append_report_defects(
+                pool,
+                project,
+                existing.id,
+                existing.result_inspection_id,
+                &request.defects,
+                user,
+                map,
+            )
+            .await?;
+            return to_inspection_dto(&existing);
+        }
+    }
+
+    let pending: Option<i64> = crate::db::query_scalar(
+        "SELECT id FROM qc_inspection
+         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext
+           AND joint_no = $3::citext AND method = $4
+           AND result_inspection_id IS NULL
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project.id)
+    .bind(&drawing)
+    .bind(&joint)
+    .bind(method_label(request.method))
+    .fetch_optional(pool)
+    .await?;
+    let inspection_id = match pending {
+        Some(id) => id,
+        None => {
+            let create = CreateInspectionRequest {
+                weld_map_drawing_no: drawing,
+                joint_no: joint,
+                method: request.method,
+                request_date: request.request_date.unwrap_or(request.inspection_date),
+                request_no: request.request_no.clone(),
+                inspector: request.inspector.clone(),
+                coverage_percent: request.coverage_percent,
+                reexam_repair_id: None,
+                notes: None,
+            };
+            create_request(pool, project, &create, user, map).await?.id
+        }
+    };
+
+    let result = record_result(
+        pool,
+        project,
+        &RecordInspectionResultRequest {
+            inspection_id,
+            inspection_date: request.inspection_date,
+            report_no: request.report_no.clone(),
+            acceptance_standard: request.acceptance_standard.clone(),
+            acceptance_clause: request.acceptance_clause.clone(),
+            result: request.result,
+            inspector: request.inspector.clone(),
+            notes: request.notes.clone(),
+        },
+        user,
+        map,
+    )
+    .await?;
+    append_report_defects(
+        pool,
+        project,
+        result.id,
+        result.result_inspection_id,
+        &request.defects,
+        user,
+        map,
+    )
+    .await?;
+    Ok(result)
+}
+
+async fn read_inspection_by_report(
+    pool: &PgPool,
+    project_id: i64,
+    report_no: &str,
+) -> ApiResult<Option<InspectionRow>> {
+    let id: Option<i64> = crate::db::query_scalar(
+        "SELECT i.id
+         FROM qc_inspection_result r
+         JOIN qc_inspection i ON i.id = r.inspection_id
+         WHERE r.project_id = $1
+           AND r.report_no IS NOT NULL AND btrim(r.report_no) <> ''
+           AND lower(btrim(r.report_no)) = lower(btrim($2::text))
+         ORDER BY r.id LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(report_no)
+    .fetch_optional(pool)
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let mut conn = pool.acquire().await?;
+    read_inspection(&mut conn, project_id, id).await.map(Some)
+}
+
+async fn append_report_defects(
+    pool: &PgPool,
+    project: &ProjectRef,
+    inspection_id: i64,
+    result_id: Option<i64>,
+    defects: &[NewInspectionDefect],
+    user: &CurrentUser,
+    map: &PermissionMap,
+) -> ApiResult<()> {
+    if defects.is_empty() {
+        return Ok(());
+    }
+    let Some(result_id) = result_id else {
+        return Err(ApiError::rejected_by_rule(
+            "The report has no result to attach defects to.",
+        ));
+    };
+    for defect in defects {
+        let exists: i64 = crate::db::query_scalar(
+            "SELECT count(*) FROM qc_inspection_defect
+             WHERE inspection_id = $1 AND defect_type = $2 AND location = $3
+               AND size IS NOT DISTINCT FROM $4
+               AND length IS NOT DISTINCT FROM $5
+               AND unit IS NOT DISTINCT FROM $6
+               AND notes IS NOT DISTINCT FROM $7",
+        )
+        .bind(result_id)
+        .bind(defect.defect_type.trim())
+        .bind(defect.location.trim())
+        .bind(defect.size.map(decimal_of))
+        .bind(defect.length.map(decimal_of))
+        .bind(clean(defect.unit.as_deref()))
+        .bind(clean(defect.notes.as_deref()))
+        .fetch_one(pool)
+        .await?;
+        if exists > 0 {
+            continue;
+        }
+        add_defect(
+            pool,
+            project,
+            &AddDefectRequest {
+                inspection_id,
+                defect_type: defect.defect_type.clone(),
+                location: defect.location.clone(),
+                size: defect.size,
+                length: defect.length,
+                unit: defect.unit.clone(),
+                notes: defect.notes.clone(),
+            },
+            user,
+            map,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Defects of one attempt — empty for a request without a result yet
 /// (`quality.view`).
 pub async fn list_defects(
@@ -4388,6 +4634,28 @@ pub async fn record_qc_inspection_result(
     }
     let project = project_of(&state.pool, &code, &user).await?;
     let data = record_result(&state.pool, &project, &request, &user, &map).await?;
+    Ok((
+        axum::http::StatusCode::CREATED,
+        axum::Json(crate::materials::MutationBody::committed(
+            crate::materials::new_operation_id(),
+            data,
+        )),
+    ))
+}
+
+pub async fn record_qc_inspection_report(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    QcCode(code): QcCode,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<PermissionMap>,
+    ApiJson(request): ApiJson<RecordInspectionReportRequest>,
+) -> ApiResult<(
+    axum::http::StatusCode,
+    axum::Json<crate::materials::MutationBody<InspectionDto>>,
+)> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = project_of(&state.pool, &code, &user).await?;
+    let data = record_report(&state.pool, &project, &request, &user, &map).await?;
     Ok((
         axum::http::StatusCode::CREATED,
         axum::Json(crate::materials::MutationBody::committed(

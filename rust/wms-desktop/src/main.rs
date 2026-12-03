@@ -39,6 +39,7 @@ mod files;
 mod fit_up_report;
 mod logging;
 mod ndt;
+mod ndt_report;
 mod pending;
 #[allow(dead_code)]
 mod pending_writes;
@@ -659,7 +660,7 @@ fn App() -> Element {
                         }
                     },
                     Route::NdtRequests => rsx! {
-                        ndt::NdtRequests {
+                        ndt::NdtReport {
                             project_code: chosen.code.clone(),
                             api: api.read().clone(),
                             store: store.read().clone(),

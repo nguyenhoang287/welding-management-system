@@ -88,7 +88,7 @@ impl Route {
             Route::DataControl => "Data Control",
             Route::FitUpReport => "Fit-up Report",
             Route::VisualReport => "Visual Report",
-            Route::NdtRequests => "NDT Requests",
+            Route::NdtRequests => "NDT Report",
             Route::WeldSummary => "Weld Summary",
             Route::Quality => "QC",
             Route::Materials => "Materials",

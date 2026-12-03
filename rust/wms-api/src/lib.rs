@@ -589,6 +589,46 @@ impl WmsApi {
         Ok(page.items)
     }
 
+    /// Every attempt on one joint, newest first. The NDT report dialog reads
+    /// this once and groups by method; the server already scopes it to the
+    /// project and the org fence.
+    pub async fn qc_joint_inspections(
+        &self,
+        project_code: &str,
+        drawing_no: &str,
+        joint_no: &str,
+    ) -> Result<Vec<wms_contract::qc::InspectionDto>, ApiFailure> {
+        let page: PagedResult<wms_contract::qc::InspectionDto> = self
+            .get(&format!(
+                "/api/v1/projects/{}/qc/inspections?page=1&pageSize=200&drawingNo={}&jointNo={}",
+                encode(project_code),
+                encode(drawing_no),
+                encode(joint_no)
+            ))
+            .await?;
+        Ok(page.items)
+    }
+
+    /// Append one NDT report (inspection request + result + defects) in a
+    /// single call. Used by smoke coverage; the desktop queues the same body
+    /// through the outbox.
+    pub async fn record_qc_report(
+        &self,
+        project_code: &str,
+        request: &wms_contract::qc::RecordInspectionReportRequest,
+    ) -> Result<wms_contract::qc::InspectionDto, ApiFailure> {
+        let result: MutationResult<wms_contract::qc::InspectionDto> = self
+            .post(
+                &format!(
+                    "/api/v1/projects/{}/qc/inspections:record",
+                    encode(project_code)
+                ),
+                request,
+            )
+            .await?;
+        Ok(result.entity)
+    }
+
     pub async fn qc_repair_qualification(
         &self,
         project_code: &str,

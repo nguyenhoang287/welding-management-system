@@ -166,20 +166,38 @@ fn derived(
         "utRate" if kind == GridKind::Visual => first(source, &["utPercent"]),
         "rtRate" if kind == GridKind::Visual => first(source, &["rtPercent"]),
         "mtRate" if kind == GridKind::Visual => first(source, &["mtPercent"]),
-        "ndtReportNo" if kind == GridKind::Ndt => first(
-            source,
-            &["utReportNo", "pautReportNo", "rtReportNo", "mtReportNo"],
-        ),
-        "ndtReportDate" if kind == GridKind::Ndt => first(
-            source,
-            &[
-                "utReportDate",
-                "pautReportDate",
-                "rtReportDate",
-                "mtReportDate",
-            ],
-        ),
+        "ndtReportNo" if kind == GridKind::Ndt => latest_report(source, false),
+        "ndtReportDate" if kind == GridKind::Ndt => latest_report(source, true),
         _ => String::new(),
+    }
+}
+
+/// The workbook carries one NDT report number, but the ledger keeps one per
+/// method. Pick the report with the newest report date, across all six NDT
+/// methods — not "UT first", which showed an older UT report while RT was the
+/// one just recorded. Ties keep the later method in the catalogue.
+fn latest_report(source: &BTreeMap<String, String>, want_date: bool) -> String {
+    let mut best: Option<(&str, String)> = None;
+    for prefix in ["ut", "paut", "rt", "mt", "pt", "mtag"] {
+        let Some(number) = source
+            .get(&format!("{prefix}ReportNo"))
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let date = source
+            .get(&format!("{prefix}ReportDate"))
+            .cloned()
+            .unwrap_or_default();
+        if best.as_ref().is_none_or(|(_, best_date)| date > *best_date) {
+            best = Some((number, date));
+        }
+    }
+    match best {
+        Some((_, date)) if want_date => date,
+        Some((number, _)) => number.to_string(),
+        None => String::new(),
     }
 }
 
@@ -250,6 +268,26 @@ mod tests {
         assert_eq!(
             derived(GridKind::Ndt, "ndtReportNo", None, None, &values),
             "UT-1"
+        );
+        assert_eq!(
+            derived(GridKind::Ndt, "ndtReportDate", None, None, &values),
+            "2026-12-01"
+        );
+    }
+
+    #[test]
+    fn the_ndt_report_number_is_the_newest_report_across_methods() {
+        let values = source(&[
+            ("utReportNo", "UT-1"),
+            ("utReportDate", "2026-11-01"),
+            ("rtReportNo", "RT-9"),
+            ("rtReportDate", "2026-12-01"),
+            ("ptReportNo", "PT-2"),
+            ("ptReportDate", "2026-11-15"),
+        ]);
+        assert_eq!(
+            derived(GridKind::Ndt, "ndtReportNo", None, None, &values),
+            "RT-9"
         );
         assert_eq!(
             derived(GridKind::Ndt, "ndtReportDate", None, None, &values),

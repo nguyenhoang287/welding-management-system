@@ -190,6 +190,10 @@ fn qc_router(state: AppState, current: CurrentUserHandle) -> axum::Router {
             get(wms_server::qc::get_qc_job_or_report).post(wms_server::qc::approve_qc_job),
         )
         .route(
+            "/api/v1/projects/{code}/qc/inspections:record",
+            post(wms_server::qc::record_qc_inspection_report),
+        )
+        .route(
             "/api/v1/projects/{code}/qc/inspections:export",
             get(wms_server::qc::export_qc_inspections),
         )
@@ -1324,6 +1328,98 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             assert!(text.contains("word/document.xml"));
         }
     }
+
+    // ------------------------------------------------ NDT report entry
+    // One call opens the attempt, records the result and appends defects; a
+    // retry with the same report number replays that attempt instead of
+    // creating a second one. The same number on another joint is a 422.
+    db::query(
+        "INSERT INTO weld_map_row(project_id, weld_map_drawing_no, joint_no, batch_id)
+         VALUES ($1, 'WM-2', 'J-2', $2)",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("insert second joint");
+
+    let report = json!({
+        "weldMapDrawingNo": "WM-2", "jointNo": "J-2", "method": "UT",
+        "inspectionDate": "2026-12-03", "requestDate": "2026-12-03",
+        "reportNo": "UT-REPORT-1", "result": "Accept",
+        "acceptanceStandard": "ASME IX", "acceptanceClause": "QW-191",
+        "inspector": "Inspector B",
+        "defects": [{
+            "defectType": "Porosity", "location": "Toe", "length": 12.0, "unit": "mm"
+        }]
+    });
+    let (status, body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/inspections:record"),
+        report.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["data"]["result"], "Accept");
+    assert_eq!(body["data"]["method"], "UT");
+    assert_eq!(body["data"]["reportNo"], "UT-REPORT-1");
+    let ndt_inspection = body["data"]["id"].as_i64().expect("inspection id");
+    let ndt_result = body["data"]["resultInspectionId"]
+        .as_i64()
+        .expect("result id");
+    assert_eq!(
+        count(
+            pool,
+            &format!(
+                "SELECT count(*) FROM qc_inspection_defect WHERE inspection_id = {ndt_result}"
+            ),
+        )
+        .await,
+        1,
+        "the report defect is appended to the result"
+    );
+
+    let (status, body, _) =
+        send_json(&app, "POST", &format!("{base}/inspections:record"), report).await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(body["data"]["id"], ndt_inspection);
+    assert_eq!(
+        count(
+            pool,
+            "SELECT count(*) FROM qc_inspection
+             WHERE weld_map_drawing_no = 'WM-2' AND joint_no = 'J-2'",
+        )
+        .await,
+        1,
+        "a replayed report does not open a second attempt"
+    );
+    assert_eq!(
+        count(
+            pool,
+            &format!(
+                "SELECT count(*) FROM qc_inspection_defect WHERE inspection_id = {ndt_result}"
+            ),
+        )
+        .await,
+        1,
+        "a replayed report does not duplicate the defect"
+    );
+
+    let (status, body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/inspections:record"),
+        json!({
+            "weldMapDrawingNo": "WM-1", "jointNo": "J-1", "method": "RT",
+            "inspectionDate": "2026-12-03", "requestDate": "2026-12-03",
+            "reportNo": "UT-REPORT-1", "result": "Accept",
+            "acceptanceStandard": "ASME IX", "acceptanceClause": "QW-191"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(error_code(&body), "unique_violation");
 
     let (status, body, _) = send_json(
         &app,

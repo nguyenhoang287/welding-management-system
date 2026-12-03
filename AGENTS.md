@@ -62,7 +62,7 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (03/12/2026): workspace **627 PASS / 0 fail** (wms-server 189, wms-core 168, wms-desktop 97, wms-api 21, wms-manager 50, wms-ui 3),
+Gate gần nhất (03/12/2026): workspace **635 PASS / 0 fail** (wms-server 190, wms-core 168, wms-desktop 103, wms-api 21, wms-manager 50, wms-ui 3),
 fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -104,7 +104,7 @@ fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.
 - **Org fence**: lookup `code + org_id + deleted_at IS NULL` trước permission gate. Khác org /
   missing / deleted → **404**; cùng org nhưng thiếu membership/quyền → **403**. `project_member`
   lệch org phải bỏ (`pm.org_id = p.org_id`); change feed cũng cần `p.org_id = caller.OrgId`.
-- **QC Data Control**: 18 endpoint `/api/v1/projects/{code}/qc/*` là evidence append-only, natural
+- **QC Data Control**: 19 endpoint `/api/v1/projects/{code}/qc/*` là evidence append-only, natural
   key `(project_id, weld_map_drawing_no, joint_no)`. Write là fact, idempotent user-scope; trùng
   `reportNo`/repair hoặc vi phạm luật → **422**, KHÔNG 409. Maker-checker chặn self-release hold.
   Job approval snapshot bất biến; qualification thiếu dữ liệu → `NotJudged`, không suy ra `Eligible`.

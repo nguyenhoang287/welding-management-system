@@ -1170,3 +1170,40 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
         max-height: none;
     }
 }
+
+/* ------------------------------------------------------- NDT report desk ---
+ * The sheet is the page; the request workflow is a dialog and the report
+ * entry is a second dialog. These classes only lay out those two dialogs —
+ * all colours, buttons and fields come from the shared sheet above. */
+.dialog.ndt-dialog { width: min(880px, 100%); }
+.dialog.ndt-requests-dialog { width: min(960px, 100%); }
+.ndt-methods { margin-bottom: 6px; }
+.ndt-required { margin-left: 4px; color: var(--bad); font-weight: 700; }
+.ndt-attempt {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--bg) 55%, var(--surface));
+}
+.ndt-attempt .filters { margin-bottom: 4px; }
+.ndt-defects { margin: 6px 0 0; padding-left: 18px; color: var(--muted-ink); }
+.ndt-defects li { margin: 2px 0; }
+.ndt-defects .btn { margin-left: 8px; }
+.ndt-form-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+.ndt-defect-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, .7fr) minmax(0, .5fr) auto;
+    gap: 8px;
+    align-items: center;
+}
+.ndt-history { margin: 6px 0 0; padding-left: 18px; color: var(--muted-ink); }
+.ndt-history li { margin: 3px 0; }
+.ndt-queue { max-height: 240px; }
+@media (max-width: 720px) {
+    .ndt-form-grid { grid-template-columns: 1fr; }
+    .ndt-defect-row { grid-template-columns: 1fr 1fr; }
+}

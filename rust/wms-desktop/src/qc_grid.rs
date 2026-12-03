@@ -54,7 +54,7 @@ impl QcGridKind {
         match self {
             Self::FitUp => "Fit-up Report",
             Self::Visual => "Visual Report",
-            Self::Ndt => "NDT Requests",
+            Self::Ndt => "NDT Report",
             Self::WeldSummary => "Weld Summary",
         }
     }
@@ -886,6 +886,18 @@ pub fn QcGrid(
     store: ReadSignal<Arc<SqliteStore>>,
     on_error: EventHandler<String>,
     on_notice: EventHandler<String>,
+    /// Buttons the screen wants beside Refresh. The NDT report uses it for
+    /// the request drawer, so the sheet stays the page's identity.
+    #[props(default)]
+    header_actions: Option<Element>,
+    /// Double-click on a row. Weld Summary and the report grids leave it
+    /// empty; NDT opens the report dialog for that joint.
+    #[props(default)]
+    on_row_activate: EventHandler<DataControlRowDto>,
+    /// Bumped by the parent after a dialog writes, so the sheet reloads
+    /// without reaching into the grid's own reload signal.
+    #[props(default)]
+    external_reload: Option<Signal<u32>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<DataControlRowDto>::new);
     let mut total = use_signal(|| 0i32);
@@ -904,6 +916,7 @@ pub fn QcGrid(
     let loader_code = project_code.clone();
     use_effect(move || {
         let _tick = reload();
+        let _parent_refresh = external_reload.map(|signal| signal());
         let current_page = page();
         let term = search();
         let drawing_no = drawing();
@@ -1286,11 +1299,38 @@ pub fn QcGrid(
     rsx! {
         PageHead {
             title: kind.title().to_string(),
-            sub: Some(format!(
-                "{} joints · {} columns · Excel-style entry",
-                total(),
-                columns.len()
-            )),
+            sub: Some(if kind == QcGridKind::Ndt {
+                format!(
+                    "{} joints · {} columns · select a row, then Enter report",
+                    total(),
+                    columns.len()
+                )
+            } else {
+                format!(
+                    "{} joints · {} columns · Excel-style entry",
+                    total(),
+                    columns.len()
+                )
+            }),
+            if let Some(actions) = header_actions {
+                {actions}
+            }
+            if kind == QcGridKind::Ndt {
+                button {
+                    class: "btn primary",
+                    disabled: active().is_none(),
+                    onclick: {
+                        let row = active()
+                            .and_then(|cell| rows().into_iter().find(|row| row_key(row) == cell.row));
+                        move |_| {
+                            if let Some(row) = row.clone() {
+                                on_row_activate.call(row);
+                            }
+                        }
+                    },
+                    "Enter report"
+                }
+            }
             button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
             button {
                 class: "btn",
@@ -1460,6 +1500,10 @@ pub fn QcGrid(
                                                 tr {
                                                     key: "{row_id}",
                                                     class: if row_active { "dc-active-row" } else { "" },
+                                                    ondoubleclick: {
+                                                        let row_for_open = row.clone();
+                                                        move |_| on_row_activate.call(row_for_open.clone())
+                                                    },
                                                     for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| is_frozen(kind, column.key)) {
                                                         {
                                                             let key = column.key.to_string();
@@ -1649,6 +1693,10 @@ pub fn QcGrid(
                                         tr {
                                             key: "{row_id}",
                                             class: if row_active { "dc-active-row" } else { "" },
+                                            ondoubleclick: {
+                                                let row_for_open = row.clone();
+                                                move |_| on_row_activate.call(row_for_open.clone())
+                                            },
                                             for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| !is_frozen(kind, column.key)) {
                                                 {
                                                     let key = column.key.to_string();

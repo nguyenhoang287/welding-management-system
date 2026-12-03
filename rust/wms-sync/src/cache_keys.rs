@@ -106,6 +106,10 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                 // are a sibling route, not a child of /qc/.
                 "qc" => {
                     prefixes.push(format!("/api/v1/projects/{code}/qc-grid"));
+                    // A QC result feeds the 104-column Data Control and the
+                    // Weld Summary roll-up too, not only the evidence screen.
+                    prefixes.push(format!("/api/v1/projects/{code}/data-control"));
+                    prefixes.push(format!("/api/v1/projects/{code}/weld-summary"));
                 }
                 // A Data Control patch can touch the weld map, a request
                 // header or a report document. Every view built over those
@@ -297,6 +301,17 @@ mod tests {
     fn qc_writes_drop_the_project_prefix_that_holds_the_summary() {
         let prefixes = invalidate_for("POST", "/api/v1/projects/P-1/qc/inspections/7:result", None);
         assert!(prefixes.contains(&"/api/v1/projects/P-1/qc".to_string()));
+    }
+
+    #[test]
+    fn a_ndt_report_drops_the_sheet_the_summary_and_the_evidence_reads() {
+        let prefixes = invalidate_for("POST", "/api/v1/projects/P-1/qc/inspections:record", None);
+        for view in ["qc", "qc-grid", "data-control", "weld-summary"] {
+            assert!(
+                prefixes.contains(&format!("/api/v1/projects/P-1/{view}")),
+                "missing {view}: {prefixes:?}"
+            );
+        }
     }
 
     #[test]

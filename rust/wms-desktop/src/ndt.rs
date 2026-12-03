@@ -1,17 +1,25 @@
-//! The NDT desk: build a Request from the queue, export the workbook the
-//! vendor fills, import the report, then apply the verdict to the pipeline.
+//! The NDT report desk: a per-joint report sheet, with the request workflow
+//! in a drawer rather than on top of the page.
+//!
+//! <para>The sheet is the same 23-column workbook the customer fills, rendered
+//! by the shared QC grid. Double-click a row to enter the method-level report
+//! (UT/PAUT/RT/MT/PT/MTAG). The queue, the vendor workbook export, the verdict
+//! application and the inspections import stay available, but behind the
+//! `NDT Requests` button: they are the dispatch job, not the report page.</para>
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dioxus::prelude::*;
 use wms_api::WmsApi;
+use wms_contract::data_control::DataControlRowDto;
 use wms_contract::qc::{CreateNdtRequestRequest, NdtRequestDto};
 use wms_contract::{JointKey, WeldSummaryRowDto};
 use wms_storage::SqliteStore;
 
 use crate::files::{self, ExportFolder};
-use crate::ui::{EmptyState, PageHead, SkeletonRows};
+use crate::ndt_report::NdtReportDialog;
+use crate::ui::{EmptyState, SkeletonRows};
 
 const PAGE_SIZE: i32 = 500;
 
@@ -48,12 +56,74 @@ fn apply_request(
 }
 
 #[component]
-pub fn NdtRequests(
+pub fn NdtReport(
     project_code: String,
     api: ReadSignal<Arc<WmsApi>>,
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(!default)] on_notice: EventHandler<String>,
+) -> Element {
+    let mut requests_open = use_signal(|| false);
+    let mut selected = use_signal(|| None::<DataControlRowDto>);
+    let mut refresh = use_signal(|| 0u32);
+    let header_actions = rsx! {
+        button {
+            class: "btn",
+            onclick: move |_| requests_open.set(true),
+            "NDT Requests"
+        }
+    };
+
+    rsx! {
+        crate::qc_grid::QcGrid {
+            kind: crate::qc_grid::QcGridKind::Ndt,
+            project_code: project_code.clone(),
+            api,
+            store,
+            on_error,
+            on_notice,
+            header_actions: Some(header_actions),
+            on_row_activate: move |row: DataControlRowDto| selected.set(Some(row)),
+            external_reload: Some(refresh),
+        }
+
+        if requests_open() {
+            NdtRequestDrawer {
+                project_code: project_code.clone(),
+                api,
+                store,
+                on_error,
+                on_notice,
+                on_close: move |_| requests_open.set(false),
+            }
+        }
+
+        if let Some(row) = selected() {
+            NdtReportDialog {
+                row: row.clone(),
+                project_code: project_code.clone(),
+                api,
+                store,
+                on_error,
+                on_notice,
+                on_close: move |_| selected.set(None),
+                on_saved: move |_| {
+                    refresh += 1;
+                    selected.set(None);
+                },
+            }
+        }
+    }
+}
+
+#[component]
+fn NdtRequestDrawer(
+    project_code: String,
+    api: ReadSignal<Arc<WmsApi>>,
+    store: ReadSignal<Arc<SqliteStore>>,
+    #[props(!default)] on_error: EventHandler<String>,
+    #[props(!default)] on_notice: EventHandler<String>,
+    #[props(!default)] on_close: EventHandler<()>,
 ) -> Element {
     let mut queue = use_signal(Vec::<WeldSummaryRowDto>::new);
     let mut requests = use_signal(Vec::<NdtRequestDto>::new);
@@ -174,136 +244,143 @@ pub fn NdtRequests(
     };
 
     rsx! {
-        PageHead {
-            title: "NDT workflow".to_string(),
-            sub: Some(format!(
-                "{} joints waiting · {} requests",
-                queue().len(),
-                requests().len()
-            )),
-            button {
-                class: "btn primary",
-                disabled: busy() || checked().is_empty(),
-                onclick: create,
-                "Create Request"
-            }
-        }
-
-        if busy() && queue().is_empty() {
-            SkeletonRows { rows: 5 }
-        } else if queue().is_empty() {
-            EmptyState {
-                title: "No joints waiting for NDT".to_string(),
-                detail: Some("A joint reaches this queue when Visual is accepted.".to_string()),
-            }
-        } else {
-            div { class: "panel scroll",
-                table { class: "grid",
-                    thead { tr { th { "Select" } th { "Drawing" } th { "Joint" } th { "WPS" } th { "Step" } } }
-                    tbody {
-                        for row in queue() {
-                            tr { key: "{row.weld_map_drawing_no}/{row.joint_no}",
-                                td {
-                                    input {
-                                        r#type: "checkbox",
-                                        checked: checked().contains(&format!("{}/{}", row.weld_map_drawing_no, row.joint_no)),
-                                        onchange: {
-                                            let key = format!("{}/{}", row.weld_map_drawing_no, row.joint_no);
-                                            move |event| {
-                                                let mut set = checked();
-                                                if event.checked() { set.insert(key.clone()); } else { set.remove(&key); }
-                                                checked.set(set);
+        div {
+            class: "scrim",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog ndt-requests-dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                onclick: move |event| event.stop_propagation(),
+                header {
+                    div {
+                        h2 { "NDT Requests" }
+                        p { class: "page-sub",
+                            "{queue().len()} joints waiting · {requests().len()} requests"
+                        }
+                    }
+                    button {
+                        class: "btn primary sm",
+                        disabled: busy() || checked().is_empty(),
+                        onclick: create,
+                        "Create Request"
+                    }
+                    button {
+                        class: "btn ghost sm",
+                        onclick: move |_| on_close.call(()),
+                        "Close"
+                    }
+                }
+                div { class: "dialog-body",
+                    if busy() && queue().is_empty() {
+                        SkeletonRows { rows: 5 }
+                    } else if queue().is_empty() {
+                        EmptyState {
+                            title: "No joints waiting for NDT".to_string(),
+                            detail: Some("A joint reaches this queue when Visual is accepted.".to_string()),
+                        }
+                    } else {
+                        div { class: "panel scroll ndt-queue",
+                            table { class: "grid",
+                                thead { tr { th { "Select" } th { "Drawing" } th { "Joint" } th { "WPS" } th { "Step" } } }
+                                tbody {
+                                    for row in queue() {
+                                        tr { key: "{row.weld_map_drawing_no}/{row.joint_no}",
+                                            td {
+                                                input {
+                                                    r#type: "checkbox",
+                                                    checked: checked().contains(&format!("{}/{}", row.weld_map_drawing_no, row.joint_no)),
+                                                    onchange: {
+                                                        let key = format!("{}/{}", row.weld_map_drawing_no, row.joint_no);
+                                                        move |event| {
+                                                            let mut set = checked();
+                                                            if event.checked() { set.insert(key.clone()); } else { set.remove(&key); }
+                                                            checked.set(set);
+                                                        }
+                                                    },
+                                                }
                                             }
-                                        },
+                                            td { {row.weld_map_drawing_no.clone()} }
+                                            td { {row.joint_no.clone()} }
+                                            td { {row.wps_no.clone().unwrap_or_else(|| "—".into())} }
+                                            td { "NDT" }
+                                        }
                                     }
                                 }
-                                td { {row.weld_map_drawing_no.clone()} }
-                                td { {row.joint_no.clone()} }
-                                td { {row.wps_no.clone().unwrap_or_else(|| "—".into())} }
-                                td { "NDT" }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        h2 { "Requests" }
-        if requests().is_empty() {
-            EmptyState {
-                title: "No NDT request yet".to_string(),
-                detail: Some("Select joints above and create the first Request.".to_string()),
-            }
-        } else {
-            for request in requests() {
-                div { class: "panel", key: "{request.id}",
-                    div { class: "row",
-                        span { class: "row-main",
-                            strong { {request.request_no.clone()} }
-                            span { class: "page-sub", "{request.request_date} · {request.lines.len()} lines" }
+                    h3 { "Requests" }
+                    if requests().is_empty() {
+                        EmptyState {
+                            title: "No NDT request yet".to_string(),
+                            detail: Some("Select joints above and create the first Request.".to_string()),
                         }
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let client = api.read().clone();
-                                let path = format!(
-                                    "/api/v1/projects/{}/ndt-requests/{}/export",
-                                    urlencoding::encode(&project_code), request.id
-                                );
-                                let on_error = on_error;
-                                let on_notice = on_notice;
-                                move |_| files::save_download(
-                                    client.clone(), path.clone(), folder, busy,
-                                    on_notice, on_error,
-                                )
-                            },
-                            "Export xlsx"
-                        }
-                        {
-                            let request_id = request.id;
-                            let client = api.read().clone();
-                            let code = project_code.clone();
-                            rsx! {
-                                button {
-                                    class: "btn primary sm",
-                                    disabled: busy(),
-                                    onclick: move |_| apply_request(
-                                        client.clone(), code.clone(), request_id,
-                                        on_error, on_notice, reload,
-                                    ),
-                                    "Apply verdict"
+                    } else {
+                        for request in requests() {
+                            div { class: "panel", key: "{request.id}",
+                                div { class: "row",
+                                    span { class: "row-main",
+                                        strong { {request.request_no.clone()} }
+                                        span { class: "page-sub", "{request.request_date} · {request.lines.len()} lines" }
+                                    }
+                                    button {
+                                        class: "btn sm",
+                                        onclick: {
+                                            let client = api.read().clone();
+                                            let path = format!(
+                                                "/api/v1/projects/{}/ndt-requests/{}/export",
+                                                urlencoding::encode(&project_code), request.id
+                                            );
+                                            let on_error = on_error;
+                                            let on_notice = on_notice;
+                                            move |_| files::save_download(
+                                                client.clone(), path.clone(), folder, busy,
+                                                on_notice, on_error,
+                                            )
+                                        },
+                                        "Export xlsx"
+                                    }
+                                    {
+                                        let request_id = request.id;
+                                        let client = api.read().clone();
+                                        let code = project_code.clone();
+                                        rsx! {
+                                            button {
+                                                class: "btn primary sm",
+                                                disabled: busy(),
+                                                onclick: move |_| apply_request(
+                                                    client.clone(), code.clone(), request_id,
+                                                    on_error, on_notice, reload,
+                                                ),
+                                                "Apply verdict"
+                                            }
+                                        }
+                                    }
+                                }
+                                ul {
+                                    for line in request.lines.clone() {
+                                        li { key: "{line.method}-{line.weld_map_drawing_no}-{line.joint_no}",
+                                            "{line.weld_map_drawing_no} / {line.joint_no} · {line.method} · {result_text(line.result.as_ref())}"
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    ul {
-                        for line in request.lines.clone() {
-                            li { key: "{line.method}-{line.weld_map_drawing_no}-{line.joint_no}",
-                                "{line.weld_map_drawing_no} / {line.joint_no} · {line.method} · {result_text(line.result.as_ref())}"
-                            }
+
+                    div { class: "field",
+                        span { class: "field-label", "Import NDT report (.xlsx)" }
+                        input {
+                            r#type: "file",
+                            accept: ".xlsx",
+                            multiple: true,
+                            onchange: move |event| import(event.files()),
                         }
                     }
                 }
             }
-        }
-
-        div { class: "field",
-            span { class: "field-label", "Import NDT report (.xlsx)" }
-            input {
-                r#type: "file",
-                accept: ".xlsx",
-                multiple: true,
-                onchange: move |event| import(event.files()),
-            }
-        }
-
-        crate::qc_grid::QcGrid {
-            kind: crate::qc_grid::QcGridKind::Ndt,
-            project_code: project_code.clone(),
-            api: api.read().clone(),
-            store: store.read().clone(),
-            on_error,
-            on_notice,
         }
     }
 }

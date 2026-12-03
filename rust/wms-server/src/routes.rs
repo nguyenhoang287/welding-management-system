@@ -426,6 +426,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
                     post(crate::qc::check_qc_repair_qualification),
                 )
                 .route(
+                    "/api/v1/projects/{code}/qc/inspections:record",
+                    post(crate::qc::record_qc_inspection_report),
+                )
+                .route(
                     "/api/v1/projects/{code}/qc/inspections:import",
                     post(import_qc_file),
                 )

@@ -99,6 +99,51 @@ pub struct RecordInspectionResultRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecordInspectionReportRequest {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+    pub method: InspectionMethod,
+    #[serde(rename = "inspectionDate")]
+    pub inspection_date: NaiveDate,
+    #[serde(rename = "requestDate", skip_serializing_if = "Option::is_none")]
+    pub request_date: Option<NaiveDate>,
+    #[serde(rename = "requestNo", skip_serializing_if = "Option::is_none")]
+    pub request_no: Option<String>,
+    #[serde(rename = "reportNo", skip_serializing_if = "Option::is_none")]
+    pub report_no: Option<String>,
+    #[serde(rename = "acceptanceStandard", skip_serializing_if = "Option::is_none")]
+    pub acceptance_standard: Option<String>,
+    #[serde(rename = "acceptanceClause", skip_serializing_if = "Option::is_none")]
+    pub acceptance_clause: Option<String>,
+    pub result: InspectionResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspector: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(rename = "coveragePercent", skip_serializing_if = "Option::is_none")]
+    pub coverage_percent: Option<f64>,
+    #[serde(default)]
+    pub defects: Vec<NewInspectionDefect>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewInspectionDefect {
+    #[serde(rename = "defectType")]
+    pub defect_type: String,
+    pub location: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddDefectRequest {
     #[serde(rename = "inspectionId")]
     pub inspection_id: i64,
