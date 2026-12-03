@@ -111,6 +111,7 @@ const CLIENT_ICON_NAMES: &[&str] = &[
     "log-out",
     "menu",
     "search",
+    "info",
 ];
 
 /// Remove `/* ... */` so selectors and declarations, not prose, are scanned.
@@ -250,20 +251,46 @@ fn migrated_components_have_every_class_in_the_desktop_sheet() {
     }
 }
 
+/// The accordion and the "coming soon" state are new paint in this client.
+/// Without a paint check a future stylesheet edit can silently leave them as
+/// unstyled buttons and raw text while the Rust side still believes they work.
+#[test]
+fn navigation_accordion_classes_have_paint() {
+    for class in [
+        "grp-btn",
+        "grp-panel",
+        "submenu",
+        "sub-item",
+        "soon",
+        "coming-soon",
+        "coming-mark",
+        "coming-title",
+    ] {
+        assert!(
+            defines_class(APP_CSS, class),
+            "the desktop sheet no longer styles .{class}, which the navigation paints"
+        );
+    }
+}
+
 #[test]
 fn every_icon_name_this_client_uses_is_on_the_shared_catalogue() {
     // The route icons are read from the real method, so a new route with a
     // mistyped glyph fails here instead of rendering nothing in the sidebar.
     let routes = [
         crate::ui::Route::Dashboard,
-        crate::ui::Route::Production,
-        crate::ui::Route::WeldMap,
-        crate::ui::Route::Quality,
         crate::ui::Route::Drawings,
+        crate::ui::Route::Wps,
+        crate::ui::Route::WeldMap,
+        crate::ui::Route::Production,
+        crate::ui::Route::DataControl,
+        crate::ui::Route::FitUpReport,
+        crate::ui::Route::VisualReport,
+        crate::ui::Route::NdtRequests,
+        crate::ui::Route::WeldSummary,
+        crate::ui::Route::Quality,
         crate::ui::Route::Materials,
         crate::ui::Route::Welders,
-        crate::ui::Route::Certificates,
-        crate::ui::Route::Waiting,
     ];
     for route in routes {
         let name = route.icon();

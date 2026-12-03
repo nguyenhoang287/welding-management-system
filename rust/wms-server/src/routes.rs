@@ -65,6 +65,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
             get(export_weld_summary),
         )
         .route(
+            "/api/v1/projects/{code}/data-control",
+            get(get_data_control),
+        )
+        .route(
             "/api/v1/projects/{code}/ndt-requests",
             get(list_ndt_requests),
         )
@@ -377,6 +381,10 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
 
         if modules.allows(crate::config::WriteModules::QC) {
             api = api
+                .route(
+                    "/api/v1/projects/{code}/data-control/rows",
+                    patch(update_data_control),
+                )
                 .route(
                     "/api/v1/projects/{code}/ndt-requests",
                     post(create_ndt_request),
@@ -1195,6 +1203,38 @@ async fn get_weld_summary(
     )?;
     Ok(Json(
         crate::weld_summary::list(&state.pool, &project, &query).await?,
+    ))
+}
+
+/// The QC Data Control grid: one read model, 104 catalogue values per row.
+async fn get_data_control(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<crate::data_control::DataControlQuery>,
+) -> ApiResult<Json<PagedBody<wms_contract::data_control::DataControlRowDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    Ok(Json(
+        crate::data_control::list(&state.pool, &project, &query).await?,
+    ))
+}
+
+/// Save the changed cells of one Data Control row. The field-ownership and
+/// append-only refusals live in `data_control::update`.
+async fn update_data_control(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiJson(patch): ApiJson<wms_contract::data_control::DataControlPatch>,
+) -> ApiResult<Json<wms_contract::data_control::DataControlRowDto>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    Ok(Json(
+        crate::data_control::update(&state.pool, &project, &user, &map, &patch).await?,
     ))
 }
 

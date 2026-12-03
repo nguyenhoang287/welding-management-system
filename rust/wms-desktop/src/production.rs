@@ -1109,7 +1109,7 @@ fn RecordDialog(
                                     // the attempt: nothing was saved anywhere, so the
                                     // row must not move and the dialog must not close
                                     // as if it had.
-                                    if let Err(error) = local.enqueue(write.to_entry()).await {
+                                    if let Err(error) = local.enqueue(client.stamp_entry(write.to_entry())).await {
                                         busy.set(false);
                                         on_error.call(format!(
                                             "This change could not be saved on this computer, so the row was left as it was. {error}"

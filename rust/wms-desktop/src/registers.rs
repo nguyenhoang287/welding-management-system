@@ -1004,7 +1004,7 @@ fn enqueue(
     spawn(async move {
         match write {
             Ok(write) => {
-                if let Err(error) = local.enqueue(write.to_entry()).await {
+                if let Err(error) = local.enqueue(client.stamp_entry(write.to_entry())).await {
                     on_error.call(error.to_string());
                 }
                 if let Err(error) = client.drain_outbox(local.as_ref()).await {

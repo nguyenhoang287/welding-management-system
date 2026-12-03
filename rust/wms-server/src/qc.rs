@@ -213,6 +213,7 @@ pub(crate) fn method_of_db(value: &str) -> Option<InspectionMethod> {
         "PMI" => Some(InspectionMethod::PMI),
         "PWHT" => Some(InspectionMethod::PWHT),
         "PAUT" => Some(InspectionMethod::PAUT),
+        "MTAG" => Some(InspectionMethod::MTAG),
         _ => None,
     }
 }
@@ -228,6 +229,7 @@ fn method_label(value: InspectionMethod) -> &'static str {
         InspectionMethod::PMI => "PMI",
         InspectionMethod::PWHT => "PWHT",
         InspectionMethod::PAUT => "PAUT",
+        InspectionMethod::MTAG => "MTAG",
     }
 }
 
@@ -3953,7 +3955,7 @@ pub async fn export_report(
         if method_of_db(method).is_none() {
             return Err(ApiError::invalid(
                 "method",
-                "Method must be FitUp, VT, RT, UT, MT, PT, PMI or PWHT.",
+                "Method must be FitUp, VT, RT, UT, MT, PT, PMI, PWHT, PAUT or MTAG.",
             ));
         }
     }

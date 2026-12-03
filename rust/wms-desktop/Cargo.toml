@@ -41,5 +41,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
 ] }
 
+[target.'cfg(windows)'.dependencies]
+# Excel-style paste needs the clipboard text before Chrome can paste it into a
+# single-line cell. Reading it on the Rust side is deterministic in WebView2,
+# where `navigator.clipboard.readText` depends on a permission prompt. The app
+# already ships only on Windows, so this adds no cross-platform story to keep.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
 [dev-dependencies]
 tempfile = "3"

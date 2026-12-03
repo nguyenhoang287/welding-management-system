@@ -363,6 +363,22 @@ impl WmsApi {
         .await
     }
 
+    /// The QC Data Control grid. `query` is the serialised tail after
+    /// `page/pageSize` (for example `&status=Completed`).
+    pub async fn data_control(
+        &self,
+        project_code: &str,
+        page: i32,
+        page_size: i32,
+        query: &str,
+    ) -> Result<PagedResult<wms_contract::data_control::DataControlRowDto>, ApiFailure> {
+        self.get(&format!(
+            "/api/v1/projects/{}/data-control?page={page}&pageSize={page_size}{query}",
+            encode(project_code)
+        ))
+        .await
+    }
+
     /// Create an NDT Request from a selection of joints at the NDT step.
     pub async fn create_ndt_request(
         &self,
@@ -789,6 +805,20 @@ impl WmsApi {
         // `new` has already parsed this absolute URL, so canonicalising its origin
         // cannot fail. Keeping one value here makes cache, queue and feed agree.
         wms_sync::ServerOrigin::parse(self.base_url.as_str()).expect("WmsApi base URL is valid")
+    }
+
+    /// Stamp a locally built queue entry with this client's origin.
+    ///
+    /// <para>Screens compose an `OutboxEntry` before they have a client (the
+    /// queue-first design saves the edit before touching the network), so the
+    /// entry arrives without an origin. The drain refuses an origin it would
+    /// have to guess, because replaying a write against the wrong server is
+    /// worse than leaving it queued; this is the one place that fills it in.</para>
+    pub fn stamp_entry(&self, mut entry: wms_sync::OutboxEntry) -> wms_sync::OutboxEntry {
+        if entry.origin.is_none() {
+            entry.origin = Some(self.origin());
+        }
+        entry
     }
 
     /// Sends the queue, oldest first, and classifies each refusal the way the
@@ -2469,5 +2499,40 @@ mod tests {
         let requests = server.join().unwrap();
         let request = String::from_utf8_lossy(&requests[0]);
         assert!(request.starts_with("GET /api/v1/projects/W2M%20DEMO/weld-map-settings "));
+    }
+
+    /// A queue-first screen builds its entry before it has a client. Without the
+    /// stamp the drain refuses the entry (origin unknown); with it the write is
+    /// replayable against the server that composed it.
+    #[test]
+    fn a_locally_built_entry_is_stamped_with_this_client_origin() {
+        let api = WmsApi::new("http://127.0.0.1:5233").unwrap();
+        let entry = wms_sync::OutboxEntry {
+            id: "local".into(),
+            origin: None,
+            resource_key: "PATCH:/api/v1/projects/P/data-control/rows".into(),
+            method: "PATCH".into(),
+            path: "/api/v1/projects/P/data-control/rows".into(),
+            project_code: Some("P".into()),
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+            status: wms_sync::OutboxStatus::Pending,
+            attempts: 0,
+            next_retry_at: None,
+            last_error: None,
+            conflict_json: None,
+            created_at: chrono::Utc::now(),
+        };
+        let stamped = api.stamp_entry(entry);
+        assert_eq!(stamped.origin, Some(api.origin()));
+
+        // An entry that already names a server is left alone: a stale queue from
+        // another backend must not be re-pointed at this one.
+        let other = wms_sync::ServerOrigin::parse("http://127.0.0.1:5999").unwrap();
+        let already = api.stamp_entry(wms_sync::OutboxEntry {
+            origin: Some(other.clone()),
+            ..stamped.clone()
+        });
+        assert_eq!(already.origin, Some(other));
     }
 }

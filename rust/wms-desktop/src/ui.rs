@@ -32,44 +32,67 @@ pub use wms_ui::{EmptyState, Forbidden, Icon, PageHead, Toast, ToastItem};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Dashboard,
-    Production,
-    WeldMap,
-    WeldSummary,
-    NdtRequests,
-    Quality,
     Drawings,
+    Wps,
+    WeldMap,
+    Production,
+    DataControl,
+    FitUpReport,
+    VisualReport,
+    NdtRequests,
+    WeldSummary,
+    // Still reachable from the production board, but no longer a nav item.
+    Quality,
+    // Registers the customer asked to keep on the sidebar.
     Materials,
     Welders,
-    Certificates,
-    Waiting,
 }
 
 impl Route {
-    /// The trello the sidebar is split into. A group is how the site talks about
-    /// the work ("Register", "Production"), not how the code is organised.
-    pub const GROUPS: [(&'static str, &'static [Route]); 4] = [
-        (
-            "Register",
-            &[Route::Drawings, Route::Materials, Route::WeldMap],
-        ),
-        ("Production", &[Route::Production, Route::WeldSummary]),
-        ("Workforce", &[Route::Welders, Route::Certificates]),
-        ("Site", &[Route::Waiting]),
+    /// The destinations drawn directly on the sidebar. QC Data Control is not
+    /// in this list: it is a group, drawn as a button with children rather than
+    /// as another flat row.
+    pub const TOP_NAV: [Route; 7] = [
+        Route::Dashboard,
+        Route::Drawings,
+        Route::Wps,
+        Route::WeldMap,
+        Route::Production,
+        Route::Materials,
+        Route::Welders,
     ];
+
+    /// Children of QC Data Control. They are a child menu of one link, not a
+    /// second flat group, so they are indented and carry no icon of their own.
+    pub const QC_NAV: [Route; 5] = [
+        Route::DataControl,
+        Route::FitUpReport,
+        Route::VisualReport,
+        Route::NdtRequests,
+        Route::WeldSummary,
+    ];
+
+    /// A destination kept in the navigation but with no screen behind it yet.
+    /// The label says so instead of opening an empty or borrowed screen.
+    pub fn is_soon(self) -> bool {
+        matches!(self, Route::Wps | Route::FitUpReport | Route::VisualReport)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Route::Dashboard => "Dashboard",
-            Route::Production => "Weld Production Control",
-            Route::WeldMap => "Weld Map",
-            Route::WeldSummary => "Weld Summary",
-            Route::NdtRequests => "NDT requests",
-            Route::Quality => "QC",
             Route::Drawings => "Drawings",
+            Route::Wps => "WPS",
+            Route::WeldMap => "Weld Map",
+            Route::Production => "Production Management",
+            Route::DataControl => "Data Control",
+            Route::FitUpReport => "Fit-up Report",
+            Route::VisualReport => "Visual Report",
+            Route::NdtRequests => "NDT Requests",
+            Route::WeldSummary => "Weld Summary",
+            Route::Quality => "QC",
             Route::Materials => "Materials",
             Route::Welders => "Welders",
-            Route::Certificates => "Certificates",
-            Route::Waiting => "Waiting",
         }
     }
 
@@ -78,16 +101,18 @@ impl Route {
     pub fn icon(self) -> &'static str {
         match self {
             Route::Dashboard => "layout-dashboard",
-            Route::Production => "factory",
+            Route::Drawings => "pencil-ruler",
+            Route::Wps => "file-text",
             Route::WeldMap => "map",
+            Route::Production => "factory",
+            Route::DataControl => "table",
+            Route::FitUpReport => "file-text",
+            Route::VisualReport => "file-text",
             Route::WeldSummary => "file-text",
             Route::NdtRequests => "circle-check",
             Route::Quality => "circle-check",
-            Route::Drawings => "pencil-ruler",
             Route::Materials => "package",
             Route::Welders => "users",
-            Route::Certificates => "award",
-            Route::Waiting => "upload",
         }
     }
 }
@@ -109,10 +134,12 @@ pub fn Shell(
     project_name: String,
     on_navigate: EventHandler<Route>,
     on_sign_out: EventHandler<()>,
-    #[props(!default)] on_review_queue: EventHandler<()>,
     children: Element,
 ) -> Element {
     let mut drawer_open = use_signal(|| false);
+    // QC Data Control is open on load: a group that hides the page you are on
+    // leaves nobody able to tell where they are.
+    let mut qc_open = use_signal(|| true);
 
     let close_drawer = move |_| drawer_open.set(false);
     let open_drawer = move |_| drawer_open.set(true);
@@ -138,23 +165,40 @@ pub fn Shell(
 
                 nav { class: "sb-nav", "aria-label": "Main",
                     div { class: "sb-group first",
-                        NavItem {
-                            route: Route::Dashboard,
-                            current: route,
-                            on_navigate: move |next| on_navigate.call(next),
+                        for item in Route::TOP_NAV.iter() {
+                            NavItem {
+                                key: "{item.label()}",
+                                route: *item,
+                                current: route,
+                                soon: item.is_soon(),
+                                on_navigate: move |next| on_navigate.call(next),
+                            }
                         }
                     }
-                    for (group_label, routes) in Route::GROUPS.iter() {
-                        div { class: "sb-group", key: "{group_label}",
-                            span { class: "sb-label", "{group_label}" }
-                            for item in routes.iter() {
-                                NavItem {
-                                    key: "{item.label()}",
-                                    route: *item,
-                                    current: route,
-                                    pending_count,
-                                    blocked_count,
-                                    on_navigate: move |next| on_navigate.call(next),
+                    div { class: "sb-group",
+                        button {
+                            class: "grp-btn",
+                            "aria-expanded": if qc_open() { "true" } else { "false" },
+                            "aria-controls": "qc-nav",
+                            onclick: move |_| qc_open.set(!qc_open()),
+                            Icon { name: "table".to_string() }
+                            span { class: "label", "QC Data Control" }
+                            span { class: "chev", Icon { name: "chevron-down".to_string() } }
+                        }
+                        div {
+                            id: "qc-nav",
+                            class: "grp-panel",
+                            "data-open": if qc_open() { "true" } else { "false" },
+                            div { class: "submenu",
+                                for item in Route::QC_NAV.iter() {
+                                    NavItem {
+                                        key: "{item.label()}",
+                                        route: *item,
+                                        current: route,
+                                        show_icon: false,
+                                        soon: item.is_soon(),
+                                        on_navigate: move |next| on_navigate.call(next),
+                                    }
                                 }
                             }
                         }
@@ -192,7 +236,6 @@ pub fn Shell(
                     offline,
                     pending: pending_count,
                     blocked: blocked_count,
-                    on_review: move |_| on_review_queue.call(()),
                 }
                 main { class: "page", {children} }
             }
@@ -205,25 +248,15 @@ pub fn Shell(
 fn NavItem(
     route: Route,
     current: Route,
-    #[props(default = 0)] pending_count: usize,
-    #[props(default = 0)] blocked_count: usize,
+    #[props(default = true)] show_icon: bool,
+    #[props(default = false)] soon: bool,
     on_navigate: EventHandler<Route>,
 ) -> Element {
     let is_current = route == current;
-    // The queue badge belongs on the Waiting row only; it is the count of writes
-    // the server has not received, which is the whole reason that screen exists.
-    let count = if route == Route::Waiting {
-        pending_count + blocked_count
-    } else {
-        0
-    };
-    let blocked = route == Route::Waiting && blocked_count > 0;
-    // One class attribute, assembled: Dioxus rejects a second `class` on the same
-    // element, and the blocked tone is a modifier on the same row.
-    let class = if blocked {
-        "nav-item has-blocked"
-    } else {
+    let class = if show_icon {
         "nav-item"
+    } else {
+        "nav-item sub-item"
     };
 
     rsx! {
@@ -231,11 +264,26 @@ fn NavItem(
             class: "{class}",
             "aria-current": if is_current { "page" } else { "false" },
             onclick: move |_| on_navigate.call(route),
-            Icon { name: route.icon().to_string() }
-            span { class: "label", "{route.label()}" }
-            if count > 0 {
-                span { class: "count", "{count}" }
+            if show_icon {
+                Icon { name: route.icon().to_string() }
             }
+            span { class: "label", "{route.label()}" }
+            if soon {
+                span { class: "soon", "Sắp có" }
+            }
+        }
+    }
+}
+
+/// The honest empty screen for a destination kept in the navigation before the
+/// screen behind it exists. It says so; it never borrows another screen's data.
+#[component]
+pub fn ComingSoon(title: String) -> Element {
+    rsx! {
+        div { class: "coming-soon",
+            span { class: "coming-mark", Icon { name: "info".to_string() } }
+            h2 { class: "coming-title", "Chức năng cập nhật sau" }
+            p { class: "page-sub", "{title} chưa có màn hình. Chức năng sẽ được bổ sung sau." }
         }
     }
 }
@@ -249,7 +297,6 @@ pub fn SyncBanner(
     #[props(default = false)] offline: bool,
     #[props(default = 0)] pending: usize,
     #[props(default = 0)] blocked: usize,
-    on_review: EventHandler<()>,
 ) -> Element {
     if !offline && pending == 0 && blocked == 0 {
         return rsx! {};
@@ -283,9 +330,6 @@ pub fn SyncBanner(
             span { class: "dot", "aria-hidden": "true" }
             span { "{text}" }
             span { class: "spacer" }
-            if blocked > 0 {
-                button { class: "btn ghost sm", onclick: move |_| on_review.call(()), "Review" }
-            }
         }
     }
 }

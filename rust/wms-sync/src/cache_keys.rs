@@ -103,6 +103,15 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                 // The QC writes live under the shared qc prefix, so the joint
                 // summary is a cached read of that prefix.
                 "qc" => {}
+                // A Data Control patch can touch the weld map, a request
+                // header or a report document. Every view built over those
+                // facts is stale, not only the 104-column grid.
+                "data-control" => {
+                    prefixes.push(format!("/api/v1/projects/{code}/weld-summary"));
+                    prefixes.push(format!("/api/v1/projects/{code}/weld-map-rows"));
+                    prefixes.push(format!("/api/v1/projects/{code}/joint-production"));
+                    prefixes.push(format!("/api/v1/projects/{code}/qc"));
+                }
                 _ => {}
             }
         }
@@ -283,6 +292,23 @@ mod tests {
     fn qc_writes_drop_the_project_prefix_that_holds_the_summary() {
         let prefixes = invalidate_for("POST", "/api/v1/projects/P-1/qc/inspections/7:result", None);
         assert!(prefixes.contains(&"/api/v1/projects/P-1/qc".to_string()));
+    }
+
+    #[test]
+    fn a_data_control_patch_drops_every_view_over_the_same_joint() {
+        let prefixes = invalidate_for("PATCH", "/api/v1/projects/P-1/data-control/rows", None);
+        for view in [
+            "data-control",
+            "weld-summary",
+            "weld-map-rows",
+            "joint-production",
+            "qc",
+        ] {
+            assert!(
+                prefixes.contains(&format!("/api/v1/projects/P-1/{view}")),
+                "missing {view}: {prefixes:?}"
+            );
+        }
     }
 
     #[test]

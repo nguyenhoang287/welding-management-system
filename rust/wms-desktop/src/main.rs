@@ -32,11 +32,14 @@ use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 
 mod board;
+mod clipboard;
 mod dashboard;
+mod data_control;
 mod files;
 mod logging;
 mod ndt;
 mod pending;
+#[allow(dead_code)]
 mod pending_writes;
 mod production;
 mod qc;
@@ -593,7 +596,6 @@ fn App() -> Element {
                 project_name: chosen.name.clone(),
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
-                on_review_queue: move |_| route.set(Route::Waiting),
 
                 if !toast().is_empty() {
                     div { class: "toast-stack", "aria-live": "off",
@@ -622,6 +624,15 @@ fn App() -> Element {
                             store: store.read().clone(),
                             on_open_production: move |_| route.set(Route::Production),
                             on_go: move |next: Route| route.set(next),
+                        }
+                    },
+                    Route::DataControl => rsx! {
+                        data_control::DataControl {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
                         }
                     },
                     Route::Production => rsx! {
@@ -674,26 +685,17 @@ fn App() -> Element {
                             on_notice: move |message| notify.call(message),
                         }
                     },
-                    Route::Waiting => rsx! {
-                        pending_writes::PendingWrites {
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_changed: move |counts: pending_writes::QueueCounts| {
-                                pending_count.set(counts.pending);
-                                blocked_count.set(counts.blocked);
-                            },
-                        }
+                    Route::Wps | Route::FitUpReport | Route::VisualReport => rsx! {
+                        ui::ComingSoon { title: route().label().to_string() }
                     },
-                    Route::Drawings | Route::Materials | Route::Welders | Route::Certificates => rsx! {
+                    Route::Drawings | Route::Materials | Route::Welders => rsx! {
                         registers::Registers {
                             key: "{route():?}",
                             project_code: chosen.code.clone(),
                             open_on: match route() {
                                 Route::Drawings => registers::RegisterKind::Drawings,
                                 Route::Materials => registers::RegisterKind::Materials,
-                                Route::Welders => registers::RegisterKind::Welders,
-                                _ => registers::RegisterKind::Certificates,
+                                _ => registers::RegisterKind::Welders,
                             },
                             api: api.read().clone(),
                             store: store.read().clone(),

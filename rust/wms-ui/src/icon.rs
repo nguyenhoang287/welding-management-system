@@ -52,6 +52,7 @@ pub const CATALOGUE: &[&str] = &[
     "rotate-ccw",
     "rotate-cw",
     "file-text",
+    "table",
     "shield-check",
     "shield",
     "key-round",
@@ -199,6 +200,12 @@ pub fn Icon(name: String) -> Element {
             line { x1: "16", y1: "13", x2: "8", y2: "13" }
             line { x1: "16", y1: "17", x2: "8", y2: "17" }
             line { x1: "10", y1: "9", x2: "8", y2: "9" }
+        },
+        "table" => rsx! {
+            path { d: "M12 3v18" }
+            rect { width: "18", height: "18", x: "3", y: "3", rx: "2" }
+            path { d: "M3 9h18" }
+            path { d: "M3 15h18" }
         },
         "shield-check" => rsx! {
             path { d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" }

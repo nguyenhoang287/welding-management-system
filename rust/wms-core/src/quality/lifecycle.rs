@@ -37,11 +37,14 @@ impl InspectionMethods {
     pub const PWHT: &'static str = "PWHT";
     /// Phased-array UT from the weld map's PAUT percentage column.
     pub const PAUT: &'static str = "PAUT";
+    /// MT after gouging. A separate method, not a replacement for MT: one
+    /// joint may carry both an ordinary MT and an MT (AG) result.
+    pub const MTAG: &'static str = "MTAG";
 
     /// Every known method. Ordinal equality, exactly like .NET's
     /// `StringComparer.Ordinal` lookup — the catalogue is code, the database
     /// only assigns, so an unknown string can never pass as a method.
-    pub const ALL: [&'static str; 9] = [
+    pub const ALL: [&'static str; 10] = [
         Self::FIT_UP,
         Self::VT,
         Self::RT,
@@ -51,6 +54,7 @@ impl InspectionMethods {
         Self::PMI,
         Self::PWHT,
         Self::PAUT,
+        Self::MTAG,
     ];
 
     pub fn is_known(method: Option<&str>) -> bool {
@@ -62,7 +66,7 @@ impl InspectionMethods {
     pub fn is_ndt(method: &str) -> bool {
         matches!(
             method,
-            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT
+            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT | Self::MTAG
         )
     }
 
@@ -74,7 +78,9 @@ impl InspectionMethods {
         match method {
             Self::FIT_UP => Some("FitUp"),
             Self::VT => Some("Visual"),
-            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT => Some("NDT"),
+            Self::RT | Self::UT | Self::MT | Self::PT | Self::PMI | Self::PAUT | Self::MTAG => {
+                Some("NDT")
+            }
             _ => None,
         }
     }
@@ -1348,12 +1354,15 @@ mod tests {
     fn catalogues_match_the_dotnet_vocabularies() {
         assert_eq!(
             InspectionMethods::ALL,
-            ["FitUp", "VT", "RT", "UT", "MT", "PT", "PMI", "PWHT", "PAUT"]
+            [
+                "FitUp", "VT", "RT", "UT", "MT", "PT", "PMI", "PWHT", "PAUT", "MTAG"
+            ]
         );
         assert!(InspectionMethods::is_known(Some("RT")));
         assert!(!InspectionMethods::is_known(Some("rt")));
         assert!(!InspectionMethods::is_known(None));
         assert!(InspectionMethods::is_ndt(InspectionMethods::PMI));
+        assert!(InspectionMethods::is_ndt(InspectionMethods::MTAG));
         assert!(!InspectionMethods::is_ndt(InspectionMethods::FIT_UP));
         assert!(!InspectionMethods::is_ndt(InspectionMethods::PWHT));
         assert_eq!(
@@ -1371,6 +1380,10 @@ mod tests {
         assert_eq!(
             InspectionMethods::pipeline_stage(InspectionMethods::PWHT),
             None
+        );
+        assert_eq!(
+            InspectionMethods::pipeline_stage(InspectionMethods::MTAG),
+            Some("NDT")
         );
 
         assert_eq!(

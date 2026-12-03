@@ -62,7 +62,7 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (02/12/2026): workspace **594 PASS / 0 fail** (wms-server 182, wms-core 164, wms-manager 50, wms-ui 3),
+Gate gần nhất (03/12/2026): workspace **614 PASS / 0 fail** (wms-server 186, wms-core 168, wms-desktop 91, wms-api 21, wms-manager 50, wms-ui 3),
 fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường

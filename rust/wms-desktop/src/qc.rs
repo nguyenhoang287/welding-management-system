@@ -1423,7 +1423,7 @@ fn enqueue(
     spawn(async move {
         match write {
             Ok(write) => {
-                if let Err(error) = store.enqueue(write.to_entry()).await {
+                if let Err(error) = store.enqueue(api.stamp_entry(write.to_entry())).await {
                     on_error.call(error.to_string());
                 }
                 if let Err(error) = api.drain_outbox(store.as_ref()).await {
@@ -1538,6 +1538,8 @@ fn parse_method(value: &str) -> InspectionMethod {
         "PT" => InspectionMethod::PT,
         "PMI" => InspectionMethod::PMI,
         "PWHT" => InspectionMethod::PWHT,
+        "PAUT" => InspectionMethod::PAUT,
+        "MTAG" => InspectionMethod::MTAG,
         _ => InspectionMethod::RT,
     }
 }

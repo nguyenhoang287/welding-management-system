@@ -1,5 +1,7 @@
 pub mod audit;
 pub mod client_foundation;
+pub mod columns;
+pub mod data_control;
 pub mod field_sets;
 pub mod qc;
 pub mod registers;

@@ -17,11 +17,13 @@
 //! deterministic order (the .NET `Dictionary` relies on insertion order, which
 //! the wire never promised; consumers read keys, not positions).
 
+pub mod data_control;
 pub mod job_approval;
 pub mod lifecycle;
 pub mod qualification;
 pub mod quality_rules;
 
+pub use data_control::{DataControlStatus, EditStamp, error_summary, last_edit, ndt_technician};
 pub use job_approval::{
     JobApprovalDecision, JobApprovalInput, JobApprovalRules, JobApprovalSnapshotJoint,
     JobApprovalTargetInput,

@@ -642,6 +642,8 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
 | GET | `/api/v1/projects/{code}/joint-production:export` | `format=xlsx\|pdf\|docx`, `drawingNo=`, `jointNo=`, `stage=` | file báo cáo (7 cột bước) | `validation_failed` sai `format` |
 | GET | `/api/v1/projects/{code}/weld-summary` | `drawingNo=`, `holder=construction\|qc`, `stage=`, `q=`, `page`, `pageSize` | sổ tổng hợp chỉ đọc: identity + 7 bước + holder + QC evidence roll-up | `403` thiếu `production.view` |
 | GET | `/api/v1/projects/{code}/weld-summary:report` | `format=xlsx\|pdf\|docx`, `drawingNo=`, `holder=` | báo cáo Weld Summary tiếng Việt, MỌI dòng khớp | `422` sai `format` |
+| GET | `/api/v1/projects/{code}/data-control` | `drawingNo=`, `q=`, `status=Completed\|Not Complete`, `page`, `pageSize` | sổ Data Control: 104 giá trị keyed theo `DATA_CONTROL_COLUMNS` | `403` thiếu `quality.view` |
+| PATCH | `/api/v1/projects/{code}/data-control/rows` | `{drawingNo, jointNo, version, values, reason?}` | row sau khi sửa; weld map/request/report cập nhật, QC result append-only | `403` thiếu `weldmap.edit`/`quality.edit`; `409` version; `422` cột derived/evidence |
 | POST | `/api/v1/projects/{code}/ndt-requests` | `{joints:[{weldMapDrawingNo,jointNo}], requestDate?, requestNo?, issuedTo?, notes?}` | `201` + request (header + dòng Pending) | `403` thiếu `quality.edit`; dòng không ở NDT vào `skipped` |
 | GET | `/api/v1/projects/{code}/ndt-requests` | — | list request, mới nhất trước | `quality.view` |
 | GET | `/api/v1/projects/{code}/ndt-requests/{id}` | — | request + lines | `404` |
@@ -1621,12 +1623,16 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 198 | GET | `/api/v1/projects/{code}/ndt-requests/{id}` | Chi tiết Request + dòng | Nhóm 3b | `qc_ndt_request` |
 | 199 | GET | `/api/v1/projects/{code}/ndt-requests/{id}/export` | Xuất workbook cho nhà thầu điền | Nhóm 3b | `qc_inspection` |
 | 200 | POST | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | Ghi verdict NDT vào pipeline | Nhóm 3b | `joint_stage_event` |
+| 201 | GET | `/api/v1/projects/{code}/data-control` | Sổ QC Data Control 104 cột (read-only) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
+| 202 | PATCH | `/api/v1/projects/{code}/data-control/rows` | Sửa ô metadata; evidence append-only qua dialog | Nhóm 3b | `weld_map_row` + `qc_inspection` + `report_document` |
 
-**Tổng: 200 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
-vào server Rust, 02/12/2026): **117 operation đã phục vụ** — 109 operation bằng bề mặt
-API của server .NET cộng tám endpoint mới — và **83 endpoint còn lại là contract-only,
-chưa có route** (server .NET cũng chưa bao giờ có: bảng tổng hợp này là checklist của
-các wave sau).
+**Tổng: 202 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
+vào server Rust, 02/12/2026, TRƯỚC wave Data Control): **117 operation đã phục vụ** —
+109 operation bằng bề mặt API của server .NET cộng tám endpoint mới — và **83 endpoint
+còn lại là contract-only, chưa có route** (server .NET cũng chưa bao giờ có: bảng tổng
+hợp này là checklist của các wave sau). Wave Data Control thêm **GET /data-control**
+(luôn mount) và **PATCH /data-control/rows** (chỉ mount với module qc); phải rebuild
+server và chạy lại probe để chốt con số, không ước lượng.
 
 | Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
 |---|---|---|---|
@@ -1708,6 +1714,7 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D24** | Bàn giao hai phe (02/12/2026): `joint_stage_event.status` thêm `Submitted`; `:record` chọn quyền theo status; pipeline 7 bước (thêm `DimensionAfterWelding`); REJ về bước trước, riêng Visual giữ Visual; `:submit-batch` cho lô | Một người ghi không còn là "QC nghiệm thu": Construction gửi, QC chấm, mỗi nửa một quyền. Bước hiện tại vẫn suy dẫn, không lưu. `Dimension` giữ mã lưu để không phá 18 dòng cũ và file import; nhãn hiển thị mới là "Dim Before Welding". `production.edit` thành reserved, thay bằng `production.submit` + `production.judge` |
 | **D25** | Sổ tổng hợp chỉ đọc (02/12/2026): `GET …/weld-summary` suy dẫn từ CÙNG ledger pipeline + bảng QC (4 query cho toàn dự án, không query theo dòng); desktop có 3 mục nav Weld Map / Weld Production Control / Weld Summary, màn QC chi tiết mở từ board | Không lưu trạng thái thứ hai. Mọi ghi pipeline/QC phải invalidate prefix `weld-summary` — nếu sót, sổ tổng hợp phục vụ dữ liệu cũ vô thời hạn |
 | **D26** | Request NDT (02/12/2026): `qc_ndt_request` là header + các `qc_inspection` Pending; xuất workbook đúng shape import QC để nhà thầu điền rồi import lại; `:apply` mới ghi verdict NDT. Thêm method PAUT (weld map có PAUTPercent) vào catalogue + CHECK DB | Không lưu kết quả trên header — một sự thật là `qc_inspection_result`. Một file đi hai chiều (xuất/nhập) nên không có định dạng thứ hai. REJ ở NDT vẫn xử lý qua QC repair, không tạo bước pipeline mới |
+| **D27** | QC Data Control (02/12/2026): `GET /data-control` trả 104 cột theo catalogue code; `PATCH /data-control/rows` sửa weld map/request/report metadata, QC result append-only qua dialog; thêm `MTAG`, `report_document` + link, cột weld map cho Location/Weld Position/... | Column catalogue là hợp đồng với file khách, test đòi đủ 104/36 header. Không lưu bảng summary; Status/Error/Modified/Technician suy dẫn. Data Control dùng chung read model với Weld Summary |
 
 ### 7.2 Những chỗ **không chắc**, cần người khác xác nhận
 

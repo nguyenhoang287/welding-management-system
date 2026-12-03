@@ -7346,6 +7346,7 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+ "windows",
  "wms-api",
  "wms-contract",
  "wms-core",

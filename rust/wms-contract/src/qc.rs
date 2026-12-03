@@ -15,10 +15,11 @@ pub enum InspectionMethod {
     PMI,
     PWHT,
     PAUT,
+    MTAG,
 }
 
 impl InspectionMethod {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::FitUp,
         Self::VT,
         Self::RT,
@@ -28,6 +29,7 @@ impl InspectionMethod {
         Self::PMI,
         Self::PWHT,
         Self::PAUT,
+        Self::MTAG,
     ];
 
     pub fn label(self) -> &'static str {
@@ -41,6 +43,7 @@ impl InspectionMethod {
             Self::PMI => "PMI",
             Self::PWHT => "PWHT",
             Self::PAUT => "PAUT",
+            Self::MTAG => "MT (AG)",
         }
     }
 }

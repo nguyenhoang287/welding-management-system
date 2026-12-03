@@ -167,7 +167,7 @@ async fn migrations_are_idempotent_and_leave_the_contract_schema() {
         .fetch_one(&pool)
         .await
         .expect("count public tables");
-        assert_eq!(table_count, 57, "the contract schema must stay complete");
+        assert_eq!(table_count, 59, "the contract schema must stay complete");
         let ledger_count: i64 = db::query_scalar("SELECT count(*) FROM schema_migration")
             .fetch_one(&pool)
             .await
@@ -254,6 +254,8 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
         "welder.view",
         "certificate.view",
         "audit.view",
+        "weldmap.edit",
+        "quality.edit",
     ] {
         db::query("INSERT INTO app_role_permission(role_id, permission_key) VALUES ($1, $2)")
             .bind(role_id)
@@ -544,6 +546,105 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
     // screen fills the untouched steps from the seven-step catalogue.
     assert_eq!(summary_row["stages"].as_array().unwrap().len(), 1);
     assert_eq!(summary_row["openHoldCount"], 0);
+
+    // QC Data Control is catalogue-driven: every one of the customer's 104
+    // columns must be present, even when the fact behind it is blank.
+    let data_control = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/data-control?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &data_control,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(data_control["total"], 1);
+    let control_row = &data_control["items"][0];
+    assert_object(
+        control_row,
+        &["weldMapId", "drawingNo", "jointNo", "version", "values"],
+    );
+    assert_eq!(control_row["drawingNo"], "WM-1");
+    assert_eq!(control_row["jointNo"], "J-1");
+    assert_eq!(control_row["version"], 1);
+    let values = control_row["values"].as_object().expect("values object");
+    assert_eq!(values.len(), 104);
+    assert_eq!(values["drawingNo"], "WM-1");
+    assert_eq!(values["jointNo"], "J-1");
+    assert_eq!(values["status"], "Not Complete");
+    assert_eq!(values["errorStatus"], "1");
+    assert!(
+        values["errorInfo"]
+            .as_str()
+            .unwrap()
+            .contains("Missing WPS")
+    );
+
+    // The grid saves changed cells through PATCH. The write router is a
+    // separate instance because the read app deliberately has writes off.
+    let write_app = routes::router_with_modules(
+        wms_server::AppState::new(
+            pool.clone(),
+            Config {
+                database_url: "postgres://unused".into(),
+                bind: "127.0.0.1:0".into(),
+                migrations_dir: "db/migrations".into(),
+                enable_writes: true,
+                enable_export_logging: false,
+            },
+        ),
+        wms_server::config::WriteModules::from_names(&[wms_server::config::WriteModules::QC]),
+    );
+    let patch_body = serde_json::json!({
+        "drawingNo": "WM-1",
+        "jointNo": "J-1",
+        "version": 1,
+        "values": {
+            "weldPosition": "5G",
+            "summaryReportNo": "WS-1",
+            "summaryReportDate": "02/12/2026"
+        }
+    });
+    let patched = write_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{project_code}/data-control/rows"))
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+                .body(Body::from(patch_body.to_string()))
+                .expect("patch request"),
+        )
+        .await
+        .expect("patch response");
+    assert_eq!(patched.status(), StatusCode::OK);
+    let patched_body = to_bytes(patched.into_body(), usize::MAX)
+        .await
+        .expect("patch body");
+    let patched_row: Value = serde_json::from_slice(&patched_body).expect("patch row json");
+    assert_eq!(patched_row["values"]["weldPosition"], "5G");
+    assert_eq!(patched_row["values"]["summaryReportNo"], "WS-1");
+    assert_eq!(patched_row["values"]["summaryReportDate"], "02/12/2026");
+    assert_eq!(patched_row["version"], 2);
+
+    let after_patch = get_json(
+        &write_app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/data-control?page=1&pageSize=25"),
+    )
+    .await;
+    assert_eq!(after_patch["items"][0]["values"]["weldPosition"], "5G");
 
     let settings = get_json(
         &app,
