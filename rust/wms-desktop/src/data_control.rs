@@ -312,11 +312,17 @@ fn editable(key: &str) -> bool {
     )
 }
 
+fn is_frozen(key: &str) -> bool {
+    matches!(
+        key,
+        "isSubcontractor" | "facility" | "drawingNo" | "jointNo"
+    )
+}
+
 fn width_style(column: ColumnSpec) -> String {
-    // Pinned columns take their width from CSS: left:220px on the Joint column
-    // only lines up if Drawing is exactly the width the stylesheet says. An
-    // inline width from the catalogue would silently move the seam.
-    if matches!(column.key, "drawingNo" | "jointNo") {
+    // Frozen columns take their width from CSS; an inline catalogue width
+    // would silently move the seam between the two panes.
+    if is_frozen(column.key) {
         return String::new();
     }
     let px = (column.width * 7.0).clamp(60.0, 320.0);
@@ -325,6 +331,8 @@ fn width_style(column: ColumnSpec) -> String {
 
 fn cell_class(column: ColumnSpec) -> &'static str {
     match column.key {
+        "isSubcontractor" => "dc-sub",
+        "facility" => "dc-facility",
         "drawingNo" => "dc-drawing",
         "jointNo" => "dc-joint",
         _ => "",
@@ -1304,7 +1312,7 @@ pub fn DataControl(
                 div { class: "dc-picker-grid",
                     for column in DATA_CONTROL_COLUMNS.iter() {
                         {
-                            let fixed = matches!(column.key, "drawingNo" | "jointNo");
+                            let fixed = is_frozen(column.key);
                             let checked = fixed || !hidden().contains(column.key);
                             rsx! {
                                 label { key: "{column.key}", class: "dc-pick",
@@ -1396,12 +1404,29 @@ pub fn DataControl(
                         // header cells and body cells pinned in step.
                         div { class: "dc-left",
                             table { class: "tbl data-control-table dc-left-table",
-                                thead { tr {
-                                    th { class: "dc-drawing", scope: "col", "Drawing No." }
-                                    th { class: "dc-joint", scope: "col", "Joint No." }
-                                } }
+                                thead {
+                                    tr {
+                                        for column in columns.iter().filter(|column| is_frozen(column.key)) {
+                                            {
+                                                let mut head_class = cell_class(*column).to_string();
+                                                if active_key == Some(column.key) {
+                                                    head_class.push_str(" dc-active-col");
+                                                }
+                                                rsx! {
+                                                    th {
+                                                        key: "{column.key}",
+                                                        scope: "col",
+                                                        class: "{head_class}",
+                                                        title: "{column.header}",
+                                                        "{column.header}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 tbody {
-                                    for (left_row_index, row) in rows_now.iter().enumerate() {
+                                    for (row_index, row) in rows_now.iter().enumerate() {
                                         {
                                             let row_id = row_key(row);
                                             let row_active = active_cell
@@ -1411,57 +1436,148 @@ pub fn DataControl(
                                                 tr {
                                                     key: "{row_id}",
                                                     class: if row_active { "dc-active-row" } else { "" },
-                                                    for (column_index, field) in ["drawingNo", "jointNo"].iter().enumerate() {
+                                                    for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| is_frozen(column.key)) {
                                                         {
-                                                            let key = (*field).to_string();
-                                                            let value = row.values.get(*field).cloned().unwrap_or_default();
+                                                            let key = column.key.to_string();
+                                                            let value = row.values.get(column.key).cloned().unwrap_or_default();
+                                                            let can_edit = editable(column.key);
                                                             let is_active = active_cell
                                                                 .as_ref()
                                                                 .is_some_and(|cell| cell.row == row_id && cell.key == key);
-                                                            let in_range = selection.is_some_and(
-                                                                |(first_row, last_row, first_column, last_column)| {
-                                                                    left_row_index >= first_row
-                                                                        && left_row_index <= last_row
-                                                                        && column_index >= first_column
-                                                                        && column_index <= last_column
-                                                                }
-                                                            );
-                                                            let mut class_name = if column_index == 0 {
-                                                                "dc-drawing".to_string()
+                                                            let is_editing = is_active
+                                                                && active_cell.as_ref().is_some_and(|cell| cell.editing);
+                                                            let input_value = if is_editing {
+                                                                active_cell.as_ref().map(|cell| cell.draft.clone()).unwrap_or_default()
                                                             } else {
-                                                                "dc-joint".to_string()
+                                                                value.clone()
                                                             };
+                                                            let mut cell_class_name = cell_class(*column).to_string();
+                                                            let in_range = selection.is_some_and(|(first_row, last_row, first_column, last_column)| {
+                                                                row_index >= first_row
+                                                                    && row_index <= last_row
+                                                                    && column_index >= first_column
+                                                                    && column_index <= last_column
+                                                            });
                                                             if in_range {
-                                                                class_name.push_str(" dc-selected");
+                                                                cell_class_name.push_str(" dc-selected");
                                                             }
-                                                            let mut cell_active = active;
-                                                            let mut cell_anchor = anchor;
+                                                            if !can_edit {
+                                                                cell_class_name.push_str(" dc-readonly-cell");
+                                                            }
+                                                            let row_id = row_id.clone();
+                                                            let value_for_click = value.clone();
+                                                            let value_for_title = value.clone();
+                                                            let mut active_for_cell = active;
                                                             let row_for_click = row_id.clone();
                                                             let key_for_click = key.clone();
-                                                            let value_for_click = value.clone();
+                                                            let row_for_input = row_id.clone();
+                                                            let key_for_input = key.clone();
                                                             rsx! {
-                                                                td { key: "{key}", class: "{class_name}",
-                                                                    div {
-                                                                        class: "dc-cell ro",
-                                                                        role: "gridcell",
-                                                                        title: "{value}",
-                                                                        "aria-current": if is_active { "true" } else { "false" },
-                                                                        onclick: move |event| {
-                                                                            if !event.modifiers().shift() || cell_anchor().is_none() {
-                                                                                cell_anchor.set(Some(CellRef {
-                                                                                    row: row_for_click.clone(),
-                                                                                    key: key_for_click.clone(),
-                                                                                }));
-                                                                            }
-                                                                            cell_active.set(Some(ActiveCell {
-                                                                                row: row_for_click.clone(),
-                                                                                key: key_for_click.clone(),
-                                                                                draft: value_for_click.clone(),
-                                                                                original: value_for_click.clone(),
-                                                                                editing: false,
-                                                                            }));
-                                                                        },
-                                                                        "{value}"
+                                                                td {
+                                                                    key: "{key}",
+                                                                    class: "{cell_class_name}",
+                                                                    style: "{width_style(*column)}",
+                                                                    if is_active {
+                                                                        input {
+                                                                            class: "dc-cell-input",
+                                                                            value: "{input_value}",
+                                                                            readonly: !can_edit || !is_editing,
+                                                                            tabindex: "0",
+                                                                            title: if can_edit { value_for_title } else { format!("{value_for_title} — append-only QC evidence") },
+                                                                            onmounted: move |event| async move {
+                                                                                let _ = event.data().set_focus(true).await;
+                                                                            },
+                                                                            onclick: {
+                                                                                move |_| {
+                                                                                    if can_edit && !is_editing {
+                                                                                        if let Some(current) = active_for_cell.write().as_mut() {
+                                                                                            if current.row == row_for_click && current.key == key_for_click {
+                                                                                                current.editing = true;
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            oninput: {
+                                                                                move |event| {
+                                                                                    if !can_edit {
+                                                                                        return;
+                                                                                    }
+                                                                                    if let Some(current) = active_for_cell.write().as_mut() {
+                                                                                        if current.row == row_for_input && current.key == key_for_input {
+                                                                                            current.draft = event.value();
+                                                                                            current.editing = true;
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            onblur: {
+                                                                                let client = client.clone();
+                                                                                let local = local.clone();
+                                                                                let code = code.clone();
+                                                                                move |_| {
+                                                                                    let Some(cell) = active() else { return };
+                                                                                    if !cell.dirty() {
+                                                                                        return;
+                                                                                    }
+                                                                                    let all = rows();
+                                                                                    let Some(row) = all
+                                                                                        .iter()
+                                                                                        .find(|row| row_key(row) == cell.row)
+                                                                                        .cloned()
+                                                                                    else {
+                                                                                        return;
+                                                                                    };
+                                                                                    if let Some(current) = active.write().as_mut() {
+                                                                                        if current.row == cell.row && current.key == cell.key {
+                                                                                            current.editing = false;
+                                                                                        }
+                                                                                    }
+                                                                                    if let Some(patch) = cell_patch(&row, &cell.key, &cell.draft) {
+                                                                                        queue_patches(
+                                                                                            client.clone(),
+                                                                                            local.clone(),
+                                                                                            code.clone(),
+                                                                                            vec![patch],
+                                                                                            "Saved.".to_string(),
+                                                                                            on_error,
+                                                                                            on_notice,
+                                                                                            reload,
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                        }
+                                                                    } else {
+                                                                        div {
+                                                                            class: if can_edit { "dc-cell editable" } else { "dc-cell ro" },
+                                                                            role: "gridcell",
+                                                                            tabindex: "-1",
+                                                                            title: if can_edit { value_for_title } else { format!("{value_for_title} — append-only QC evidence") },
+                                                                            onclick: {
+                                                                                let value = value_for_click;
+                                                                                let mut anchor_for_click = anchor;
+                                                                                let row_for_anchor = row_id.clone();
+                                                                                let key_for_anchor = key.clone();
+                                                                                move |event| {
+                                                                                    // Shift+click extends the range; a plain click starts a new one.
+                                                                                    if !event.modifiers().shift() || anchor_for_click().is_none() {
+                                                                                        anchor_for_click.set(Some(CellRef {
+                                                                                            row: row_for_anchor.clone(),
+                                                                                            key: key_for_anchor.clone(),
+                                                                                        }));
+                                                                                    }
+                                                                                    active_for_cell.set(Some(ActiveCell {
+                                                                                        row: row_id.clone(),
+                                                                                        key: key.clone(),
+                                                                                        draft: value.clone(),
+                                                                                        original: value.clone(),
+                                                                                        editing: false,
+                                                                                    }));
+                                                                                }
+                                                                            },
+                                                                            "{value}"
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -1478,7 +1594,7 @@ pub fn DataControl(
                             table { class: "tbl data-control-table dc-right-table",
                                 thead {
                                     tr {
-                                        for column in columns.iter().skip(2) {
+                                        for column in columns.iter().filter(|column| !is_frozen(column.key)) {
                                             {
                                                 let mut head_class = cell_class(*column).to_string();
                                                 if active_key == Some(column.key) {
@@ -1509,7 +1625,7 @@ pub fn DataControl(
                                         tr {
                                             key: "{row_id}",
                                             class: if row_active { "dc-active-row" } else { "" },
-                                            for (column_index, column) in columns.iter().enumerate().skip(2) {
+                                            for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| !is_frozen(column.key)) {
                                                 {
                                                     let key = column.key.to_string();
                                                     let value = row.values.get(column.key).cloned().unwrap_or_default();

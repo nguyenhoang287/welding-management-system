@@ -959,7 +959,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     left: 0;
     z-index: 9;
     flex: none;
-    width: calc(var(--dc-drawing-w) + var(--dc-joint-w));
+    width: calc(var(--dc-sub-w) + var(--dc-facility-w) + var(--dc-drawing-w) + var(--dc-joint-w));
     background: var(--surface);
     box-shadow: 1px 0 0 var(--border-strong);
 }
@@ -995,12 +995,12 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 /* The shared .tbl pins its first column. Both panes are pinned as DIVs now,
    so no cell inside either table may be sticky horizontally. */
-.data-control-table thead th:first-child:not(.dc-drawing):not(.dc-joint) {
+.data-control-table thead th:first-child {
     /* Keep the vertical sticky from the base rule; only undo the
        horizontal pin of the shared .tbl first column. */
     left: auto;
 }
-.data-control-table tbody td:first-child:not(.dc-drawing):not(.dc-joint) {
+.data-control-table tbody td:first-child {
     position: static;
     left: auto;
     z-index: auto;
@@ -1050,6 +1050,16 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     width: var(--dc-joint-w);
     min-width: var(--dc-joint-w);
     max-width: var(--dc-joint-w);
+}
+.data-control-table .dc-sub {
+    width: var(--dc-sub-w);
+    min-width: var(--dc-sub-w);
+    max-width: var(--dc-sub-w);
+}
+.data-control-table .dc-facility {
+    width: var(--dc-facility-w);
+    min-width: var(--dc-facility-w);
+    max-width: var(--dc-facility-w);
 }
 
 .data-control-table thead th.dc-active-col {

@@ -93,8 +93,10 @@
     --sidebar-w: 240px;
     --rail-w: 64px;
     --head-h: 56px;
-    /* The two frozen columns of the 104-column Data Control grid. One pair of
-       values drives both their width and the second column's left offset. */
+    /* The first four columns of the 104-column Data Control grid are frozen.
+       Their widths are the single source of truth for the sticky left pane. */
+    --dc-sub-w: 125px;
+    --dc-facility-w: 122px;
     --dc-drawing-w: 220px;
     --dc-joint-w: 90px;
 
