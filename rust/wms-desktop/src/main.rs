@@ -36,6 +36,7 @@ mod clipboard;
 mod dashboard;
 mod data_control;
 mod files;
+mod fit_up_report;
 mod logging;
 mod ndt;
 mod pending;
@@ -43,6 +44,7 @@ mod pending;
 mod pending_writes;
 mod production;
 mod qc;
+mod qc_grid;
 mod qc_pending;
 mod registers;
 mod session;
@@ -50,6 +52,7 @@ mod session;
 mod style_contract;
 mod today;
 mod ui;
+mod visual_report;
 mod weld_map_filter;
 mod weld_summary;
 
@@ -692,8 +695,26 @@ fn App() -> Element {
                             on_notice: move |message| notify.call(message),
                         }
                     },
-                    Route::Wps | Route::FitUpReport | Route::VisualReport => rsx! {
+                    Route::Wps => rsx! {
                         ui::ComingSoon { title: route().label().to_string() }
+                    },
+                    Route::FitUpReport => rsx! {
+                        fit_up_report::FitUpReport {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
+                        }
+                    },
+                    Route::VisualReport => rsx! {
+                        visual_report::VisualReport {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
+                        }
                     },
                     Route::Drawings | Route::Materials | Route::Welders => rsx! {
                         registers::Registers {

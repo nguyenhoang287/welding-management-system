@@ -104,6 +104,7 @@ pub fn WeldSummary(
     let mut reload = use_signal(|| 0u32);
     let folder = use_signal(|| crate::files::ExportFolder(None));
     let exporting = use_signal(|| false);
+    let mut grid_view = use_signal(|| true);
 
     let loader_code = project_code.clone();
 
@@ -312,6 +313,35 @@ pub fn WeldSummary(
 
         div { class: "toolbar",
             div { class: "seg",
+                button {
+                    class: "seg-item",
+                    r#type: "button",
+                    "aria-pressed": if grid_view() { "true" } else { "false" },
+                    onclick: move |_| grid_view.set(true),
+                    "Grid"
+                }
+                button {
+                    class: "seg-item",
+                    r#type: "button",
+                    "aria-pressed": if !grid_view() { "true" } else { "false" },
+                    onclick: move |_| grid_view.set(false),
+                    "Board"
+                }
+            }
+        }
+
+        if grid_view() {
+            crate::qc_grid::QcGrid {
+                kind: crate::qc_grid::QcGridKind::WeldSummary,
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error,
+                on_notice,
+            }
+        } else {
+        div { class: "toolbar",
+            div { class: "seg",
                 for filter in [HolderFilter::All, HolderFilter::Construction, HolderFilter::Qc] {
                     button {
                         key: "{filter.key()}",
@@ -365,6 +395,8 @@ pub fn WeldSummary(
                     },
                 }
             }
+        }
+
         }
 
         if let Some(row) = chosen {

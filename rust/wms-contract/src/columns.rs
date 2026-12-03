@@ -869,6 +869,468 @@ pub const WELD_SUMMARY_COLUMNS: [ColumnSpec; 36] = [
         width: 13.7,
     },
 ];
+/// Exact customer workbook: Fit-up Report.xlsx sheet DATA. Group labels are kept in the
+/// catalogue for traceability but the desktop grid never renders them.
+pub const FIT_UP_REPORT_COLUMNS: [ColumnSpec; 21] = [
+    ColumnSpec {
+        key: "dupCopy",
+        header: "Dup/Copy",
+        group: "Identity",
+        width: 12.4,
+    },
+    ColumnSpec {
+        key: "drawingNo",
+        header: "Drawing No",
+        group: "Identity",
+        width: 30.6,
+    },
+    ColumnSpec {
+        key: "revNo",
+        header: "Rev.No",
+        group: "Identity",
+        width: 9.7,
+    },
+    ColumnSpec {
+        key: "sheet",
+        header: "Sheet",
+        group: "Identity",
+        width: 8.1,
+    },
+    ColumnSpec {
+        key: "jointNo",
+        header: "Joint No.",
+        group: "Identity",
+        width: 11.1,
+    },
+    ColumnSpec {
+        key: "weldType",
+        header: "Weld Type",
+        group: "Identity",
+        width: 12.6,
+    },
+    ColumnSpec {
+        key: "weldPosition",
+        header: "Weld Position",
+        group: "Identity",
+        width: 15.7,
+    },
+    ColumnSpec {
+        key: "pieceDescription1",
+        header: "Description 1",
+        group: "Pieces",
+        width: 38.3,
+    },
+    ColumnSpec {
+        key: "pieceNo1",
+        header: "Piece No.1",
+        group: "Pieces",
+        width: 18.6,
+    },
+    ColumnSpec {
+        key: "pieceDescription2",
+        header: "Description 2",
+        group: "Pieces",
+        width: 28.6,
+    },
+    ColumnSpec {
+        key: "pieceNo2",
+        header: "Piece No.2",
+        group: "Pieces",
+        width: 18.6,
+    },
+    ColumnSpec {
+        key: "fitUpRequestNo",
+        header: "Fit-Up Request No.",
+        group: "Fit-up",
+        width: 25.6,
+    },
+    ColumnSpec {
+        key: "fitUpReportNo",
+        header: "Fit-Up Report No.",
+        group: "Fit-up",
+        width: 18.7,
+    },
+    ColumnSpec {
+        key: "fitUpReportDate",
+        header: "Fit-Up Report Date",
+        group: "Fit-up",
+        width: 20.0,
+    },
+    ColumnSpec {
+        key: "fitUpAcc",
+        header: "Fit-Up ACC",
+        group: "Fit-up",
+        width: 12.6,
+    },
+    ColumnSpec {
+        key: "fitUpRemark",
+        header: "Fit-Up Remark",
+        group: "Fit-up",
+        width: 16.0,
+    },
+    ColumnSpec {
+        key: "ndtTechnician",
+        header: "NDT Technician",
+        group: "Admin",
+        width: 16.9,
+    },
+    ColumnSpec {
+        key: "status",
+        header: "Status",
+        group: "Admin",
+        width: 13.4,
+    },
+    ColumnSpec {
+        key: "errorStatus",
+        header: "Error Status",
+        group: "Admin",
+        width: 13.7,
+    },
+    ColumnSpec {
+        key: "errorInfo",
+        header: "Error Info.",
+        group: "Admin",
+        width: 12.3,
+    },
+    ColumnSpec {
+        key: "mtagReportNo",
+        header: "MTAGReportNo",
+        group: "Admin",
+        width: 17.4,
+    },
+];
+/// Exact customer workbook: Visual Report.xlsx sheet DATA. Group labels are kept in the
+/// catalogue for traceability but the desktop grid never renders them.
+pub const VISUAL_REPORT_COLUMNS: [ColumnSpec; 31] = [
+    ColumnSpec {
+        key: "drawingNo",
+        header: "Drawing No",
+        group: "Identity",
+        width: 30.6,
+    },
+    ColumnSpec {
+        key: "sheet",
+        header: "Sheet",
+        group: "Identity",
+        width: 8.1,
+    },
+    ColumnSpec {
+        key: "revNo",
+        header: "Rev.No",
+        group: "Identity",
+        width: 9.7,
+    },
+    ColumnSpec {
+        key: "jointNo",
+        header: "Joint No.",
+        group: "Identity",
+        width: 11.1,
+    },
+    ColumnSpec {
+        key: "weldType",
+        header: "Weld Type",
+        group: "Identity",
+        width: 12.6,
+    },
+    ColumnSpec {
+        key: "weldPosition",
+        header: "Weld Position",
+        group: "Identity",
+        width: 15.7,
+    },
+    ColumnSpec {
+        key: "size",
+        header: "Size",
+        group: "Geometry",
+        width: 6.6,
+    },
+    ColumnSpec {
+        key: "length",
+        header: "Length",
+        group: "Geometry",
+        width: 9.1,
+    },
+    ColumnSpec {
+        key: "thick",
+        header: "Thick",
+        group: "Geometry",
+        width: 7.7,
+    },
+    ColumnSpec {
+        key: "welderId",
+        header: "Welder ID",
+        group: "Geometry",
+        width: 31.9,
+    },
+    ColumnSpec {
+        key: "wpsNo",
+        header: "WPS No.",
+        group: "Geometry",
+        width: 16.0,
+    },
+    ColumnSpec {
+        key: "utRate",
+        header: "UTRate",
+        group: "NDT requirements",
+        width: 9.7,
+    },
+    ColumnSpec {
+        key: "pautPercent",
+        header: "%PAUT",
+        group: "NDT requirements",
+        width: 9.6,
+    },
+    ColumnSpec {
+        key: "rtRate",
+        header: "RTRate",
+        group: "NDT requirements",
+        width: 10.3,
+    },
+    ColumnSpec {
+        key: "mtRate",
+        header: "MTRate",
+        group: "NDT requirements",
+        width: 10.3,
+    },
+    ColumnSpec {
+        key: "utFlag",
+        header: "UT",
+        group: "NDT flags",
+        width: 5.6,
+    },
+    ColumnSpec {
+        key: "pautFlag",
+        header: "PAUT",
+        group: "NDT flags",
+        width: 7.9,
+    },
+    ColumnSpec {
+        key: "rtFlag",
+        header: "RT",
+        group: "NDT flags",
+        width: 5.4,
+    },
+    ColumnSpec {
+        key: "mtFlag",
+        header: "MT",
+        group: "NDT flags",
+        width: 6.1,
+    },
+    ColumnSpec {
+        key: "weldingCompletedDate",
+        header: "Welding Completed Date",
+        group: "Visual",
+        width: 25.7,
+    },
+    ColumnSpec {
+        key: "visualRequestNo",
+        header: "Visual Request No.",
+        group: "Visual",
+        width: 24.7,
+    },
+    ColumnSpec {
+        key: "visualReportNo",
+        header: "Visual Report No.",
+        group: "Visual",
+        width: 18.6,
+    },
+    ColumnSpec {
+        key: "visualReportDate",
+        header: "Visual Report Date",
+        group: "Visual",
+        width: 19.9,
+    },
+    ColumnSpec {
+        key: "visualAcc",
+        header: "Visual ACC",
+        group: "Visual",
+        width: 12.4,
+    },
+    ColumnSpec {
+        key: "visualRemark",
+        header: "Visual Remark",
+        group: "Visual",
+        width: 38.1,
+    },
+    ColumnSpec {
+        key: "qcTime",
+        header: "QCTime",
+        group: "Admin",
+        width: 10.3,
+    },
+    ColumnSpec {
+        key: "qcDate",
+        header: "QCDate",
+        group: "Admin",
+        width: 10.1,
+    },
+    ColumnSpec {
+        key: "ndtTechnician",
+        header: "NDT Technician",
+        group: "Admin",
+        width: 16.9,
+    },
+    ColumnSpec {
+        key: "status",
+        header: "Status",
+        group: "Admin",
+        width: 13.4,
+    },
+    ColumnSpec {
+        key: "errorInfo",
+        header: "Error Info.",
+        group: "Admin",
+        width: 12.3,
+    },
+    ColumnSpec {
+        key: "mtagReportNo",
+        header: "MTAGReportNo",
+        group: "Admin",
+        width: 17.4,
+    },
+];
+/// Exact customer workbook: NDT Request.xlsx sheet DATA. Group labels are kept in the
+/// catalogue for traceability but the desktop grid never renders them.
+pub const NDT_REQUEST_COLUMNS: [ColumnSpec; 23] = [
+    ColumnSpec {
+        key: "drawingNo",
+        header: "Drawing No",
+        group: "Identity",
+        width: 30.6,
+    },
+    ColumnSpec {
+        key: "revNo",
+        header: "Rev.No",
+        group: "Identity",
+        width: 9.7,
+    },
+    ColumnSpec {
+        key: "sheet",
+        header: "Sheet",
+        group: "Identity",
+        width: 8.1,
+    },
+    ColumnSpec {
+        key: "weldType",
+        header: "Weld Type",
+        group: "Identity",
+        width: 12.6,
+    },
+    ColumnSpec {
+        key: "weldPosition",
+        header: "Weld Position",
+        group: "Identity",
+        width: 15.7,
+    },
+    ColumnSpec {
+        key: "jointNo",
+        header: "Joint No.",
+        group: "Identity",
+        width: 11.1,
+    },
+    ColumnSpec {
+        key: "ndtReportNo",
+        header: "NDT Report No.",
+        group: "NDT results",
+        width: 29.3,
+    },
+    ColumnSpec {
+        key: "ndtReportDate",
+        header: "NDT Report Date",
+        group: "NDT results",
+        width: 18.1,
+    },
+    ColumnSpec {
+        key: "ndtRemark",
+        header: "NDT Remark",
+        group: "NDT results",
+        width: 14.1,
+    },
+    ColumnSpec {
+        key: "ndtRequested",
+        header: "NDT Rq",
+        group: "NDT results",
+        width: 9.9,
+    },
+    ColumnSpec {
+        key: "utFlag",
+        header: "UT",
+        group: "NDT results",
+        width: 5.6,
+    },
+    ColumnSpec {
+        key: "pautFlag",
+        header: "PAUT",
+        group: "NDT results",
+        width: 7.9,
+    },
+    ColumnSpec {
+        key: "rtFlag",
+        header: "RT",
+        group: "NDT results",
+        width: 5.4,
+    },
+    ColumnSpec {
+        key: "mtFlag",
+        header: "MT",
+        group: "NDT results",
+        width: 6.1,
+    },
+    ColumnSpec {
+        key: "utPercent",
+        header: "%UT",
+        group: "NDT results",
+        width: 7.0,
+    },
+    ColumnSpec {
+        key: "pautPercent",
+        header: "%PAUT",
+        group: "NDT results",
+        width: 9.6,
+    },
+    ColumnSpec {
+        key: "rtPercent",
+        header: "%RT",
+        group: "NDT results",
+        width: 6.9,
+    },
+    ColumnSpec {
+        key: "mtPercent",
+        header: "%MT",
+        group: "NDT results",
+        width: 7.6,
+    },
+    ColumnSpec {
+        key: "ndtTechnician",
+        header: "NDT Technician",
+        group: "Admin",
+        width: 16.9,
+    },
+    ColumnSpec {
+        key: "status",
+        header: "Status",
+        group: "Admin",
+        width: 13.4,
+    },
+    ColumnSpec {
+        key: "errorStatus",
+        header: "Error Status",
+        group: "Admin",
+        width: 13.7,
+    },
+    ColumnSpec {
+        key: "errorInfo",
+        header: "Error Info.",
+        group: "Admin",
+        width: 12.3,
+    },
+    ColumnSpec {
+        key: "mtagReportNo",
+        header: "MTAGReportNo",
+        group: "Admin",
+        width: 17.4,
+    },
+];
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,6 +1375,52 @@ mod tests {
         assert_eq!(WELD_SUMMARY_COLUMNS[14].header, "PAUTReportNo");
         assert_eq!(WELD_SUMMARY_COLUMNS[26].header, "MTAGReportNo");
         assert_eq!(WELD_SUMMARY_COLUMNS[35].header, "Error Status");
+    }
+
+    #[test]
+    fn fit_up_report_matches_the_workbook() {
+        assert_eq!(FIT_UP_REPORT_COLUMNS.len(), 21);
+        keys_are_unique(&FIT_UP_REPORT_COLUMNS);
+        assert_eq!(FIT_UP_REPORT_COLUMNS[0].header, "Dup/Copy");
+        assert_eq!(FIT_UP_REPORT_COLUMNS[11].header, "Fit-Up Request No.");
+        assert_eq!(FIT_UP_REPORT_COLUMNS[14].header, "Fit-Up ACC");
+        assert_eq!(FIT_UP_REPORT_COLUMNS[20].header, "MTAGReportNo");
+    }
+
+    #[test]
+    fn visual_report_matches_the_workbook() {
+        assert_eq!(VISUAL_REPORT_COLUMNS.len(), 31);
+        keys_are_unique(&VISUAL_REPORT_COLUMNS);
+        assert_eq!(VISUAL_REPORT_COLUMNS[0].header, "Drawing No");
+        assert_eq!(VISUAL_REPORT_COLUMNS[11].header, "UTRate");
+        assert_eq!(VISUAL_REPORT_COLUMNS[23].header, "Visual ACC");
+        assert_eq!(VISUAL_REPORT_COLUMNS[30].header, "MTAGReportNo");
+    }
+
+    #[test]
+    fn ndt_request_matches_the_workbook() {
+        assert_eq!(NDT_REQUEST_COLUMNS.len(), 23);
+        keys_are_unique(&NDT_REQUEST_COLUMNS);
+        assert_eq!(NDT_REQUEST_COLUMNS[0].header, "Drawing No");
+        assert_eq!(NDT_REQUEST_COLUMNS[6].header, "NDT Report No.");
+        assert_eq!(NDT_REQUEST_COLUMNS[22].header, "MTAGReportNo");
+    }
+
+    #[test]
+    fn every_qc_grid_has_the_four_identity_columns() {
+        for columns in [
+            &FIT_UP_REPORT_COLUMNS[..],
+            &VISUAL_REPORT_COLUMNS[..],
+            &NDT_REQUEST_COLUMNS[..],
+            &WELD_SUMMARY_COLUMNS[..],
+        ] {
+            for key in ["drawingNo", "revNo", "sheet", "jointNo"] {
+                assert!(
+                    columns.iter().any(|column| column.key == key),
+                    "missing frozen key {key}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub mod production;
 pub mod production_report;
 pub mod qc;
 pub mod qc_data;
+pub mod qc_grid;
 pub mod qc_import_service;
 pub mod register_export;
 pub mod register_import;

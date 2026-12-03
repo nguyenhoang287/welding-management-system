@@ -38,11 +38,11 @@ pub struct DataControlQuery {
 }
 
 impl DataControlQuery {
-    fn page(&self) -> usize {
+    pub fn page(&self) -> usize {
         self.page.unwrap_or(1).max(1) as usize
     }
 
-    fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         let size = self.page_size.unwrap_or(200);
         if size <= 0 {
             200

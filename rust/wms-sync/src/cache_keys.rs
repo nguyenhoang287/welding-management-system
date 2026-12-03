@@ -99,10 +99,14 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                     prefixes.push(format!("/api/v1/projects/{code}/qc/inspections"));
                     prefixes.push(format!("/api/v1/projects/{code}/qc/joints"));
                     prefixes.push(format!("/api/v1/projects/{code}/qc/report"));
+                    prefixes.push(format!("/api/v1/projects/{code}/qc-grid"));
                 }
                 // The QC writes live under the shared qc prefix, so the joint
-                // summary is a cached read of that prefix.
-                "qc" => {}
+                // summary is a cached read of that prefix. The workbook grids
+                // are a sibling route, not a child of /qc/.
+                "qc" => {
+                    prefixes.push(format!("/api/v1/projects/{code}/qc-grid"));
+                }
                 // A Data Control patch can touch the weld map, a request
                 // header or a report document. Every view built over those
                 // facts is stale, not only the 104-column grid.
@@ -111,6 +115,7 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                     prefixes.push(format!("/api/v1/projects/{code}/weld-map-rows"));
                     prefixes.push(format!("/api/v1/projects/{code}/joint-production"));
                     prefixes.push(format!("/api/v1/projects/{code}/qc"));
+                    prefixes.push(format!("/api/v1/projects/{code}/qc-grid"));
                 }
                 _ => {}
             }

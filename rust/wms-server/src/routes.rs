@@ -68,6 +68,7 @@ pub fn router_with_modules(state: AppState, modules: crate::config::WriteModules
             "/api/v1/projects/{code}/data-control",
             get(get_data_control),
         )
+        .route("/api/v1/projects/{code}/qc-grid/{kind}", get(get_qc_grid))
         .route(
             "/api/v1/projects/{code}/ndt-requests",
             get(list_ndt_requests),
@@ -1219,6 +1220,30 @@ async fn get_data_control(
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
     Ok(Json(
         crate::data_control::list(&state.pool, &project, &query).await?,
+    ))
+}
+
+/// One of the three workbook grids or the 36-column Weld Summary grid. All
+/// four are read-only views over the same facts as Data Control.
+async fn get_qc_grid(
+    State(state): State<AppState>,
+    ApiPath((code, kind)): ApiPath<(String, String)>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<crate::data_control::DataControlQuery>,
+) -> ApiResult<Json<PagedBody<wms_contract::data_control::DataControlRowDto>>> {
+    let kind = crate::qc_grid::GridKind::parse(&kind)
+        .ok_or_else(|| crate::error::ApiError::not_found("The QC grid was not found."))?;
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    let permission = if kind == crate::qc_grid::GridKind::WeldSummary {
+        crate::permissions::PRODUCTION_VIEW
+    } else {
+        crate::permissions::QUALITY_VIEW
+    };
+    crate::permission_gate::ensure(&user, &map, &project.code, permission)?;
+    Ok(Json(
+        crate::qc_grid::list(&state.pool, &project, kind, &query).await?,
     ))
 }
 

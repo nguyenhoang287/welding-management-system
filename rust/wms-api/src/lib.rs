@@ -379,6 +379,25 @@ impl WmsApi {
         .await
     }
 
+    /// A workbook-shaped QC grid: `fit-up`, `visual`, `ndt` or `weld-summary`.
+    /// The row shape is the Data Control row so the desktop can share one grid
+    /// engine; `query` is the serialised tail after `page/pageSize`.
+    pub async fn qc_grid(
+        &self,
+        project_code: &str,
+        kind: &str,
+        page: i32,
+        page_size: i32,
+        query: &str,
+    ) -> Result<PagedResult<wms_contract::data_control::DataControlRowDto>, ApiFailure> {
+        self.get(&format!(
+            "/api/v1/projects/{}/qc-grid/{}?page={page}&pageSize={page_size}{query}",
+            encode(project_code),
+            encode(kind)
+        ))
+        .await
+    }
+
     /// Create an NDT Request from a selection of joints at the NDT step.
     pub async fn create_ndt_request(
         &self,

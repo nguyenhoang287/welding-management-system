@@ -152,6 +152,7 @@ async fn the_published_catalogue_describes_only_routes_the_router_answers() {
                 .replace("{periodId}", "1")
                 .replace("{trainingId}", "1")
                 .replace("{drawingNo}", "D1")
+                .replace("{kind}", "fit-up")
                 .replace("{jointNo}", "1")
                 .replace("{reportKey}", "r")
                 .replace("{uploadId}", "u1")

@@ -1625,14 +1625,15 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 200 | POST | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | Ghi verdict NDT vào pipeline | Nhóm 3b | `joint_stage_event` |
 | 201 | GET | `/api/v1/projects/{code}/data-control` | Sổ QC Data Control 104 cột (read-only) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
 | 202 | PATCH | `/api/v1/projects/{code}/data-control/rows` | Sửa ô metadata; evidence append-only qua dialog | Nhóm 3b | `weld_map_row` + `qc_inspection` + `report_document` |
+| 203 | GET | `/api/v1/projects/{code}/qc-grid/{kind}` | Sổ workbook QC: `fit-up` (21), `visual` (31), `ndt` (23), `weld-summary` (36) cột; chỉ đọc | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
 
-**Tổng: 202 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng probe trực tiếp
-vào server Rust, 02/12/2026, TRƯỚC wave Data Control): **117 operation đã phục vụ** —
-109 operation bằng bề mặt API của server .NET cộng tám endpoint mới — và **83 endpoint
-còn lại là contract-only, chưa có route** (server .NET cũng chưa bao giờ có: bảng tổng
-hợp này là checklist của các wave sau). Wave Data Control thêm **GET /data-control**
-(luôn mount) và **PATCH /data-control/rows** (chỉ mount với module qc); phải rebuild
-server và chạy lại probe để chốt con số, không ước lượng.
+**Tổng: 203 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng `scripts/verify-api.py` trên server Rust
+03/12/2026, SAU wave Data Control và wave workbook grids): **90 path / 124 operation
+được mount và đều trả lời**. Trong đó **120 operation thuộc hợp đồng** (baseline 117
++ `GET /data-control` + `PATCH /data-control/rows` + `GET /qc-grid/{kind}`) và 4 operation
+hạ tầng (`healthz`, `readyz`, `openapi`, catalogue); **83 endpoint còn lại là
+contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
+đang chạy — catalogue thu hẹp theo `WMS_WRITE_MODULES`, không ước lượng.
 
 | Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
 |---|---|---|---|
@@ -1641,7 +1642,7 @@ server và chạy lại probe để chốt con số, không ước lượng.
 | Nhóm 2 | 0 | 11 | `item`, `item_activity`, `weld_event` |
 | Nhóm 2b | 9 | 0 | — |
 | Nhóm 3 | 0 | 11 | `ndt_result`, `quality_event`, `punch_item` |
-| Nhóm 3b | 23 | 0 | — |
+| Nhóm 3b | 24 | 0 | — |
 | Nhóm 4 | 12 | 4 | `item_drawing` |
 | Nhóm 5 | 7 | 4 | `material_allocation` |
 | Nhóm 6 | 0 | 12 | `itp_document`, `itp_line`, `itp_signoff` |
@@ -1715,6 +1716,7 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D25** | Sổ tổng hợp chỉ đọc (02/12/2026): `GET …/weld-summary` suy dẫn từ CÙNG ledger pipeline + bảng QC (4 query cho toàn dự án, không query theo dòng); desktop có 3 mục nav Weld Map / Weld Production Control / Weld Summary, màn QC chi tiết mở từ board | Không lưu trạng thái thứ hai. Mọi ghi pipeline/QC phải invalidate prefix `weld-summary` — nếu sót, sổ tổng hợp phục vụ dữ liệu cũ vô thời hạn |
 | **D26** | Request NDT (02/12/2026): `qc_ndt_request` là header + các `qc_inspection` Pending; xuất workbook đúng shape import QC để nhà thầu điền rồi import lại; `:apply` mới ghi verdict NDT. Thêm method PAUT (weld map có PAUTPercent) vào catalogue + CHECK DB | Không lưu kết quả trên header — một sự thật là `qc_inspection_result`. Một file đi hai chiều (xuất/nhập) nên không có định dạng thứ hai. REJ ở NDT vẫn xử lý qua QC repair, không tạo bước pipeline mới |
 | **D27** | QC Data Control (02/12/2026): `GET /data-control` trả 104 cột theo catalogue code; `PATCH /data-control/rows` sửa weld map/request/report metadata, QC result append-only qua dialog; thêm `MTAG`, `report_document` + link, cột weld map cho Location/Weld Position/... | Column catalogue là hợp đồng với file khách, test đòi đủ 104/36 header. Không lưu bảng summary; Status/Error/Modified/Technician suy dẫn. Data Control dùng chung read model với Weld Summary |
+| **D28** | Ba sổ workbook QC (03/12/2026): `GET /qc-grid/{kind}` trả 21/31/23/36 cột đúng tên file Excel; bốn cột nhận dạng (có `Joint No.`) đóng băng; chỉ metadata request được PATCH, evidence vẫn append-only; Weld Summary có thêm chế độ grid cạnh board | Không tạo bảng/report mới cho ba workbook — mọi giá trị đều chiếu từ read model chung của Data Control. Mỗi grid mới phải có nhánh invalidate riêng trong `wms_sync::cache_keys`, nếu không desktop sẽ hiện dữ liệu cũ sau một PATCH.
 
 ### 7.2 Những chỗ **không chắc**, cần người khác xác nhận
 

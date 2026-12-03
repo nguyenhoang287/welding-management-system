@@ -75,7 +75,7 @@ impl Route {
     /// A destination kept in the navigation but with no screen behind it yet.
     /// The label says so instead of opening an empty or borrowed screen.
     pub fn is_soon(self) -> bool {
-        matches!(self, Route::Wps | Route::FitUpReport | Route::VisualReport)
+        matches!(self, Route::Wps)
     }
 
     pub fn label(self) -> &'static str {

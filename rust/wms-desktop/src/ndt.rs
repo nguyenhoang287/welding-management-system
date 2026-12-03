@@ -175,7 +175,7 @@ pub fn NdtRequests(
 
     rsx! {
         PageHead {
-            title: "NDT requests".to_string(),
+            title: "NDT workflow".to_string(),
             sub: Some(format!(
                 "{} joints waiting · {} requests",
                 queue().len(),
@@ -295,6 +295,15 @@ pub fn NdtRequests(
                 multiple: true,
                 onchange: move |event| import(event.files()),
             }
+        }
+
+        crate::qc_grid::QcGrid {
+            kind: crate::qc_grid::QcGridKind::Ndt,
+            project_code: project_code.clone(),
+            api: api.read().clone(),
+            store: store.read().clone(),
+            on_error,
+            on_notice,
         }
     }
 }
