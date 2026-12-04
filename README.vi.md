@@ -189,5 +189,8 @@ Rust là production write owner sau `WMS_ENABLE_WRITES`.
 
 ## Giấy phép
 
-Chưa có giấy phép. Repo đang private; cần thêm file `LICENSE` trước khi phân phối
-hoặc mở mã nguồn.
+GNU Affero General Public License v3.0 (AGPL-3.0). Dùng, nghiên cứu, sửa và chia
+sẻ tự do, kể cả trong doanh nghiệp.
+
+Nếu muốn nhúng WMS vào sản phẩm đóng hoặc chạy như dịch vụ mà không mở mã thay
+đổi theo AGPL, cần license thương mại: ng.huyhoang287@gmail.com.

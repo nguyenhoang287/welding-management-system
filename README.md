@@ -196,5 +196,9 @@ holds the final .NET tree. Rust is the production write owner behind
 
 ## License
 
-No licence has been granted yet. The repository is private; add a `LICENSE`
-file before distributing or open-sourcing it.
+GNU Affero General Public License v3.0 (AGPL-3.0). Use, study, modify and share
+the software freely, including inside a business.
+
+If you want to embed WMS in a closed-source product, or run it as a service
+without publishing your changes under the AGPL, a commercial license is
+available: ng.huyhoang287@gmail.com.
