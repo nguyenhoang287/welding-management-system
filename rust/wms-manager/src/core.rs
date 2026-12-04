@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(crate) mod conformance;
 pub(crate) mod postgres;
 pub(crate) mod sqlite;
 mod workspace;

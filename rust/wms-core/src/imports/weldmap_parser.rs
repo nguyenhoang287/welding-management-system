@@ -130,15 +130,14 @@ fn map_columns(
         if index.contains_key(&column.field) {
             continue;
         }
-        if let Some(pattern) = pattern_for(&column.field) {
-            if let Some((candidate_column, _)) =
+        if let Some(pattern) = pattern_for(&column.field)
+            && let Some((candidate_column, _)) =
                 normalized.iter().find(|(candidate_column, text)| {
                     !claimed.contains(candidate_column) && simple_match(text, pattern)
                 })
-            {
-                index.insert(column.field.clone(), *candidate_column);
-                claimed.insert(*candidate_column);
-            }
+        {
+            index.insert(column.field.clone(), *candidate_column);
+            claimed.insert(*candidate_column);
         }
     }
     for (field, pattern) in [("WMID", "^wmid$"), ("Rev", "^rev$")] {

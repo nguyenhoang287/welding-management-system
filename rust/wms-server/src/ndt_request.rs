@@ -317,16 +317,18 @@ pub async fn create(
     )?;
     crate::audit::record(
         &mut tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        "qc_ndt_request",
-        documents.entity_id.as_deref(),
-        "create",
-        None,
-        None,
-        documents.diff,
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity: "qc_ndt_request",
+            entity_id: documents.entity_id.as_deref(),
+            action: "create",
+            before: None,
+            after: None,
+            diff: documents.diff,
+            actor_id: Some(user.id),
+        },
     )
     .await?;
 
@@ -376,9 +378,13 @@ pub async fn export(pool: &PgPool, project: &ProjectRef, id: i64) -> ApiResult<O
         sheet_name: "Inspections".into(),
         rows,
     };
-    wms_file::write_grid(&grid.sheet_name, &grid)
-        .map(Some)
-        .map_err(|error| ApiError::new_internal(error.to_string()))
+    let content = tokio::task::spawn_blocking(move || {
+        wms_file::write_grid(&grid.sheet_name, &grid)
+            .map_err(|error| ApiError::new_internal(error.to_string()))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))??;
+    Ok(Some(content))
 }
 
 /// Turn the imported evidence into one pipeline verdict per joint. Only QC can
@@ -442,16 +448,18 @@ pub async fn apply(
         }
         crate::production::insert_event(
             &mut tx,
-            project,
-            &drawing,
-            &joint,
-            JointStage::NDT,
-            verdict,
-            chrono::Local::now().date_naive(),
-            None,
-            Some(&format!("Applied from {}", dto.request_no)),
-            user,
-            &operation_id,
+            crate::production::JointEvent {
+                project,
+                drawing_no: &drawing,
+                joint_no: &joint,
+                stage: JointStage::NDT,
+                status: verdict,
+                event_date: chrono::Local::now().date_naive(),
+                welder_id: None,
+                notes: Some(&format!("Applied from {}", dto.request_no)),
+                user,
+                operation_id: &operation_id,
+            },
         )
         .await?;
         if verdict == wms_contract::JointStageStatus::Passed {

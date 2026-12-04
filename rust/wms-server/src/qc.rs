@@ -100,6 +100,23 @@ use crate::permission_gate::PermissionMap;
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 
+mod approval;
+mod defect;
+mod hold;
+mod inspection;
+mod repair;
+
+#[cfg(test)]
+pub(crate) use approval::evidence_json;
+pub(crate) use approval::{EvidenceQuery, evidence_rows, read_job, snapshot_of_job};
+pub use approval::{decide_job, get_job, prepare_job};
+pub use defect::{add_defect, list_defects};
+pub(crate) use hold::joint_open_holds;
+pub use hold::{joint_summary, list_holds, release_hold, set_hold};
+pub(crate) use inspection::insert_request;
+pub use inspection::{create_request, list_inspections, record_report, record_result};
+pub use repair::{check_qualification, create_repair};
+
 // ---------------------------------------------------------------- envelopes
 
 /// The paged list envelope (api-contract §1.4) — the same seven fields
@@ -992,46 +1009,6 @@ async fn joint_required_methods(
     Ok(methods)
 }
 
-/// The open holds that stop one joint: Set events without a Release, on the
-/// joint itself or on the spool the joint belongs to (`extra_json.SpoolCode`
-/// falling back to the piece mark). The count is what the summary and the
-/// approval gate both read.
-async fn joint_open_holds(
-    executor: &mut PgConnection,
-    project_id: i64,
-    drawing_no: &str,
-    joint_no: &str,
-) -> ApiResult<i32> {
-    let spool: Option<String> = crate::db::query(
-        "SELECT COALESCE(NULLIF(extra_json->>'SpoolCode', ''), piece_mark_no::text) AS spool_code
-         FROM weld_map_row
-         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .fetch_optional(&mut *executor)
-    .await?
-    .and_then(|row| row.get("spool_code"));
-
-    let holds: i64 = crate::db::query_scalar(
-        "SELECT count(*)
-         FROM qc_hold_event h
-         LEFT JOIN qc_hold_event rel ON rel.hold_id = h.id AND rel.action = 'Release'
-         WHERE h.project_id = $1 AND h.action = 'Set' AND rel.id IS NULL
-           AND ((h.target_type = 'Joint' AND h.weld_map_drawing_no = $2::citext AND h.joint_no = $3::citext)
-                OR (h.target_type = 'Spool' AND $4::citext IS NOT NULL AND h.spool_code = $4::citext))",
-    )
-    .bind(project_id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .bind(spool)
-    .fetch_one(&mut *executor)
-    .await?;
-    Ok(holds as i32)
-}
-
 fn summary_dto(
     drawing: &str,
     joint: &str,
@@ -1245,32 +1222,32 @@ async fn find_report_owner(
 /// `Concurrency.GuardAgainstDuplicateKey` does on the .NET side. QC answers
 /// 422 for all of them; never a 409.
 pub(crate) fn map_qc_write_error(error: crate::db::Error, report_no: Option<&str>) -> ApiError {
-    if let crate::db::Error::Database(ref database_error) = error {
-        if database_error.is_unique_violation() {
-            let constraint = database_error.constraint().unwrap_or("");
-            match constraint {
-                "uq_qc_inspection_result_report_key"
-                | "idx_qc_inspection_result_report"
-                | "qc_inspection_result_inspection_id_key"
-                | "qc_inspection_result_pkey" => {
-                    return ApiError::unique_violation(
-                        Some("reportNo"),
-                        match report_no {
-                            Some(no) => {
-                                format!("Report number '{no}' is already used in this project.")
-                            }
-                            None => "This inspection already has a result.".to_string(),
-                        },
-                    );
-                }
-                "qc_repair_inspection_id_key" => {
-                    return ApiError::unique_violation(
-                        Some("inspectionId"),
-                        "This inspection result already has a repair.",
-                    );
-                }
-                _ => {}
+    if let crate::db::Error::Database(ref database_error) = error
+        && database_error.is_unique_violation()
+    {
+        let constraint = database_error.constraint().unwrap_or("");
+        match constraint {
+            "uq_qc_inspection_result_report_key"
+            | "idx_qc_inspection_result_report"
+            | "qc_inspection_result_inspection_id_key"
+            | "qc_inspection_result_pkey" => {
+                return ApiError::unique_violation(
+                    Some("reportNo"),
+                    match report_no {
+                        Some(no) => {
+                            format!("Report number '{no}' is already used in this project.")
+                        }
+                        None => "This inspection already has a result.".to_string(),
+                    },
+                );
             }
+            "qc_repair_inspection_id_key" => {
+                return ApiError::unique_violation(
+                    Some("inspectionId"),
+                    "This inspection result already has a repair.",
+                );
+            }
+            _ => {}
         }
     }
     ApiError::from(error)
@@ -1281,17 +1258,29 @@ pub(crate) fn map_qc_write_error(error: crate::db::Error, report_no: Option<&str
 /// was stored — the redaction and structural-key rules of `audit::for_row`
 /// apply unchanged. The entity/action names match the .NET QC service so the
 /// trail reads the same no matter which server wrote the fact.
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct AuditWrite<'a> {
+    pub org_id: i64,
+    pub actor_id: i64,
+    pub operation_id: &'a str,
+    pub entity: &'a str,
+    pub action: &'a str,
+    pub before: Option<serde_json::Value>,
+    pub after: serde_json::Value,
+}
+
 pub(crate) async fn audit(
     tx: &mut Transaction<'_, Postgres>,
-    org_id: i64,
-    actor_id: i64,
-    operation_id: &str,
-    entity: &str,
-    action: &str,
-    before: Option<serde_json::Value>,
-    after: serde_json::Value,
+    write: AuditWrite<'_>,
 ) -> ApiResult<()> {
+    let AuditWrite {
+        org_id,
+        actor_id,
+        operation_id,
+        entity,
+        action,
+        before,
+        after,
+    } = write;
     let documents = crate::audit::for_row(
         entity,
         action,
@@ -1302,16 +1291,18 @@ pub(crate) async fn audit(
     )?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        Some(operation_id),
-        entity,
-        documents.entity_id.as_deref(),
-        action,
-        documents.before,
-        documents.after,
-        documents.diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: Some(operation_id),
+            entity,
+            entity_id: documents.entity_id.as_deref(),
+            action,
+            before: documents.before,
+            after: documents.after,
+            diff: documents.diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }
@@ -1427,135 +1418,6 @@ const JOB_SELECT: &str = "j.id, j.project_id, j.job_no, j.target_type, j.spool_c
      LEFT JOIN app_user pu ON pu.id = j.prepared_by \
      LEFT JOIN app_user au ON au.id = j.approved_by";
 
-fn map_job(row: crate::db::PgRow) -> JobRow {
-    JobRow {
-        id: row.get("id"),
-        project_id: row.get("project_id"),
-        job_no: row.get("job_no"),
-        target_type: row.get("target_type"),
-        spool_code: row.get("spool_code"),
-        weld_map_drawing_no: row.get("weld_map_drawing_no"),
-        joint_no: row.get("joint_no"),
-        note: row.get("note"),
-        status: row.get("status"),
-        prepared_by: row.get("prepared_by"),
-        prepared_by_name: row.get("prepared_by_name"),
-        prepared_at: row.get("prepared_at"),
-        approved_by: row.get("approved_by"),
-        approved_by_name: row.get("approved_by_name"),
-        approved_at: row.get("approved_at"),
-        decision_note: row.get("decision_note"),
-        rule_version: row.get("rule_version"),
-        snapshot_json: row.get("snapshot_json"),
-    }
-}
-
-async fn read_job(executor: &mut PgConnection, project_id: i64, id: i64) -> ApiResult<JobRow> {
-    crate::db::query(&format!(
-        "SELECT {JOB_SELECT} WHERE j.project_id = $1 AND j.id = $2"
-    ))
-    .bind(project_id)
-    .bind(id)
-    .fetch_optional(&mut *executor)
-    .await?
-    .map(map_job)
-    .ok_or_else(|| ApiError::not_found("The QC job approval was not found."))
-}
-
-/// The joints one approval target covers. `Joint` names one natural key;
-/// `Spool` covers every joint whose `extra_json.SpoolCode` (or piece mark)
-/// matches — the same join interpretation the .NET target list applies. One
-/// statement for both shapes so every parameter is bound exactly once.
-async fn approval_targets(
-    executor: &mut PgConnection,
-    project_id: i64,
-    target_type: &str,
-    spool_code: Option<&str>,
-    drawing_no: Option<&str>,
-    joint_no: Option<&str>,
-) -> ApiResult<Vec<(String, String, Option<String>)>> {
-    let rows = crate::db::query(
-        "SELECT DISTINCT m.weld_map_drawing_no, m.joint_no,
-                COALESCE(NULLIF(m.extra_json->>'SpoolCode',''), m.piece_mark_no::text) AS spool_code
-         FROM weld_map_row m
-         WHERE m.project_id = $1
-           AND (($5 = 'Joint' AND m.weld_map_drawing_no = $2::citext AND m.joint_no = $3::citext)
-             OR ($5 = 'Spool' AND COALESCE(NULLIF(m.extra_json->>'SpoolCode',''), m.piece_mark_no::text) = $4::citext))
-         ORDER BY m.weld_map_drawing_no, m.joint_no",
-    )
-    .bind(project_id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .bind(spool_code)
-    .bind(target_type)
-    .fetch_all(&mut *executor)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                row.get("weld_map_drawing_no"),
-                row.get("joint_no"),
-                row.get("spool_code"),
-            )
-        })
-        .collect())
-}
-
-/// Lock the target joints FOR UPDATE and confirm the map still carries every
-/// one of them. DISTINCT cannot sit below FOR UPDATE, so identity is compared
-/// after the lock — `LockJointsForApproval`. The weld-map rows are locked
-/// before any QC row in a job decision: one lock order, so an approval and a
-/// result write can never deadlock against each other.
-async fn lock_joints_for_approval(
-    executor: &mut PgConnection,
-    project_id: i64,
-    targets: &[(String, String, Option<String>)],
-) -> ApiResult<bool> {
-    if targets.is_empty() {
-        return Ok(false);
-    }
-    let mut wanted: Vec<(String, String)> = Vec::new();
-    for (drawing, joint, _) in targets {
-        let key = (drawing.trim().to_uppercase(), joint.trim().to_uppercase());
-        if !wanted.contains(&key) {
-            wanted.push(key);
-        }
-    }
-    let drawings: Vec<&str> = wanted.iter().map(|(drawing, _)| drawing.as_str()).collect();
-    let joints: Vec<&str> = wanted.iter().map(|(_, joint)| joint.as_str()).collect();
-    let locked = crate::db::query(
-        "SELECT m.weld_map_drawing_no::text AS drawing_no, m.joint_no::text AS joint_no
-         FROM weld_map_row m
-         JOIN unnest($2::citext[], $3::citext[]) AS w(weld_map_drawing_no, joint_no)
-           ON m.weld_map_drawing_no = w.weld_map_drawing_no AND m.joint_no = w.joint_no
-         WHERE m.project_id = $1
-         ORDER BY m.weld_map_drawing_no::text, m.joint_no::text
-         FOR UPDATE OF m",
-    )
-    .bind(project_id)
-    .bind(&drawings)
-    .bind(&joints)
-    .fetch_all(&mut *executor)
-    .await?;
-    let locked_keys: Vec<(String, String)> = locked
-        .into_iter()
-        .map(|row| {
-            (
-                row.get::<Option<String>, _>("drawing_no")
-                    .unwrap_or_default()
-                    .to_uppercase(),
-                row.get::<Option<String>, _>("joint_no")
-                    .unwrap_or_default()
-                    .to_uppercase(),
-            )
-        })
-        .collect();
-    Ok(wanted
-        .iter()
-        .all(|key| locked_keys.iter().any(|locked| locked == key)))
-}
-
 /// One evidence row: an inspection attempt with its result (when one is
 /// linked), its defects' totals, and the repair (if any) hanging off the
 /// result — the read `QcRepository.ReportRows` serves and an approval
@@ -1584,490 +1446,6 @@ pub struct EvidenceRow {
     pub wps_revision_id: Option<i64>,
     pub wps_no: Option<String>,
     pub certificate_id: Option<i64>,
-}
-
-/// Every filtered attempt, with its per-joint summary and per-repair
-/// qualification decision attached. `from`/`to` bound the effective date (the
-/// result's inspection date, or the request date for still-pending attempts) —
-/// the same window the .NET report applies. One evidence read per joint, not
-/// per row: every row of a joint shares the same summary, and a joint with
-/// ten attempts must not pay ten identical hold/required-method scans.
-#[allow(clippy::too_many_arguments)]
-async fn evidence_rows(
-    executor: &mut PgConnection,
-    project_id: i64,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
-    drawing_no: Option<&str>,
-    joint_no: Option<&str>,
-    method: Option<&str>,
-    result: Option<&str>,
-) -> ApiResult<Vec<(EvidenceRow, JointQcSummaryDto, String)>> {
-    let rows = crate::db::query(
-        "SELECT i.request_id, i.weld_map_drawing_no, i.joint_no, i.method,
-                i.request_date, i.request_no, i.coverage_percent,
-                COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no,
-                r.acceptance_standard, r.acceptance_clause,
-                COALESCE(r.inspector, i.inspector) AS inspector,
-                (SELECT count(*)::int FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_count,
-                (SELECT sum(d.length) FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_length,
-                (SELECT d.unit FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
-                rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
-                rp.wps_revision_id, wd.wps_no, rp.certificate_id
-         FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
-         LEFT JOIN qc_repair rp ON rp.inspection_id = r.id
-         LEFT JOIN welder w ON w.id = rp.welder_id
-         LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
-         LEFT JOIN wps_document wd ON wd.id = rev.wps_document_id
-         WHERE i.project_id = $1
-           AND ($2::date IS NULL OR COALESCE(r.inspection_date, i.request_date) >= $2)
-           AND ($3::date IS NULL OR COALESCE(r.inspection_date, i.request_date) <= $3)
-           AND ($4::citext IS NULL OR i.weld_map_drawing_no = $4::citext)
-           AND ($5::citext IS NULL OR i.joint_no = $5::citext)
-           AND ($6::text IS NULL OR i.method = $6)
-           AND ($7::text IS NULL OR COALESCE(r.result, 'Pending') = $7)
-         ORDER BY COALESCE(r.inspection_date, i.request_date), i.id",
-    )
-    .bind(project_id)
-    .bind(from)
-    .bind(to)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .bind(method)
-    .bind(result)
-    .fetch_all(&mut *executor)
-    .await?;
-
-    map_evidence_rows(executor, project_id, rows).await
-}
-
-/// The evidence rows one approval target covers, read in ONE statement. The
-/// decision used to call the single-joint read for every joint of a spool: a
-/// 50-joint spool paid 50 evidence queries plus 50 summary queries inside one
-/// transaction. The targets travel as two arrays and the filter is an EXISTS
-/// over `unnest`, so the number of round trips no longer grows with the spool.
-async fn evidence_rows_for_targets(
-    executor: &mut PgConnection,
-    project_id: i64,
-    targets: &[(String, String, Option<String>)],
-) -> ApiResult<Vec<(EvidenceRow, JointQcSummaryDto, String)>> {
-    let drawings: Vec<&str> = targets
-        .iter()
-        .map(|(drawing, _, _)| drawing.as_str())
-        .collect();
-    let joints: Vec<&str> = targets.iter().map(|(_, joint, _)| joint.as_str()).collect();
-    let rows = crate::db::query(
-        "SELECT i.request_id, i.weld_map_drawing_no, i.joint_no, i.method,
-                i.request_date, i.request_no, i.coverage_percent,
-                COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no,
-                r.acceptance_standard, r.acceptance_clause,
-                COALESCE(r.inspector, i.inspector) AS inspector,
-                (SELECT count(*)::int FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_count,
-                (SELECT sum(d.length) FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_length,
-                (SELECT d.unit FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
-                rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
-                rp.wps_revision_id, wd.wps_no, rp.certificate_id
-         FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
-         LEFT JOIN qc_repair rp ON rp.inspection_id = r.id
-         LEFT JOIN welder w ON w.id = rp.welder_id
-         LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
-         LEFT JOIN wps_document wd ON wd.id = rev.wps_document_id
-         WHERE i.project_id = $1
-           AND EXISTS (
-               SELECT 1 FROM unnest($2::citext[], $3::citext[]) AS target(drawing_no, joint_no)
-               WHERE i.weld_map_drawing_no = target.drawing_no
-                 AND i.joint_no = target.joint_no)
-         ORDER BY COALESCE(r.inspection_date, i.request_date), i.id",
-    )
-    .bind(project_id)
-    .bind(&drawings)
-    .bind(&joints)
-    .fetch_all(&mut *executor)
-    .await?;
-    map_evidence_rows(executor, project_id, rows).await
-}
-
-/// Shared mapper for the one-joint and many-joint evidence reads. The summary
-/// and the repair qualification stay cached per joint/repair, so a joint with
-/// ten attempts still pays one summary read and one qualification read.
-async fn map_evidence_rows(
-    executor: &mut PgConnection,
-    project_id: i64,
-    rows: Vec<crate::db::PgRow>,
-) -> ApiResult<Vec<(EvidenceRow, JointQcSummaryDto, String)>> {
-    let mut summaries: BTreeMap<(String, String), JointQcSummaryDto> = BTreeMap::new();
-    let mut decisions: BTreeMap<i64, String> = BTreeMap::new();
-    let mut evidence = Vec::with_capacity(rows.len());
-    for row in rows {
-        let drawing: String = row.get("weld_map_drawing_no");
-        let joint: String = row.get("joint_no");
-        let key = (drawing.clone(), joint.clone());
-        let summary = match summaries.get(&key) {
-            Some(existing) => existing.clone(),
-            None => {
-                let derived = InspectionLifecycleRules::summarize(Some(
-                    &joint_evidence(&mut *executor, project_id, &drawing, &joint).await?,
-                ));
-                let dto = summary_dto(&drawing, &joint, derived)?;
-                summaries.insert(key, dto.clone());
-                dto
-            }
-        };
-        let repair_id: Option<i64> = row.get("repair_id");
-        let decision = match repair_id {
-            Some(repair_id) => match decisions.get(&repair_id) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let label =
-                        match repair_qualification(&mut *executor, project_id, repair_id).await? {
-                            Some(repair) => decision_label(
-                                QualificationRangeRules::judgement(
-                                    Some(&repair.job_requirements()),
-                                    Some(&repair.to_range()),
-                                )
-                                .decision,
-                            ),
-                            None => decision_label(QualificationDecision::NotJudged),
-                        };
-                    decisions.insert(repair_id, label.to_string());
-                    label.to_string()
-                }
-            },
-            None => decision_label(QualificationDecision::NotJudged).to_string(),
-        };
-        let report = EvidenceRow {
-            request_id: row.get("request_id"),
-            weld_map_drawing_no: drawing,
-            joint_no: joint,
-            method: row.get("method"),
-            request_date: row.get("request_date"),
-            request_no: row.get("request_no"),
-            coverage_percent: row.get("coverage_percent"),
-            result: row.get("result"),
-            inspection_date: row.get("inspection_date"),
-            report_no: row.get("report_no"),
-            acceptance_standard: row.get("acceptance_standard"),
-            acceptance_clause: row.get("acceptance_clause"),
-            inspector: row.get("inspector"),
-            defect_count: row.get("defect_count"),
-            total_defect_length: row.get("defect_length"),
-            defect_unit: row.get("defect_unit"),
-            repair_id,
-            welder_id: row.get("welder_id"),
-            welder_name: row.get("welder_name"),
-            wps_revision_id: row.get("wps_revision_id"),
-            wps_no: row.get("wps_no"),
-            certificate_id: row.get("certificate_id"),
-        };
-        evidence.push((report, summary, decision));
-    }
-    Ok(evidence)
-}
-
-/// The qualification document beside one repair — the row, its WPS revision
-/// and its certificate in one read (`GetRepairQualification`). The stored
-/// requirements line is parsed in Rust rather than with the SQL
-/// `regexp_replace`: both servers take everything after the LAST
-/// `\n{"process"` marker, and a hand-edited row just means NotJudged.
-async fn repair_qualification(
-    executor: &mut PgConnection,
-    project_id: i64,
-    repair_id: i64,
-) -> ApiResult<Option<QualificationRow>> {
-    let row = crate::db::query(
-        "SELECT rp.id, rp.weld_map_drawing_no, rp.joint_no, rp.repair_date,
-                rp.welder_id, rp.wps_revision_id, rp.certificate_id, rp.notes,
-                rev.process AS wps_process, rev.\"position\" AS wps_position,
-                rev.base_material AS wps_base_material,
-                rev.thickness_range AS wps_thickness, rev.od_range AS wps_od,
-                rev.backing AS wps_backing, rev.status AS wps_status,
-                c.process AS cert_process, c.\"position\" AS cert_position,
-                c.base_metal AS cert_material, c.thickness_range AS cert_thickness,
-                c.od_range AS cert_od, c.backing AS cert_backing,
-                c.date_of_test AS cert_issued, c.valid_until AS cert_valid
-         FROM qc_repair rp
-         LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id AND rev.deleted_at IS NULL
-         LEFT JOIN certificate c ON c.id = rp.certificate_id AND c.deleted_at IS NULL
-         WHERE rp.project_id = $1 AND rp.id = $2",
-    )
-    .bind(project_id)
-    .bind(repair_id)
-    .fetch_optional(&mut *executor)
-    .await?;
-    Ok(row.map(map_qualification))
-}
-
-/// The qualification document for the references a repair REQUEST carries —
-/// the write gate reads the row that welder + WPS + certificate would produce
-/// at the repair date (`GetQualificationForReferences`). No matching triple
-/// means no qualification, and the rules answer NotJudged.
-async fn qualification_for_references(
-    executor: &mut PgConnection,
-    project_id: i64,
-    welder_id: i64,
-    wps_revision_id: i64,
-    certificate_id: i64,
-) -> ApiResult<Option<QualificationRangeInput>> {
-    // The repair row does not exist yet at this gate, so it cannot be part of
-    // the lookup. The triple `wps + certificate + welder` IS the qualification
-    // document the proposed repair would rely on.
-    let row = crate::db::query(
-        "SELECT rev.process AS wps_process, rev.\"position\" AS wps_position,
-                rev.base_material AS wps_base_material,
-                rev.thickness_range AS wps_thickness, rev.od_range AS wps_od,
-                rev.backing AS wps_backing, rev.status AS wps_status,
-                c.process AS cert_process, c.\"position\" AS cert_position,
-                c.base_metal AS cert_material, c.thickness_range AS cert_thickness,
-                c.od_range AS cert_od, c.backing AS cert_backing,
-                c.date_of_test AS cert_issued, c.valid_until AS cert_valid
-         FROM wps_revision rev
-         JOIN wps_document d ON d.id = rev.wps_document_id
-         JOIN certificate c ON c.id = $4
-         JOIN welder w ON w.id = $2
-         WHERE rev.id = $3 AND rev.project_id = $1 AND rev.deleted_at IS NULL
-           AND d.project_id = $1 AND d.deleted_at IS NULL
-           AND c.deleted_at IS NULL AND c.welder_id = w.id
-         LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(welder_id)
-    .bind(wps_revision_id)
-    .bind(certificate_id)
-    .fetch_optional(&mut *executor)
-    .await?;
-    Ok(row.map(|row| QualificationRangeInput {
-        process: row
-            .get::<Option<String>, _>("cert_process")
-            .or_else(|| row.get("wps_process")),
-        position: row
-            .get::<Option<String>, _>("cert_position")
-            .or_else(|| row.get("wps_position")),
-        base_material: row
-            .get::<Option<String>, _>("cert_material")
-            .or_else(|| row.get("wps_base_material")),
-        thickness_range: row
-            .get::<Option<String>, _>("cert_thickness")
-            .or_else(|| row.get("wps_thickness")),
-        outside_diameter_range: row
-            .get::<Option<String>, _>("cert_od")
-            .or_else(|| row.get("wps_od")),
-        backing: row
-            .get::<Option<String>, _>("cert_backing")
-            .or_else(|| row.get("wps_backing")),
-        issued_date: row.get("cert_issued"),
-        valid_until: row.get("cert_valid"),
-        wps_status: row.get("wps_status"),
-    }))
-}
-
-/// The approval snapshot a job reads back: joints with their frozen summary
-/// and their embedded evidence. Written shape: a JSON array, each joint
-/// carrying its `evidence` — what `DecideJobApproval` stores and what the
-/// 0019 database guard requires (a non-empty array for an approval). A
-/// top-level `evidence` block keyed by joint is tolerated for reads, the way
-/// `QcControlService.ToDto` tolerates it.
-fn snapshot_of_job(row: &JobRow) -> Vec<JobApprovalSnapshotJointDto> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&row.snapshot_json) else {
-        // A historical snapshot must remain readable as a record even if a
-        // hand-edited row cannot be decoded — the same tolerance
-        // `QcControlService.ToDto` shows on JsonException.
-        return Vec::new();
-    };
-    let (joints, shared_evidence) = match &value {
-        serde_json::Value::Array(joints) => (joints.as_slice(), None),
-        serde_json::Value::Object(root) => {
-            let joints = root.get("joints").and_then(serde_json::Value::as_array);
-            let evidence = root.get("evidence").and_then(serde_json::Value::as_array);
-            match joints {
-                Some(joints) => (joints.as_slice(), evidence),
-                None => return Vec::new(),
-            }
-        }
-        _ => return Vec::new(),
-    };
-
-    joints
-        .iter()
-        .filter_map(|joint| {
-            let drawing = joint.get("weldMapDrawingNo")?.as_str()?.to_string();
-            let joint_no = joint.get("jointNo")?.as_str()?.to_string();
-            let methods = joint
-                .get("methods")
-                .and_then(serde_json::Value::as_array)
-                .map(|methods| {
-                    methods
-                        .iter()
-                        // Same tolerance as the evidence rows: a snapshot
-                        // line whose method string the catalogue does not
-                        // know (a hand-edited row) is skipped, never typed
-                        // into something it is not.
-                        .filter_map(|method| {
-                            let label = method_of_db(method.get("method")?.as_str()?)?;
-                            Some(MethodSummaryDto {
-                                method: label,
-                                required: method
-                                    .get("required")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false),
-                                complete: method
-                                    .get("complete")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false),
-                                pending: method
-                                    .get("pending")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Evidence may be embedded in the joint (the shape this server
-            // writes) or carried once at the top level (a shape the client
-            // readers accept); either way the rows match the joint key.
-            let evidence = joint
-                .get("evidence")
-                .and_then(serde_json::Value::as_array)
-                .map(|rows| rows.as_slice())
-                .or(shared_evidence.map(Vec::as_slice))
-                .unwrap_or(&[])
-                .iter()
-                .filter(|evidence| {
-                    let same = |key: &str, expected: &str| {
-                        evidence
-                            .get(key)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| value.eq_ignore_ascii_case(expected))
-                    };
-                    same("weldMapDrawingNo", &drawing) && same("jointNo", &joint_no)
-                })
-                .filter_map(evidence_dto)
-                .collect();
-            Some(JobApprovalSnapshotJointDto {
-                weld_map_drawing_no: drawing,
-                joint_no,
-                spool_code: joint
-                    .get("spoolCode")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-                complete: joint
-                    .get("complete")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                has_unresolved_reject_or_repair: joint
-                    .get("hasUnresolvedRejectOrRepair")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                open_hold_count: joint
-                    .get("openHoldCount")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or_default() as i32,
-                methods,
-                evidence,
-            })
-        })
-        .collect()
-}
-
-/// One frozen evidence row out of the snapshot document. A row whose method
-/// or result is outside the catalogue cannot be typed — skipped with a log
-/// line rather than failing the whole read, because a historical snapshot is
-/// a record first and a typed DTO second.
-fn evidence_dto(row: &serde_json::Value) -> Option<JobApprovalEvidenceDto> {
-    let text = |key: &str| -> Option<String> {
-        row.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
-    let date = |key: &str| -> Option<NaiveDate> {
-        row.get(key)
-            .and_then(serde_json::Value::as_str)
-            .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
-    };
-    let number = |key: &str| -> Option<f64> {
-        row.get(key)
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                row.get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|value| value.parse().ok())
-            })
-    };
-    let decimal = |key: &str| -> Option<Decimal> {
-        row.get(key).and_then(|value| match value {
-            serde_json::Value::Number(number) => number.to_string().parse().ok(),
-            serde_json::Value::String(text) => text.parse().ok(),
-            _ => None,
-        })
-    };
-    let integer = |key: &str| -> Option<i64> {
-        row.get(key)
-            .and_then(serde_json::Value::as_i64)
-            .or_else(|| {
-                row.get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|value| value.parse().ok())
-            })
-    };
-    let method = text("method").and_then(|value| method_of_db(&value))?;
-    let result = text("result").and_then(|value| result_of_db(&value))?;
-    Some(JobApprovalEvidenceDto {
-        request_id: text("requestId").unwrap_or_default(),
-        method,
-        request_date: date("requestDate")?,
-        result,
-        request_no: text("requestNo"),
-        coverage_percent: decimal("coveragePercent"),
-        inspection_date: date("inspectionDate"),
-        report_no: text("reportNo"),
-        acceptance_standard: text("acceptanceStandard"),
-        acceptance_clause: text("acceptanceClause"),
-        inspector: text("inspector"),
-        defect_count: integer("defectCount").unwrap_or_default() as i32,
-        total_defect_length: number("totalDefectLength"),
-        defect_unit: text("defectUnit"),
-        qualification_decision: text("qualificationDecision")
-            .unwrap_or_else(|| decision_label(QualificationDecision::NotJudged).to_string()),
-        qualification_rule_version: text("qualificationRuleVersion")
-            .unwrap_or_else(|| QualificationRangeRules::RULE_VERSION.to_string()),
-        repair_id: integer("repairId"),
-        welder_id: integer("welderId"),
-        welder_name: text("welderName"),
-        wps_revision_id: integer("wpsRevisionId"),
-        wps_no: text("wpsNo"),
-        certificate_id: integer("certificateId"),
-    })
-}
-
-fn to_job_dto(row: &JobRow) -> JobApprovalDto {
-    JobApprovalDto {
-        id: row.id,
-        project_id: row.project_id,
-        job_no: row.job_no.clone(),
-        target_type: row.target_type.clone(),
-        spool_code: row.spool_code.clone(),
-        weld_map_drawing_no: row.weld_map_drawing_no.clone(),
-        joint_no: row.joint_no.clone(),
-        note: row.note.clone(),
-        status: row.status.clone(),
-        prepared_by: row.prepared_by,
-        prepared_by_name: row.prepared_by_name.clone(),
-        prepared_at: row.prepared_at,
-        approved_by: row.approved_by,
-        approved_by_name: row.approved_by_name.clone(),
-        approved_at: row.approved_at,
-        decision_note: row.decision_note.clone(),
-        rule_version: row.rule_version.clone(),
-        snapshot: snapshot_of_job(row),
-    }
 }
 
 // ================================================================= services
@@ -2132,1446 +1510,6 @@ impl HoldListQuery {
     }
 }
 
-/// List inspection attempts for one project, newest first (`quality.view`).
-pub async fn list_inspections(
-    pool: &PgPool,
-    project: &ProjectRef,
-    query: &QcListQuery,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<QcPaged<InspectionDto>> {
-    gate_view(user, map, project)?;
-    let (page, size) = query.window();
-    let drawing = clean(query.drawing_no.as_deref());
-    let joint = clean(query.joint_no.as_deref());
-    let method = clean(query.method.as_deref());
-    let result = clean(query.result.as_deref());
-
-    let total: i64 = crate::db::query_scalar(
-        "SELECT count(*) FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
-         WHERE i.project_id = $1
-           AND ($2::citext IS NULL OR i.weld_map_drawing_no = $2::citext)
-           AND ($3::citext IS NULL OR i.joint_no = $3::citext)
-           AND ($4::text IS NULL OR i.method = $4)
-           AND ($5::text IS NULL OR COALESCE(r.result, 'Pending') = $5)",
-    )
-    .bind(project.id)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(&method)
-    .bind(&result)
-    .fetch_one(pool)
-    .await?;
-
-    let rows = crate::db::query(&format!(
-        "SELECT {INSPECTION_SELECT}
-         WHERE i.project_id = $1
-           AND ($2::citext IS NULL OR i.weld_map_drawing_no = $2::citext)
-           AND ($3::citext IS NULL OR i.joint_no = $3::citext)
-           AND ($4::text IS NULL OR i.method = $4)
-           AND ($5::text IS NULL OR COALESCE(r.result, 'Pending') = $5)
-         ORDER BY i.id DESC LIMIT $6 OFFSET $7"
-    ))
-    .bind(project.id)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(&method)
-    .bind(&result)
-    .bind(size as i64)
-    .bind(query.offset())
-    .fetch_all(pool)
-    .await?;
-
-    let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        items.push(to_inspection_dto(&map_inspection(row))?);
-    }
-    Ok(QcPaged::new(items, total, page, size))
-}
-
-/// Open one inspection attempt (`quality.edit`, 201 on commit). With
-/// `reexamRepairId` the request becomes a repair's required re-examination:
-/// the repair is locked, its joint and required method are matched, the
-/// re-exam date may not precede the repair, and one repair can only ever have
-/// one re-exam request (0017's unique index is the backstop).
-pub async fn create_request(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &CreateInspectionRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<InspectionDto> {
-    gate_edit(user, map, project)?;
-    let drawing = request.weld_map_drawing_no.trim().to_string();
-    let joint = request.joint_no.trim().to_string();
-    let input = InspectionRequestInput {
-        weld_map_drawing_no: Some(drawing.clone()),
-        joint_no: Some(joint.clone()),
-        method: Some(method_label(request.method).to_string()),
-        request_date: Some(request.request_date),
-        request_no: request.request_no.clone(),
-        inspector: request.inspector.clone(),
-        coverage_percent: request.coverage_percent.map(decimal_of),
-        notes: request.notes.clone(),
-    };
-    let errors = InspectionLifecycleRules::validate_request(Some(&input));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    let row = match request.reexam_repair_id {
-        None => {
-            require_joint(&mut *tx, project.id, &drawing, &joint).await?;
-            insert_request(
-                &mut *tx, project.id, &drawing, &joint, request, user.id, None,
-            )
-            .await?
-        }
-        Some(repair_id) => {
-            if repair_id < 1 {
-                return Err(ApiError::invalid(
-                    "reexamRepairId",
-                    "Re-exam repair is invalid.",
-                ));
-            }
-            // The repair is the authority: the re-exam must name ITS joint,
-            // ITS required method, and arrive not before its date.
-            let repair = lock_repair(&mut *tx, project.id, repair_id).await?;
-            if let Some(message) = InspectionLifecycleRules::can_record_reexam(
-                request.request_date,
-                repair.repair_date,
-            )
-            .into_iter()
-            .next()
-            {
-                return Err(ApiError::rejected_by_rule(message));
-            }
-            if !repair
-                .required_reexam_method
-                .eq_ignore_ascii_case(method_label(request.method))
-            {
-                return Err(ApiError::rejected_by_rule(format!(
-                    "The repair requires re-examination by {}.",
-                    repair.required_reexam_method
-                )));
-            }
-            if !repair.weld_map_drawing_no.eq_ignore_ascii_case(&drawing)
-                || !repair.joint_no.eq_ignore_ascii_case(&joint)
-            {
-                return Err(ApiError::rejected_by_rule(
-                    "The re-exam must name the same joint as the repair.",
-                ));
-            }
-            if repair.reexam_inspection_id.is_some() {
-                return Err(ApiError::rejected_by_rule(
-                    "This repair already has a re-exam request.",
-                ));
-            }
-            require_joint(
-                &mut *tx,
-                project.id,
-                &repair.weld_map_drawing_no,
-                &repair.joint_no,
-            )
-            .await?;
-            insert_request(
-                &mut *tx,
-                project.id,
-                &repair.weld_map_drawing_no,
-                &repair.joint_no,
-                request,
-                user.id,
-                Some(repair.id),
-            )
-            .await?
-        }
-    };
-    let after = read_inspection(&mut *tx, project.id, row).await?;
-    let (entity, action) = match request.reexam_repair_id {
-        None => ("qc_inspection", "Created"),
-        Some(_) => ("qc_inspection", "ReexamRequested"),
-    };
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        entity,
-        action,
-        None,
-        inspection_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    to_inspection_dto(&after)
-}
-
-pub(crate) async fn insert_request(
-    tx: &mut PgConnection,
-    project_id: i64,
-    drawing_no: &str,
-    joint_no: &str,
-    request: &CreateInspectionRequest,
-    actor_id: i64,
-    repair_id: Option<i64>,
-) -> ApiResult<i64> {
-    let row = crate::db::query(
-        "INSERT INTO qc_inspection (request_id, project_id, weld_map_drawing_no, joint_no,
-                method, request_date, request_no, inspector, coverage_percent, repair_id, notes,
-                created_by)
-         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12)
-         RETURNING id",
-    )
-    .bind(new_request_id())
-    .bind(project_id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .bind(method_label(request.method))
-    .bind(request.request_date)
-    .bind(clean(request.request_no.as_deref()))
-    .bind(clean(request.inspector.as_deref()))
-    .bind(request.coverage_percent.map(decimal_of))
-    .bind(repair_id)
-    .bind(clean(request.notes.as_deref()))
-    .bind(actor_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    Ok(row.get("id"))
-}
-
-/// Append the outcome of an open attempt (`quality.edit`, 201 on commit).
-/// Accept must carry its report number, standard and clause; every other
-/// verdict leaves the evidence open. The report number is unique per project
-/// — compared the way the 0020 index keys it, and enforced by the index for
-/// the race the pre-check cannot cover. Linking is the ONLY mutation: a
-/// NULL → fact-id transition inside this transaction, which the append-only
-/// triggers accept and nothing else does.
-pub async fn record_result(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &RecordInspectionResultRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<InspectionDto> {
-    gate_edit(user, map, project)?;
-    let input = InspectionResultInput {
-        inspection_id: Some(request.inspection_id),
-        inspection_date: Some(request.inspection_date),
-        report_no: request.report_no.clone(),
-        acceptance_standard: request.acceptance_standard.clone(),
-        acceptance_clause: request.acceptance_clause.clone(),
-        result: Some(result_label(request.result).to_string()),
-        inspector: request.inspector.clone(),
-        notes: request.notes.clone(),
-    };
-    let errors = InspectionLifecycleRules::validate_result(Some(&input));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    let inspection = lock_inspection(&mut *tx, project.id, request.inspection_id).await?;
-    if let Some(message) = InspectionLifecycleRules::can_record_result(
-        &input,
-        inspection.request_date,
-        inspection.result_inspection_id.is_some(),
-    )
-    .into_iter()
-    .next()
-    {
-        return Err(ApiError::rejected_by_rule(message));
-    }
-
-    // A re-exam closes a repair: the repair's own once-guard and chronology
-    // apply again here, because the request was opened before the result
-    // arrived and could name a repair that has since been closed elsewhere.
-    if let Some(repair_id) = inspection.repair_id {
-        let repair = lock_repair(&mut *tx, project.id, repair_id).await?;
-        if repair.reexam_inspection_id.is_some() {
-            return Err(ApiError::rejected_by_rule(
-                "This repair already has a re-exam result.",
-            ));
-        }
-        if let Some(message) =
-            InspectionLifecycleRules::can_record_reexam(request.inspection_date, repair.repair_date)
-                .into_iter()
-                .next()
-        {
-            return Err(ApiError::rejected_by_rule(message));
-        }
-        if !repair
-            .required_reexam_method
-            .eq_ignore_ascii_case(&inspection.method)
-        {
-            return Err(ApiError::rejected_by_rule(format!(
-                "The repair requires re-examination by {}.",
-                repair.required_reexam_method
-            )));
-        }
-    }
-
-    let report_no = InspectionLifecycleRules::normalize_report_no(request.report_no.as_deref())
-        .map(str::to_string);
-    if let Some(report_no) = report_no.as_deref() {
-        if let Some(owner) = find_report_owner(&mut *tx, project.id, report_no).await? {
-            return Err(ApiError::unique_violation(
-                Some("reportNo"),
-                format!("Report number '{report_no}' already belongs to inspection {owner}."),
-            ));
-        }
-    }
-
-    let result_row = crate::db::query(
-        "INSERT INTO qc_inspection_result (inspection_id, project_id, weld_map_drawing_no,
-                joint_no, inspection_date, report_no, acceptance_standard, acceptance_clause,
-                result, inspector, notes, reexamines_repair_id, created_by)
-         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-         RETURNING id",
-    )
-    .bind(inspection.id)
-    .bind(project.id)
-    .bind(&inspection.weld_map_drawing_no)
-    .bind(&inspection.joint_no)
-    .bind(request.inspection_date)
-    .bind(&report_no)
-    .bind(clean(request.acceptance_standard.as_deref()))
-    .bind(clean(request.acceptance_clause.as_deref()))
-    .bind(result_label(request.result))
-    .bind(clean(request.inspector.as_deref()))
-    .bind(clean(request.notes.as_deref()))
-    .bind(inspection.repair_id)
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| map_qc_write_error(error, report_no.as_deref()))?;
-    let result_id: i64 = result_row.get("id");
-
-    let linked = crate::db::query(
-        "UPDATE qc_inspection SET result_inspection_id = $1
-         WHERE id = $2 AND result_inspection_id IS NULL",
-    )
-    .bind(result_id)
-    .bind(inspection.id)
-    .execute(&mut *tx)
-    .await?;
-    if linked.rows_affected() != 1 {
-        return Err(ApiError::new_internal(
-            "The inspection result link could not be recorded.",
-        ));
-    }
-    if let Some(repair_id) = inspection.repair_id {
-        let linked = crate::db::query(
-            "UPDATE qc_repair SET reexam_inspection_id = $1
-             WHERE id = $2 AND reexam_inspection_id IS NULL",
-        )
-        .bind(inspection.id)
-        .bind(repair_id)
-        .execute(&mut *tx)
-        .await?;
-        if linked.rows_affected() != 1 {
-            return Err(ApiError::new_internal(
-                "The repair re-exam link could not be recorded.",
-            ));
-        }
-    }
-
-    let after = read_inspection(&mut *tx, project.id, inspection.id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_inspection_result",
-        "Created",
-        None,
-        inspection_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    to_inspection_dto(&after)
-}
-
-/// Record one NDT report for a joint in one call. The open attempt for that
-/// method is reused when it exists; otherwise a request is opened first. A
-/// report number already stored for the same joint/method is replayed so a
-/// retried save cannot create a second result; the same number on another
-/// joint/method is the normal 422 unique violation. Defects are appended to
-/// the result and deduplicated by their full shape, which makes the retry
-/// after a partial failure safe.
-pub async fn record_report(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &RecordInspectionReportRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<InspectionDto> {
-    gate_edit(user, map, project)?;
-    let drawing = request.weld_map_drawing_no.trim().to_string();
-    let joint = request.joint_no.trim().to_string();
-    if drawing.is_empty() {
-        return Err(ApiError::invalid(
-            "weldMapDrawingNo",
-            "Drawing is required.",
-        ));
-    }
-    if joint.is_empty() {
-        return Err(ApiError::invalid("jointNo", "Joint is required."));
-    }
-    if !matches!(
-        request.method,
-        InspectionMethod::UT
-            | InspectionMethod::PAUT
-            | InspectionMethod::RT
-            | InspectionMethod::MT
-            | InspectionMethod::PT
-            | InspectionMethod::MTAG
-    ) {
-        return Err(ApiError::invalid(
-            "method",
-            "NDT reports use UT, PAUT, RT, MT, PT or MTAG.",
-        ));
-    }
-    let input = InspectionResultInput {
-        inspection_id: None,
-        inspection_date: Some(request.inspection_date),
-        report_no: request.report_no.clone(),
-        acceptance_standard: request.acceptance_standard.clone(),
-        acceptance_clause: request.acceptance_clause.clone(),
-        result: Some(result_label(request.result).to_string()),
-        inspector: request.inspector.clone(),
-        notes: request.notes.clone(),
-    };
-    let errors = InspectionLifecycleRules::validate_result(Some(&input));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-    for defect in &request.defects {
-        let errors = InspectionLifecycleRules::validate_defect(Some(&InspectionDefectInput {
-            inspection_id: None,
-            defect_type: Some(defect.defect_type.clone()),
-            location: Some(defect.location.clone()),
-            size: defect.size.map(decimal_of),
-            length: defect.length.map(decimal_of),
-            unit: defect.unit.clone(),
-            notes: defect.notes.clone(),
-        }));
-        if !errors.is_empty() {
-            return Err(ApiError::validation(errors));
-        }
-    }
-
-    if let Some(report_no) =
-        InspectionLifecycleRules::normalize_report_no(request.report_no.as_deref())
-    {
-        if let Some(existing) = read_inspection_by_report(pool, project.id, report_no).await? {
-            if !existing.weld_map_drawing_no.eq_ignore_ascii_case(&drawing)
-                || !existing.joint_no.eq_ignore_ascii_case(&joint)
-                || !existing
-                    .method
-                    .eq_ignore_ascii_case(method_label(request.method))
-            {
-                return Err(ApiError::unique_violation(
-                    Some("reportNo"),
-                    format!(
-                        "Report number '{report_no}' already belongs to inspection {}.",
-                        existing.id
-                    ),
-                ));
-            }
-            append_report_defects(
-                pool,
-                project,
-                existing.id,
-                existing.result_inspection_id,
-                &request.defects,
-                user,
-                map,
-            )
-            .await?;
-            return to_inspection_dto(&existing);
-        }
-    }
-
-    let pending: Option<i64> = crate::db::query_scalar(
-        "SELECT id FROM qc_inspection
-         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext
-           AND joint_no = $3::citext AND method = $4
-           AND result_inspection_id IS NULL
-         ORDER BY id DESC LIMIT 1",
-    )
-    .bind(project.id)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(method_label(request.method))
-    .fetch_optional(pool)
-    .await?;
-    let inspection_id = match pending {
-        Some(id) => id,
-        None => {
-            let create = CreateInspectionRequest {
-                weld_map_drawing_no: drawing,
-                joint_no: joint,
-                method: request.method,
-                request_date: request.request_date.unwrap_or(request.inspection_date),
-                request_no: request.request_no.clone(),
-                inspector: request.inspector.clone(),
-                coverage_percent: request.coverage_percent,
-                reexam_repair_id: None,
-                notes: None,
-            };
-            create_request(pool, project, &create, user, map).await?.id
-        }
-    };
-
-    let result = record_result(
-        pool,
-        project,
-        &RecordInspectionResultRequest {
-            inspection_id,
-            inspection_date: request.inspection_date,
-            report_no: request.report_no.clone(),
-            acceptance_standard: request.acceptance_standard.clone(),
-            acceptance_clause: request.acceptance_clause.clone(),
-            result: request.result,
-            inspector: request.inspector.clone(),
-            notes: request.notes.clone(),
-        },
-        user,
-        map,
-    )
-    .await?;
-    append_report_defects(
-        pool,
-        project,
-        result.id,
-        result.result_inspection_id,
-        &request.defects,
-        user,
-        map,
-    )
-    .await?;
-    Ok(result)
-}
-
-async fn read_inspection_by_report(
-    pool: &PgPool,
-    project_id: i64,
-    report_no: &str,
-) -> ApiResult<Option<InspectionRow>> {
-    let id: Option<i64> = crate::db::query_scalar(
-        "SELECT i.id
-         FROM qc_inspection_result r
-         JOIN qc_inspection i ON i.id = r.inspection_id
-         WHERE r.project_id = $1
-           AND r.report_no IS NOT NULL AND btrim(r.report_no) <> ''
-           AND lower(btrim(r.report_no)) = lower(btrim($2::text))
-         ORDER BY r.id LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(report_no)
-    .fetch_optional(pool)
-    .await?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    let mut conn = pool.acquire().await?;
-    read_inspection(&mut conn, project_id, id).await.map(Some)
-}
-
-async fn append_report_defects(
-    pool: &PgPool,
-    project: &ProjectRef,
-    inspection_id: i64,
-    result_id: Option<i64>,
-    defects: &[NewInspectionDefect],
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<()> {
-    if defects.is_empty() {
-        return Ok(());
-    }
-    let Some(result_id) = result_id else {
-        return Err(ApiError::rejected_by_rule(
-            "The report has no result to attach defects to.",
-        ));
-    };
-    for defect in defects {
-        let exists: i64 = crate::db::query_scalar(
-            "SELECT count(*) FROM qc_inspection_defect
-             WHERE inspection_id = $1 AND defect_type = $2 AND location = $3
-               AND size IS NOT DISTINCT FROM $4
-               AND length IS NOT DISTINCT FROM $5
-               AND unit IS NOT DISTINCT FROM $6
-               AND notes IS NOT DISTINCT FROM $7",
-        )
-        .bind(result_id)
-        .bind(defect.defect_type.trim())
-        .bind(defect.location.trim())
-        .bind(defect.size.map(decimal_of))
-        .bind(defect.length.map(decimal_of))
-        .bind(clean(defect.unit.as_deref()))
-        .bind(clean(defect.notes.as_deref()))
-        .fetch_one(pool)
-        .await?;
-        if exists > 0 {
-            continue;
-        }
-        add_defect(
-            pool,
-            project,
-            &AddDefectRequest {
-                inspection_id,
-                defect_type: defect.defect_type.clone(),
-                location: defect.location.clone(),
-                size: defect.size,
-                length: defect.length,
-                unit: defect.unit.clone(),
-                notes: defect.notes.clone(),
-            },
-            user,
-            map,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// Defects of one attempt — empty for a request without a result yet
-/// (`quality.view`).
-pub async fn list_defects(
-    pool: &PgPool,
-    project: &ProjectRef,
-    inspection_id: i64,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<Vec<DefectDto>> {
-    gate_view(user, map, project)?;
-    let mut conn = pool.acquire().await?;
-    let inspection = read_inspection(&mut conn, project.id, inspection_id).await?;
-    let rows = crate::db::query(
-        "SELECT d.id, d.inspection_id, d.defect_type, d.location, d.size, d.length,
-                d.unit, d.notes, d.created_at, d.created_by, u.display_name AS created_by_name
-         FROM qc_inspection_defect d
-         LEFT JOIN app_user u ON u.id = d.created_by
-         WHERE d.project_id = $1 AND d.inspection_id = $2
-         ORDER BY d.id",
-    )
-    .bind(project.id)
-    // Defects hang off the RESULT fact, not the request: a pending attempt
-    // has none, and the count a client computes here matches the summary.
-    .bind(inspection.result_inspection_id.unwrap_or(0))
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| to_defect_dto(&map_defect(row)))
-        .collect())
-}
-
-/// Append one defect to a result-bearing attempt (`quality.edit`, 201 on
-/// commit). Several defects per result are normal; the natural key they ride
-/// on is inherited from the result row, which the 0015 guard re-checks.
-pub async fn add_defect(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &AddDefectRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<DefectDto> {
-    gate_edit(user, map, project)?;
-    let errors = InspectionLifecycleRules::validate_defect(Some(&InspectionDefectInput {
-        inspection_id: Some(request.inspection_id),
-        defect_type: Some(request.defect_type.clone()),
-        location: Some(request.location.clone()),
-        size: request.size.map(decimal_of),
-        length: request.length.map(decimal_of),
-        unit: request.unit.clone(),
-        notes: request.notes.clone(),
-    }));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    let inspection = lock_inspection(&mut *tx, project.id, request.inspection_id).await?;
-    let Some(result_id) = inspection.result_inspection_id else {
-        return Err(ApiError::rejected_by_rule(
-            "A defect can only be added to a result-bearing inspection.",
-        ));
-    };
-    let inserted = crate::db::query(
-        "INSERT INTO qc_inspection_defect (inspection_id, project_id, defect_type, location,
-                size, length, unit, notes, created_by)
-         SELECT $2, r.project_id, $3, $4, $5, $6, $7, $8, $9
-         FROM qc_inspection_result r WHERE r.id = $2
-         RETURNING id",
-    )
-    .bind(project.id)
-    .bind(result_id)
-    .bind(request.defect_type.trim())
-    .bind(request.location.trim())
-    .bind(request.size.map(decimal_of))
-    .bind(request.length.map(decimal_of))
-    .bind(clean(request.unit.as_deref()))
-    .bind(clean(request.notes.as_deref()))
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let id: i64 = inserted.get("id");
-
-    let after = crate::db::query(
-        "SELECT d.id, d.inspection_id, d.defect_type, d.location, d.size, d.length,
-                d.unit, d.notes, d.created_at, d.created_by, u.display_name AS created_by_name
-         FROM qc_inspection_defect d
-         LEFT JOIN app_user u ON u.id = d.created_by
-         WHERE d.id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let defect = map_defect(after);
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_inspection_defect",
-        "Created",
-        None,
-        serde_json::json!({
-            "id": defect.id,
-            "inspection_id": defect.inspection_id,
-            "project_id": project.id,
-            "defect_type": defect.defect_type,
-            "location": defect.location,
-            "size": defect.size.map(|value| value.to_string()),
-            "length": defect.length.map(|value| value.to_string()),
-            "unit": defect.unit,
-            "notes": defect.notes,
-            "created_by": defect.created_by,
-            "created_at": iso_utc(defect.created_at),
-        }),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(to_defect_dto(&defect))
-}
-
-/// Open a repair/rework action from unresolved evidence (`quality.edit`, 201
-/// on commit). The source must be a Reject/Repair/Rework result, the repair
-/// date may not precede the inspection, and the qualification gate is a WRITE
-/// gate: a repair is a real welding action, so work without a complete
-/// eligible certificate/WPS at the repair date is refused — missing data is
-/// `NotJudged`, never quietly allowed. The weld-map requirements at the
-/// repair date are frozen into the stored notes as a machine-read JSON line
-/// so later weld-map revisions cannot change what the gate judged.
-pub async fn create_repair(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &CreateRepairRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<RepairDto> {
-    gate_edit(user, map, project)?;
-    let errors = InspectionLifecycleRules::validate_repair(Some(&QcRepairInput {
-        inspection_id: Some(request.inspection_id),
-        repair_date: Some(request.repair_date),
-        welder_id: request.welder_id,
-        wps_revision_id: request.wps_revision_id,
-        certificate_id: request.certificate_id,
-        required_reexam_method: Some(method_label(request.required_reexam_method).to_string()),
-        notes: request.notes.clone(),
-    }));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    let inspection = lock_inspection(&mut *tx, project.id, request.inspection_id).await?;
-    let Some(result_id) = inspection.result_inspection_id else {
-        return Err(ApiError::rejected_by_rule(
-            "A repair can only be created from a recorded inspection result.",
-        ));
-    };
-    let Some(inspected) = inspection.inspection_date else {
-        return Err(ApiError::rejected_by_rule(
-            "The source inspection has no result date.",
-        ));
-    };
-    if let Some(message) = InspectionLifecycleRules::can_create_repair(
-        &QcRepairInput {
-            inspection_id: Some(request.inspection_id),
-            repair_date: Some(request.repair_date),
-            welder_id: request.welder_id,
-            wps_revision_id: request.wps_revision_id,
-            certificate_id: request.certificate_id,
-            required_reexam_method: Some(method_label(request.required_reexam_method).to_string()),
-            notes: request.notes.clone(),
-        },
-        &inspection.result,
-        inspected,
-    )
-    .into_iter()
-    .next()
-    {
-        return Err(ApiError::rejected_by_rule(message));
-    }
-
-    // Welder and certificate registers are organisation-owned, not
-    // project-owned: a valid id from another company is still invalid here.
-    if let Some(welder_id) = request.welder_id {
-        let belongs: bool = crate::db::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM welder WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL)",
-        )
-        .bind(welder_id)
-        .bind(project.org_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !belongs {
-            return Err(ApiError::invalid(
-                "welderId",
-                "Welder was not found in this project's organisation.",
-            ));
-        }
-        if let Some(certificate_id) = request.certificate_id {
-            let belongs: Option<i64> = crate::db::query_scalar(
-                "SELECT welder_id FROM certificate
-                 WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
-            )
-            .bind(certificate_id)
-            .bind(project.org_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if belongs != Some(welder_id) {
-                return Err(ApiError::invalid(
-                    "certificateId",
-                    "Certificate was not found for this welder in this project's organisation.",
-                ));
-            }
-        }
-    } else if request.certificate_id.is_some() {
-        return Err(ApiError::invalid(
-            "certificateId",
-            "Select a welder before selecting a certificate.",
-        ));
-    }
-    if let Some(wps_revision_id) = request.wps_revision_id {
-        let exists: bool = crate::db::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM wps_revision
-             WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL)",
-        )
-        .bind(wps_revision_id)
-        .bind(project.id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exists {
-            return Err(ApiError::invalid(
-                "wpsRevisionId",
-                "WPS revision was not found in this project.",
-            ));
-        }
-    }
-
-    // The qualification write gate. The job as the caller states it is
-    // completed from the weld-map requirements for the joint, then judged
-    // against the certificate/WPS the references name.
-    let requirements = joint_requirements(
-        &mut *tx,
-        project.id,
-        &inspection.weld_map_drawing_no,
-        &inspection.joint_no,
-    )
-    .await?;
-    let job = QualificationJobInput {
-        action_date: Some(request.repair_date),
-        process: clean(request.process.as_deref()).or(requirements.process.clone()),
-        position: clean(request.position.as_deref()).or(requirements.position.clone()),
-        base_material: clean(request.base_material.as_deref())
-            .or(requirements.base_material.clone()),
-        thickness: request.thickness.map(decimal_of).or(requirements.thickness),
-        outside_diameter: request
-            .outside_diameter
-            .map(decimal_of)
-            .or(requirements.outside_diameter),
-        backing: clean(request.backing.as_deref()).or(requirements.backing.clone()),
-    };
-    let qualification = qualification_for_references(
-        &mut *tx,
-        project.id,
-        request.welder_id.unwrap_or_default(),
-        request.wps_revision_id.unwrap_or_default(),
-        request.certificate_id.unwrap_or_default(),
-    )
-    .await?;
-    let gate = QualificationRangeRules::judgement(Some(&job), qualification.as_ref());
-    if gate.decision != QualificationDecision::Eligible {
-        return Err(ApiError::rejected_by_rule(format!(
-            "Qualification {}: {}",
-            decision_label(gate.decision),
-            gate.reasons.join(" ")
-        )));
-    }
-
-    // Freeze the requirements the gate judged against. The caller's own notes
-    // stay first, verbatim after trim; the JSON line rides after a newline.
-    let snapshot = requirement_snapshot(
-        job.process.as_deref(),
-        job.position.as_deref(),
-        job.base_material.as_deref(),
-        job.thickness,
-        job.outside_diameter,
-        job.backing.as_deref(),
-    );
-    let stored_notes = format!(
-        "{}\n{snapshot}",
-        request.notes.as_deref().map(str::trim).unwrap_or_default()
-    );
-
-    let inserted = crate::db::query(
-        "INSERT INTO qc_repair (inspection_id, project_id, weld_map_drawing_no, joint_no,
-                repair_date, welder_id, wps_revision_id, certificate_id,
-                required_reexam_method, notes, created_by)
-         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11)
-         RETURNING id",
-    )
-    .bind(result_id)
-    .bind(project.id)
-    .bind(&inspection.weld_map_drawing_no)
-    .bind(&inspection.joint_no)
-    .bind(request.repair_date)
-    .bind(request.welder_id)
-    .bind(request.wps_revision_id)
-    .bind(request.certificate_id)
-    .bind(method_label(request.required_reexam_method))
-    .bind(stored_notes)
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| map_qc_write_error(error, None))?;
-    let id: i64 = inserted.get("id");
-
-    let after = read_repair(&mut *tx, project.id, id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_repair",
-        "Created",
-        None,
-        repair_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    to_repair_dto(&after)
-}
-
-/// Append a hold on a joint or spool (`quality.edit`, 201 on commit). The
-/// database CHECKs enforce the target shape; the service also proves a Joint
-/// hold names a joint the weld map actually carries.
-pub async fn set_hold(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &SetHoldRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<HoldDto> {
-    gate_edit(user, map, project)?;
-    let drawing = clean(request.weld_map_drawing_no.as_deref());
-    let joint = clean(request.joint_no.as_deref());
-    let errors = InspectionLifecycleRules::validate_hold(
-        Some(&QcHoldInput {
-            target_type: Some(request.target_type.clone()),
-            spool_code: request.spool_code.clone(),
-            weld_map_drawing_no: drawing.clone(),
-            joint_no: joint.clone(),
-            hold_id: None,
-            reason: Some(request.reason.clone()),
-        }),
-        false,
-    );
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    if request.target_type == QcHoldTargets::JOINT {
-        require_joint(
-            &mut *tx,
-            project.id,
-            drawing.as_deref().unwrap_or_default(),
-            joint.as_deref().unwrap_or_default(),
-        )
-        .await?;
-    }
-    let inserted = crate::db::query(
-        "INSERT INTO qc_hold_event (project_id, target_type, spool_code, weld_map_drawing_no,
-                joint_no, hold_id, action, reason, actor_id)
-         VALUES ($1, $2, $3::citext, $4::citext, $5::citext, NULL, 'Set', $6, $7)
-         RETURNING id",
-    )
-    .bind(project.id)
-    .bind(&request.target_type)
-    .bind(clean(request.spool_code.as_deref()))
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(request.reason.trim())
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let id: i64 = inserted.get("id");
-    let after = read_hold(&mut *tx, project.id, id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_hold_event",
-        "HoldSet",
-        None,
-        hold_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(to_hold_dto(&after))
-}
-
-/// Release an open hold (`quality.approve`, 201 on commit). Maker-checker:
-/// the person who set a hold cannot release it, and only the hold's own Set
-/// event can be closed — once, guarded by the unique release index and the
-/// 0011 trigger both.
-pub async fn release_hold(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &ReleaseHoldRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<HoldDto> {
-    gate_approve(user, map, project)?;
-    let errors = InspectionLifecycleRules::validate_hold(
-        Some(&QcHoldInput {
-            target_type: None,
-            spool_code: None,
-            weld_map_drawing_no: None,
-            joint_no: None,
-            hold_id: Some(request.hold_id),
-            reason: request.reason.clone(),
-        }),
-        true,
-    );
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut tx = pool.begin().await?;
-    let held = lock_hold(&mut *tx, project.id, request.hold_id).await?;
-    if held.action != "Set" {
-        return Err(ApiError::rejected_by_rule(
-            "Only a Set hold can be released.",
-        ));
-    }
-    if held.actor_id == Some(user.id) {
-        return Err(ApiError::rejected_by_rule(
-            "The person who set a hold cannot release it.",
-        ));
-    }
-    let reason =
-        clean(request.reason.as_deref()).unwrap_or_else(|| format!("Released hold {}.", held.id));
-    let inserted = crate::db::query(
-        "INSERT INTO qc_hold_event (project_id, target_type, spool_code, weld_map_drawing_no,
-                joint_no, hold_id, action, reason, actor_id)
-         VALUES ($1, $2, NULL, NULL, NULL, $3, 'Release', $4, $5)
-         RETURNING id",
-    )
-    .bind(project.id)
-    .bind(&held.target_type)
-    .bind(held.id)
-    .bind(reason)
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| {
-        // A double release is a broken rule about an append-only history,
-        // not a duplicate key a caller can retry differently: 422
-        // rejected_by_rule, exactly the conversion .NET applies.
-        if let crate::db::Error::Database(ref database_error) = error {
-            if database_error.is_unique_violation()
-                && database_error.constraint() == Some("idx_qc_hold_one_release")
-            {
-                return ApiError::rejected_by_rule("This hold has already been released.");
-            }
-        }
-        ApiError::from(error)
-    })?;
-    let id: i64 = inserted.get("id");
-    let after = read_hold(&mut *tx, project.id, id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_hold_event",
-        "HoldReleased",
-        Some(hold_document(&held)),
-        hold_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(to_hold_dto(&after))
-}
-
-/// Hold/release events, newest first (`quality.view`).
-pub async fn list_holds(
-    pool: &PgPool,
-    project: &ProjectRef,
-    query: &HoldListQuery,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<QcPaged<HoldDto>> {
-    gate_view(user, map, project)?;
-    let (page, size) = page_window(query.page, query.page_size);
-    let drawing = clean(query.drawing_no.as_deref());
-    let joint = clean(query.joint_no.as_deref());
-    let spool = clean(query.spool_code.as_deref());
-
-    let total: i64 = crate::db::query_scalar(
-        "SELECT count(*) FROM qc_hold_event h
-         WHERE h.project_id = $1
-           AND ($2::citext IS NULL OR h.weld_map_drawing_no = $2::citext)
-           AND ($3::citext IS NULL OR h.joint_no = $3::citext)
-           AND ($4::citext IS NULL OR h.spool_code = $4::citext)",
-    )
-    .bind(project.id)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(&spool)
-    .fetch_one(pool)
-    .await?;
-
-    let rows = crate::db::query(&format!(
-        "SELECT {HOLD_SELECT}
-         WHERE h.project_id = $1
-           AND ($2::citext IS NULL OR h.weld_map_drawing_no = $2::citext)
-           AND ($3::citext IS NULL OR h.joint_no = $3::citext)
-           AND ($4::citext IS NULL OR h.spool_code = $4::citext)
-         ORDER BY h.id DESC LIMIT $5 OFFSET $6"
-    ))
-    .bind(project.id)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(&spool)
-    .bind(size as i64)
-    .bind(query.offset())
-    .fetch_all(pool)
-    .await?;
-    let items = rows
-        .into_iter()
-        .map(|row| to_hold_dto(&map_hold(row)))
-        .collect();
-    Ok(QcPaged::new(items, total, page, size))
-}
-
-/// The derived QC summary of one joint (`quality.view`): required-method
-/// completion, unresolved reject/repair, and the hold count across the joint
-/// and its spool. Derived EVERY time from the facts — nothing here stores a
-/// status.
-pub async fn joint_summary(
-    pool: &PgPool,
-    project: &ProjectRef,
-    drawing_no: &str,
-    joint_no: &str,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<JointQcSummaryDto> {
-    gate_view(user, map, project)?;
-    let drawing = drawing_no.trim();
-    let joint = joint_no.trim();
-    let mut tx = pool.begin().await?;
-    require_joint(&mut *tx, project.id, drawing, joint).await?;
-    let evidence = joint_evidence(&mut *tx, project.id, drawing, joint).await?;
-    tx.rollback().await.ok();
-    let summary = InspectionLifecycleRules::summarize(Some(&evidence));
-    summary_dto(drawing, joint, summary)
-}
-
-/// Read-only qualification assessment at an action date (`quality.view`).
-/// Missing data answers `NotJudged` — never `Eligible`; the gate's whole
-/// contract with engineering is that it cannot be talked into approving.
-pub async fn check_qualification(
-    pool: &PgPool,
-    project: &ProjectRef,
-    repair_id: i64,
-    request: &CheckQualificationRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<QualificationDto> {
-    gate_view(user, map, project)?;
-    let mut errors = BTreeMap::new();
-    if repair_id < 1 {
-        errors.insert("repairId".to_string(), "Repair is invalid.".to_string());
-    }
-    if request.action_date < NaiveDate::from_ymd_opt(2000, 1, 1).expect("calendar minimum")
-        || request.action_date > NaiveDate::from_ymd_opt(2100, 12, 31).expect("calendar maximum")
-    {
-        errors.insert(
-            "actionDate".to_string(),
-            "Action date is outside the supported range.".to_string(),
-        );
-    }
-    if let Some(value) = clean(request.process.as_deref())
-        .filter(|value| value.chars().count() > InspectionLifecycleRules::MAX_CODE_LENGTH)
-    {
-        errors.insert(
-            "process".to_string(),
-            format!(
-                "Process must be at most {} characters.",
-                InspectionLifecycleRules::MAX_CODE_LENGTH
-            ),
-        );
-        let _ = value;
-    }
-    if let Some(value) = clean(request.position.as_deref())
-        .filter(|value| value.chars().count() > InspectionLifecycleRules::MAX_CODE_LENGTH)
-    {
-        errors.insert(
-            "position".to_string(),
-            format!(
-                "Position must be at most {} characters.",
-                InspectionLifecycleRules::MAX_CODE_LENGTH
-            ),
-        );
-        let _ = value;
-    }
-    if let Some(value) = clean(request.backing.as_deref())
-        .filter(|value| value.chars().count() > InspectionLifecycleRules::MAX_CODE_LENGTH)
-    {
-        errors.insert(
-            "backing".to_string(),
-            format!(
-                "Backing must be at most {} characters.",
-                InspectionLifecycleRules::MAX_CODE_LENGTH
-            ),
-        );
-        let _ = value;
-    }
-    if let Some(value) = clean(request.base_material.as_deref())
-        .filter(|value| value.chars().count() > InspectionLifecycleRules::MAX_NAME_LENGTH)
-    {
-        errors.insert(
-            "baseMaterial".to_string(),
-            format!(
-                "Base material must be at most {} characters.",
-                InspectionLifecycleRules::MAX_NAME_LENGTH
-            ),
-        );
-        let _ = value;
-    }
-    for (value, field, label) in [
-        (request.thickness, "thickness", "Thickness"),
-        (
-            request.outside_diameter,
-            "outsideDiameter",
-            "Outside diameter",
-        ),
-    ] {
-        if let Some(value) = value {
-            if !(Decimal::ZERO..=InspectionLifecycleRules::MAX_MEASUREMENT)
-                .contains(&decimal_of(value))
-            {
-                errors.insert(
-                    field.to_string(),
-                    format!("{label} must be a non-negative supported number."),
-                );
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-
-    let mut conn = pool.acquire().await?;
-    let repair = repair_qualification(&mut conn, project.id, repair_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("The repair was not found in this project."))?;
-
-    let mut job = QualificationJobInput {
-        action_date: Some(request.action_date),
-        process: clean(request.process.as_deref()),
-        position: clean(request.position.as_deref()),
-        base_material: clean(request.base_material.as_deref()),
-        thickness: request.thickness.map(decimal_of),
-        outside_diameter: request.outside_diameter.map(decimal_of),
-        backing: clean(request.backing.as_deref()),
-    };
-    if request.use_joint_requirements {
-        let required = joint_requirements(
-            &mut conn,
-            project.id,
-            &repair.weld_map_drawing_no,
-            &repair.joint_no,
-        )
-        .await?;
-        // The caller's values win; the repair's frozen requirements fill the
-        // blanks; the qualification completes only what BOTH left open. The
-        // result must still MATCH the qualification — completion never hides
-        // a mismatch.
-        let stored = repair.job_requirements();
-        job = QualificationRangeRules::complete(
-            &QualificationJobInput {
-                action_date: job.action_date,
-                process: job.process.or(stored.process),
-                position: job.position.or(stored.position),
-                base_material: job.base_material.or(stored.base_material),
-                thickness: job.thickness.or(stored.thickness),
-                outside_diameter: job.outside_diameter.or(stored.outside_diameter),
-                backing: job.backing.or(stored.backing),
-            },
-            &QualificationRangeInput {
-                process: required.process.clone(),
-                position: required.position.clone(),
-                base_material: required.base_material.clone(),
-                thickness_range: required.thickness.map(|value| value.to_string()),
-                outside_diameter_range: required.outside_diameter.map(|value| value.to_string()),
-                backing: required.backing.clone(),
-                issued_date: None,
-                valid_until: None,
-                wps_status: None,
-            },
-        );
-    }
-    let gate = QualificationRangeRules::judgement(Some(&job), Some(&repair.to_range()));
-    Ok(QualificationDto {
-        repair_id: repair.repair_id,
-        action_date: request.action_date,
-        decision: decision_label(gate.decision).to_string(),
-        rule_version: QualificationRangeRules::RULE_VERSION.to_string(),
-        welder_id: repair.welder_id,
-        wps_revision_id: repair.wps_revision_id,
-        certificate_id: repair.certificate_id,
-        certificate_issued_date: repair.cert_issued,
-        certificate_valid_until: repair.cert_valid_until,
-        wps_status: repair.wps_status,
-        reasons: gate.reasons,
-    })
-}
-
-/// Prepare a joint/spool QC job for another approver (`quality.edit`, 201 on
-/// commit). No snapshot is written here — the snapshot is frozen at the
-/// DECISION, after the live evidence is re-checked under lock, so what was
-/// approved is what was true when it was approved.
-pub async fn prepare_job(
-    pool: &PgPool,
-    project: &ProjectRef,
-    request: &CreateJobApprovalRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<JobApprovalDto> {
-    gate_edit(user, map, project)?;
-    let input = JobApprovalInput {
-        target_type: Some(request.target_type.clone()),
-        spool_code: request.spool_code.clone(),
-        weld_map_drawing_no: request.weld_map_drawing_no.clone(),
-        joint_no: request.joint_no.clone(),
-        note: request.note.clone(),
-        prepared_by: Some(user.id),
-        approved_by: None,
-    };
-    let errors = JobApprovalRules::validate(Some(&input));
-    if !errors.is_empty() {
-        return Err(ApiError::validation(errors));
-    }
-    let drawing = clean(request.weld_map_drawing_no.as_deref());
-    let joint = clean(request.joint_no.as_deref());
-    let spool = clean(request.spool_code.as_deref());
-
-    let mut tx = pool.begin().await?;
-    let targets = approval_targets(
-        &mut *tx,
-        project.id,
-        &request.target_type,
-        spool.as_deref(),
-        drawing.as_deref(),
-        joint.as_deref(),
-    )
-    .await?;
-    if targets.is_empty() {
-        return Err(ApiError::not_found(
-            "The target contains no weld-map joints.",
-        ));
-    }
-    if !lock_joints_for_approval(&mut *tx, project.id, &targets).await? {
-        return Err(ApiError::rejected_by_rule(
-            "The QC job target changed before preparation.",
-        ));
-    }
-    let inserted = crate::db::query(
-        "INSERT INTO qc_job_approval (job_no, project_id, target_type, spool_code,
-                weld_map_drawing_no, joint_no, note, prepared_by)
-         VALUES ($1, $2, $3, $4::citext, $5::citext, $6::citext, $7, $8)
-         RETURNING id",
-    )
-    .bind(new_job_no())
-    .bind(project.id)
-    .bind(&request.target_type)
-    .bind(&spool)
-    .bind(&drawing)
-    .bind(&joint)
-    .bind(clean(request.note.as_deref()))
-    .bind(user.id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| {
-        if let crate::db::Error::Database(ref database_error) = error {
-            if database_error.is_unique_violation() {
-                return ApiError::unique_violation(
-                    Some("jobNo"),
-                    "A QC job with the same number already exists.",
-                );
-            }
-        }
-        ApiError::from(error)
-    })?;
-    let id: i64 = inserted.get("id");
-    let after = read_job(&mut *tx, project.id, id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_job_approval",
-        "Prepared",
-        None,
-        job_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(to_job_dto(&after))
-}
-
-/// Read a prepared/approved QC job with its snapshot (`quality.view`). A
-/// prepared job reads an empty snapshot — freezing happens at the decision.
-pub async fn get_job(
-    pool: &PgPool,
-    project: &ProjectRef,
-    id: i64,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<JobApprovalDto> {
-    gate_view(user, map, project)?;
-    let mut conn = pool.acquire().await?;
-    let job = read_job(&mut conn, project.id, id).await?;
-    Ok(to_job_dto(&job))
-}
-
 /// Decide a prepared QC job (`quality.approve`, 201 on commit). The ONLY
 /// transition any QC row has: `Prepared → Approved`, in one transaction that
 /// locks the job, locks the weld-map targets, re-reads the live evidence,
@@ -3589,378 +1527,6 @@ type QcDecisionRow = (
     i32,
     Vec<(String, bool, bool)>,
 );
-
-pub async fn decide_job(
-    pool: &PgPool,
-    project: &ProjectRef,
-    id: i64,
-    request: &ApproveJobRequest,
-    user: &CurrentUser,
-    map: &PermissionMap,
-) -> ApiResult<JobApprovalDto> {
-    gate_approve(user, map, project)?;
-    let Some(note) = clean(Some(request.note.as_str())) else {
-        return Err(ApiError::invalid("note", "A decision note is required."));
-    };
-
-    let mut tx = pool.begin().await?;
-    let job = crate::db::query(&format!(
-        "SELECT {JOB_SELECT} WHERE j.project_id = $1 AND j.id = $2 FOR UPDATE OF j"
-    ))
-    .bind(project.id)
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .map(map_job)
-    .ok_or_else(|| ApiError::not_found("The QC job approval was not found."))?;
-    if job.status != "Prepared" {
-        return Err(ApiError::rejected_by_rule(
-            "This QC job has already been decided.",
-        ));
-    }
-    if job.prepared_by == user.id {
-        return Err(ApiError::rejected_by_rule(
-            "The person who prepared the QC job cannot decide it.",
-        ));
-    }
-
-    let targets = approval_targets(
-        &mut *tx,
-        project.id,
-        &job.target_type,
-        job.spool_code.as_deref(),
-        job.weld_map_drawing_no.as_deref(),
-        job.joint_no.as_deref(),
-    )
-    .await?;
-    if !lock_joints_for_approval(&mut *tx, project.id, &targets).await? {
-        return Err(ApiError::rejected_by_rule(
-            "The QC job target contains no weld-map joints or changed before approval.",
-        ));
-    }
-
-    // The live evidence, re-read under the locks: one report per joint the
-    // target covers, each with its derived summary and qualification labels.
-    // One read for every joint the target covers. The per-joint loop that used
-    // to be here paid 2N queries for an N-joint spool inside the decision
-    // transaction; the target list is already known and travels as two arrays.
-    let evidence = evidence_rows_for_targets(&mut *tx, project.id, &targets).await?;
-
-    // Per-joint picture the .NET decision builds, in evidence order: the
-    // joint summary is shared by every row of the joint, and the methods
-    // list carries one line PER ROW (a joint with two RT attempts shows two
-    // lines). A target joint without evidence is absent — it simply cannot
-    // be approved, and the gate below says so.
-    let mut decisions: Vec<QcDecisionRow> = Vec::new();
-    for (row, summary, _) in &evidence {
-        let key = (row.weld_map_drawing_no.clone(), row.joint_no.clone());
-        let line = (
-            row.method.clone(),
-            summary.complete,
-            row.result == InspectionResults::PENDING,
-        );
-        if let Some(existing) = decisions
-            .iter_mut()
-            .find(|(entry, _, _, _, _, _)| *entry == key)
-        {
-            existing.5.push(line);
-        } else {
-            let spool = targets
-                .iter()
-                .find(|(drawing, joint, _)| {
-                    drawing.eq_ignore_ascii_case(&key.0) && joint.eq_ignore_ascii_case(&key.1)
-                })
-                .and_then(|(_, _, spool)| spool.clone());
-            decisions.push((
-                key,
-                spool,
-                summary.complete,
-                summary.has_unresolved_reject_or_repair,
-                summary.open_hold_count,
-                vec![line],
-            ));
-        }
-    }
-
-    let mut target_inputs = Vec::new();
-    for ((drawing, joint), spool, complete, has_unresolved, open_hold_count, methods) in &decisions
-    {
-        let methods: Vec<wms_core::quality::QcMethodSummary> = methods
-            .iter()
-            .map(
-                |(method, complete, pending)| wms_core::quality::QcMethodSummary {
-                    method: method.clone(),
-                    required: true,
-                    complete: *complete,
-                    pending: *pending,
-                },
-            )
-            .collect();
-        target_inputs.push(wms_core::quality::JobApprovalTargetInput {
-            weld_map_drawing_no: drawing.clone(),
-            joint_no: joint.clone(),
-            spool_code: spool.clone(),
-            summary: wms_core::quality::JointQcSummary {
-                complete: *complete,
-                has_unresolved_reject_or_repair: *has_unresolved,
-                has_hold: *open_hold_count > 0,
-                open_hold_count: *open_hold_count,
-                methods,
-            },
-        });
-    }
-
-    let decision_input = JobApprovalInput {
-        target_type: Some(job.target_type.clone()),
-        spool_code: job.spool_code.clone(),
-        weld_map_drawing_no: job.weld_map_drawing_no.clone(),
-        joint_no: job.joint_no.clone(),
-        note: job.note.clone(),
-        prepared_by: Some(job.prepared_by),
-        approved_by: Some(user.id),
-    };
-    let validation_errors: Vec<String> = JobApprovalRules::validate(Some(&decision_input))
-        .into_values()
-        .collect();
-    let decision =
-        JobApprovalRules::decide(&decision_input, &target_inputs, Some(&validation_errors));
-    if !decision.can_approve {
-        return Err(ApiError::rejected_by_rule(decision.blockers.join(" ")));
-    }
-    if decision.snapshot.is_empty() || evidence.is_empty() {
-        return Err(ApiError::rejected_by_rule(
-            "The target has no QC evidence to approve.",
-        ));
-    }
-
-    // Freeze the snapshot: joints with embedded evidence, camelCase keys,
-    // nulls omitted — the shape `snapshot_of_job` reads back and the shape
-    // the reports render from, forever, exactly as it stood here.
-    let mut snapshot_value = Vec::with_capacity(decisions.len());
-    for ((drawing, joint), spool, complete, has_unresolved, open_hold_count, methods) in &decisions
-    {
-        let evidence_json: Vec<serde_json::Value> = evidence
-            .iter()
-            .filter(|(row, _, _)| {
-                row.weld_map_drawing_no.eq_ignore_ascii_case(drawing)
-                    && row.joint_no.eq_ignore_ascii_case(joint)
-            })
-            .map(|(row, _, decision)| evidence_json(row, decision))
-            .collect();
-        let mut object = serde_json::Map::new();
-        object.insert(
-            "weldMapDrawingNo".into(),
-            serde_json::Value::String(drawing.clone()),
-        );
-        object.insert("jointNo".into(), serde_json::Value::String(joint.clone()));
-        if let Some(spool) = spool {
-            object.insert("spoolCode".into(), serde_json::Value::String(spool.clone()));
-        }
-        object.insert("complete".into(), serde_json::Value::Bool(*complete));
-        object.insert(
-            "hasUnresolvedRejectOrRepair".into(),
-            serde_json::Value::Bool(*has_unresolved),
-        );
-        object.insert(
-            "openHoldCount".into(),
-            serde_json::Value::Number((*open_hold_count).into()),
-        );
-        object.insert(
-            "methods".into(),
-            serde_json::Value::Array(
-                methods
-                    .iter()
-                    .map(|(method, complete, pending)| {
-                        serde_json::json!({
-                            "method": method,
-                            "required": true,
-                            "complete": complete,
-                            "pending": pending,
-                        })
-                    })
-                    .collect(),
-            ),
-        );
-        object.insert("evidence".into(), serde_json::Value::Array(evidence_json));
-        snapshot_value.push(serde_json::Value::Object(object));
-    }
-
-    let affected = crate::db::query(
-        "UPDATE qc_job_approval SET status = 'Approved', decision_note = $1,
-                approved_by = $2, approved_at = now(), rule_version = $3,
-                snapshot_json = $4::jsonb
-         WHERE project_id = $5 AND id = $6 AND status = 'Prepared'",
-    )
-    .bind(&note)
-    .bind(user.id)
-    .bind(JobApprovalRules::RULE_VERSION)
-    .bind(serde_json::Value::Array(snapshot_value))
-    .bind(project.id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    if affected.rows_affected() != 1 {
-        return Err(ApiError::rejected_by_rule(
-            "This QC job has already been decided.",
-        ));
-    }
-    let after = read_job(&mut *tx, project.id, id).await?;
-    let operation_id = crate::materials::new_operation_id();
-    audit(
-        &mut tx,
-        project.org_id,
-        user.id,
-        &operation_id,
-        "qc_job_approval",
-        "Approved",
-        Some(job_document(&job)),
-        job_document(&after),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(to_job_dto(&after))
-}
-
-/// One frozen evidence row, in the camelCase snapshot shape with nulls
-/// omitted — the same field set `JsonIgnoreCondition.WhenWritingNull` wrote
-/// on the .NET side, so the two servers' snapshots decode identically.
-fn evidence_json(row: &EvidenceRow, decision: &str) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
-    let mut insert = |key: &str, value: serde_json::Value| {
-        if !value.is_null() {
-            object.insert(key.to_string(), value);
-        }
-    };
-    insert(
-        "requestId",
-        serde_json::Value::String(row.request_id.clone()),
-    );
-    // The snapshot reader groups evidence by joint. Without these two keys the
-    // frozen rows are filtered out on read and a valid job appears to have no
-    // evidence at all.
-    insert(
-        "weldMapDrawingNo",
-        serde_json::Value::String(row.weld_map_drawing_no.clone()),
-    );
-    insert("jointNo", serde_json::Value::String(row.joint_no.clone()));
-    insert("method", serde_json::Value::String(row.method.clone()));
-    insert(
-        "requestDate",
-        serde_json::Value::String(row.request_date.to_string()),
-    );
-    insert("result", serde_json::Value::String(row.result.clone()));
-    insert(
-        "requestNo",
-        row.request_no
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "coveragePercent",
-        row.coverage_percent
-            .map(json_number)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "inspectionDate",
-        row.inspection_date
-            .map(|value| serde_json::Value::String(value.to_string()))
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "reportNo",
-        row.report_no
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "acceptanceStandard",
-        row.acceptance_standard
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "acceptanceClause",
-        row.acceptance_clause
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "inspector",
-        row.inspector
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "defectCount",
-        serde_json::Value::Number(row.defect_count.into()),
-    );
-    insert(
-        "totalDefectLength",
-        row.total_defect_length
-            .map(json_number)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "defectUnit",
-        row.defect_unit
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "qualificationDecision",
-        serde_json::Value::String(decision.to_string()),
-    );
-    insert(
-        "qualificationRuleVersion",
-        serde_json::Value::String(QualificationRangeRules::RULE_VERSION.to_string()),
-    );
-    insert(
-        "repairId",
-        row.repair_id
-            .map(serde_json::Value::from)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "welderId",
-        row.welder_id
-            .map(serde_json::Value::from)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "welderName",
-        row.welder_name
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "wpsRevisionId",
-        row.wps_revision_id
-            .map(serde_json::Value::from)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "wpsNo",
-        row.wps_no
-            .clone()
-            .map(serde_json::Value::String)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    insert(
-        "certificateId",
-        row.certificate_id
-            .map(serde_json::Value::from)
-            .unwrap_or(serde_json::Value::Null),
-    );
-    serde_json::Value::Object(object)
-}
 
 // ---------------------------------------------------- file-shaped operations
 
@@ -4102,64 +1668,68 @@ pub async fn export_register(
         sheet_name: wms_core::imports::qc_import::SHEET.to_string(),
         rows,
     };
-    let content = if template {
-        let inspections_style = wms_file::GridStyle {
-            typed: [
-                (3, wms_file::CellKind::Date),
-                (6, wms_file::CellKind::Decimal),
-                (7, wms_file::CellKind::Date),
-            ]
-            .into_iter()
-            .collect(),
-            freeze_header: true,
-            autofit: Some((12.0, 50.0)),
-        };
-        let defect_columns = wms_core::imports::qc_import::DEFECT_COLUMNS;
-        let defect_grid = wms_core::imports::Grid {
-            sheet_name: wms_core::imports::qc_import::DEFECT_SHEET.to_string(),
-            rows: vec![
-                wms_core::imports::GridRow {
-                    source_row: 1,
-                    cells: defect_columns
-                        .iter()
-                        .map(|(_, header)| Some((*header).to_string()))
-                        .collect(),
-                },
-                wms_core::imports::GridRow {
-                    source_row: 2,
-                    cells: vec![
-                        Some("WM-EXAMPLE".into()),
-                        Some("J-1".into()),
-                        Some("RT-EXAMPLE".into()),
-                        Some("Crack".into()),
-                        Some("Root".into()),
-                        Some("1".into()),
-                        Some("12.5".into()),
-                        Some("mm".into()),
-                        Some("Example only".into()),
-                    ],
-                },
-            ],
-        };
-        let defect_style = wms_file::GridStyle {
-            typed: [
-                (5, wms_file::CellKind::Integer),
-                (6, wms_file::CellKind::Decimal),
-            ]
-            .into_iter()
-            .collect(),
-            freeze_header: false,
-            autofit: Some((12.0, 50.0)),
-        };
-        wms_file::write_grids_styled(&[
-            (&grid.sheet_name, &grid, &inspections_style),
-            (&defect_grid.sheet_name, &defect_grid, &defect_style),
-        ])
-        .map_err(|error| ApiError::new_internal(error.to_string()))?
-    } else {
-        wms_file::write_grid(&grid.sheet_name, &grid)
-            .map_err(|error| ApiError::new_internal(error.to_string()))?
-    };
+    let content = tokio::task::spawn_blocking(move || -> ApiResult<Vec<u8>> {
+        if template {
+            let inspections_style = wms_file::GridStyle {
+                typed: [
+                    (3, wms_file::CellKind::Date),
+                    (6, wms_file::CellKind::Decimal),
+                    (7, wms_file::CellKind::Date),
+                ]
+                .into_iter()
+                .collect(),
+                freeze_header: true,
+                autofit: Some((12.0, 50.0)),
+            };
+            let defect_columns = wms_core::imports::qc_import::DEFECT_COLUMNS;
+            let defect_grid = wms_core::imports::Grid {
+                sheet_name: wms_core::imports::qc_import::DEFECT_SHEET.to_string(),
+                rows: vec![
+                    wms_core::imports::GridRow {
+                        source_row: 1,
+                        cells: defect_columns
+                            .iter()
+                            .map(|(_, header)| Some((*header).to_string()))
+                            .collect(),
+                    },
+                    wms_core::imports::GridRow {
+                        source_row: 2,
+                        cells: vec![
+                            Some("WM-EXAMPLE".into()),
+                            Some("J-1".into()),
+                            Some("RT-EXAMPLE".into()),
+                            Some("Crack".into()),
+                            Some("Root".into()),
+                            Some("1".into()),
+                            Some("12.5".into()),
+                            Some("mm".into()),
+                            Some("Example only".into()),
+                        ],
+                    },
+                ],
+            };
+            let defect_style = wms_file::GridStyle {
+                typed: [
+                    (5, wms_file::CellKind::Integer),
+                    (6, wms_file::CellKind::Decimal),
+                ]
+                .into_iter()
+                .collect(),
+                freeze_header: false,
+                autofit: Some((12.0, 50.0)),
+            };
+            wms_file::write_grids_styled(&[
+                (&grid.sheet_name, &grid, &inspections_style),
+                (&defect_grid.sheet_name, &defect_grid, &defect_style),
+            ])
+            .map_err(|error| ApiError::new_internal(error.to_string()))
+        } else {
+            wms_file::write_grid(&grid.sheet_name, &grid)
+                .map_err(|error| ApiError::new_internal(error.to_string()))
+        }
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))??;
     let file_name = if template {
         "qc-inspections-template.xlsx".to_string()
     } else {
@@ -4168,62 +1738,78 @@ pub async fn export_register(
     Ok(QcFileExport::register(content, file_name))
 }
 
+/// The filters of the QC register report, grouped so the handler signature
+/// stays readable as the report grows.
+pub struct QcReportQuery<'a> {
+    pub format: Option<&'a str>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub drawing_no: Option<&'a str>,
+    pub joint_no: Option<&'a str>,
+    pub method: Option<&'a str>,
+    pub result: Option<&'a str>,
+}
+
 /// The separate Vietnamese QC register report as xlsx/pdf/docx
 /// (`quality.view`), every filtered row, logged to `export_log` when the
 /// capability is enabled. The format argument is validated exactly like .NET
 /// before anything else, so a caller on the wrong format learns that first.
-#[allow(clippy::too_many_arguments)]
 pub async fn export_report(
     pool: &PgPool,
     project: &ProjectRef,
-    format: Option<&str>,
-    from: Option<NaiveDate>,
-    to: Option<NaiveDate>,
-    drawing_no: Option<&str>,
-    joint_no: Option<&str>,
-    method: Option<&str>,
-    result: Option<&str>,
+    query: QcReportQuery<'_>,
     user: &CurrentUser,
     map: &PermissionMap,
 ) -> ApiResult<QcFileExport> {
+    let QcReportQuery {
+        format,
+        from,
+        to,
+        drawing_no,
+        joint_no,
+        method,
+        result,
+    } = query;
     gate_view(user, map, project)?;
     let format = file_format_error(format)?;
-    if let (Some(from), Some(to)) = (from, to) {
-        if from > to {
-            return Err(ApiError::invalid(
-                "toDate",
-                "toDate cannot precede fromDate.",
-            ));
-        }
+    if let (Some(from), Some(to)) = (from, to)
+        && from > to
+    {
+        return Err(ApiError::invalid(
+            "toDate",
+            "toDate cannot precede fromDate.",
+        ));
     }
     let method = clean(method);
-    if let Some(method) = &method {
-        if method_of_db(method).is_none() {
-            return Err(ApiError::invalid(
-                "method",
-                "Method must be FitUp, VT, RT, UT, MT, PT, PMI, PWHT, PAUT or MTAG.",
-            ));
-        }
+    if let Some(method) = &method
+        && method_of_db(method).is_none()
+    {
+        return Err(ApiError::invalid(
+            "method",
+            "Method must be FitUp, VT, RT, UT, MT, PT, PMI, PWHT, PAUT or MTAG.",
+        ));
     }
     let result = clean(result);
-    if let Some(result) = &result {
-        if result_of_db(result).is_none() {
-            return Err(ApiError::invalid(
-                "result",
-                "Result must be Pending, Accept, Reject, Repair or Rework.",
-            ));
-        }
+    if let Some(result) = &result
+        && result_of_db(result).is_none()
+    {
+        return Err(ApiError::invalid(
+            "result",
+            "Result must be Pending, Accept, Reject, Repair or Rework.",
+        ));
     }
     let mut connection = pool.acquire().await?;
     let evidence = evidence_rows(
         &mut connection,
         project.id,
-        from,
-        to,
-        drawing_no,
-        joint_no,
-        method.as_deref(),
-        result.as_deref(),
+        EvidenceQuery {
+            from,
+            to,
+            drawing_no,
+            joint_no,
+            method: method.as_deref(),
+            result: result.as_deref(),
+        },
     )
     .await?;
     let rows = evidence
@@ -4254,7 +1840,7 @@ pub async fn export_report(
     };
     let stem = report.file_stem();
     let model = crate::reports::qc_model(report);
-    crate::reports::render(format, &stem, model)
+    crate::reports::render_blocking(format, stem, model).await
 }
 
 /// Render an APPROVED job from its immutable snapshot, never from live
@@ -4316,7 +1902,7 @@ pub async fn export_job_report(
     };
     let stem = report.file_stem();
     let model = crate::reports::qc_model(report);
-    let mut export = crate::reports::render(format, &stem, model)?;
+    let mut export = crate::reports::render_blocking(format, stem, model).await?;
     // QcControlService logs the job number as the export template while the
     // discipline stays the report family ("QC"). Swapping them breaks audit
     // parity even though the downloaded bytes are identical.
@@ -4365,16 +1951,18 @@ pub(crate) async fn audit_shared(
     )?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        Some(operation_id),
-        entity,
-        documents.entity_id.as_deref(),
-        action,
-        None,
-        None,
-        documents.diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: Some(operation_id),
+            entity,
+            entity_id: documents.entity_id.as_deref(),
+            action,
+            before: None,
+            after: None,
+            diff: documents.diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }
@@ -4898,12 +2486,14 @@ async fn record_export(
     let mut tx = pool.begin().await?;
     crate::export_log::record(
         &mut tx,
-        project.id,
-        &export.revision,
-        &export.discipline,
-        &export.file_name,
-        export.row_count,
-        export.template.as_deref(),
+        crate::export_log::ExportRecord {
+            project_id: project.id,
+            revision: &export.revision,
+            discipline: &export.discipline,
+            file_name: &export.file_name,
+            row_count: export.row_count,
+            template: export.template.as_deref(),
+        },
         user,
     )
     .await?;
@@ -4983,13 +2573,15 @@ pub async fn export_qc_report(
     let export = export_report(
         &state.pool,
         &project,
-        query.format.as_deref(),
-        query.from_date,
-        query.to_date,
-        query.drawing_no.as_deref(),
-        query.joint_no.as_deref(),
-        query.method.as_deref(),
-        query.result.as_deref(),
+        QcReportQuery {
+            format: query.format.as_deref(),
+            from: query.from_date,
+            to: query.to_date,
+            drawing_no: query.drawing_no.as_deref(),
+            joint_no: query.joint_no.as_deref(),
+            method: query.method.as_deref(),
+            result: query.result.as_deref(),
+        },
         &user,
         &map,
     )

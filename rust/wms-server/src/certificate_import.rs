@@ -40,16 +40,18 @@ async fn audit_import(
     )?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        "certificate",
-        Some(entity_id),
-        action,
-        None,
-        None,
-        documents.diff,
-        Some(user_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity: "certificate",
+            entity_id: Some(entity_id),
+            action,
+            before: None,
+            after: None,
+            diff: documents.diff,
+            actor_id: Some(user_id),
+        },
     )
     .await
 }

@@ -37,23 +37,33 @@ fn headers(names: &[&str]) -> Vec<Option<String>> {
     names.iter().map(|name| Some((*name).to_string())).collect()
 }
 
-fn bytes(sheet: &str, data: Vec<Vec<Option<String>>>) -> ApiResult<Vec<u8>> {
-    wms_file::write_grid(sheet, &grid(sheet, data))
-        .map_err(|error| ApiError::new_internal(error.to_string()))
+async fn bytes(sheet: &str, data: Vec<Vec<Option<String>>>) -> ApiResult<Vec<u8>> {
+    let sheet = sheet.to_string();
+    tokio::task::spawn_blocking(move || {
+        wms_file::write_grid(&sheet, &grid(&sheet, data))
+            .map_err(|error| ApiError::new_internal(error.to_string()))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))?
 }
 
-fn styled_bytes(
+async fn styled_bytes(
     sheet: &str,
     data: Vec<Vec<Option<String>>>,
     typed: &[(usize, wms_file::CellKind)],
 ) -> ApiResult<Vec<u8>> {
+    let sheet = sheet.to_string();
     let style = wms_file::GridStyle {
         typed: typed.iter().cloned().collect(),
         freeze_header: true,
         autofit: Some((10.0, 40.0)),
     };
-    wms_file::write_grid_styled(sheet, &grid(sheet, data), &style)
-        .map_err(|error| ApiError::new_internal(error.to_string()))
+    tokio::task::spawn_blocking(move || {
+        wms_file::write_grid_styled(&sheet, &grid(&sheet, data), &style)
+            .map_err(|error| ApiError::new_internal(error.to_string()))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))?
 }
 
 pub async fn export_materials(
@@ -88,7 +98,8 @@ pub async fn export_materials(
                 (6, wms_file::CellKind::Decimal),
                 (8, wms_file::CellKind::Date),
             ],
-        );
+        )
+        .await;
     }
     let rows = crate::db::query(
         "SELECT heat_no, mtc_no, description, grade, spec, size, qty, unit,
@@ -114,7 +125,7 @@ pub async fn export_materials(
             text(&row, "location"),
         ]);
     }
-    bytes("Materials", data)
+    bytes("Materials", data).await
 }
 
 pub async fn export_drawings(
@@ -156,7 +167,8 @@ pub async fn export_drawings(
             "Drawings",
             data,
             &[(5, wms_file::CellKind::Date), (6, wms_file::CellKind::Date)],
-        );
+        )
+        .await;
     }
     let rows = crate::db::query(
         "SELECT number, revision, title, discipline, status,
@@ -180,7 +192,7 @@ pub async fn export_drawings(
             text(&row, "notes"),
         ]);
     }
-    bytes("Drawings", data)
+    bytes("Drawings", data).await
 }
 
 pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> ApiResult<Vec<u8>> {
@@ -212,7 +224,8 @@ pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> 
             "Certificates",
             data,
             &[(6, wms_file::CellKind::Date), (7, wms_file::CellKind::Date)],
-        );
+        )
+        .await;
     }
     let rows = crate::db::query(
         "SELECT w.name AS welder, c.code, c.discipline, c.process, c.\"position\", c.origin,
@@ -251,7 +264,7 @@ pub async fn export_certificates(pool: &PgPool, org_id: i64, template: bool) -> 
     for row in rows {
         data.push(fields.iter().map(|field| text(&row, field)).collect());
     }
-    bytes("Certificates", data)
+    bytes("Certificates", data).await
 }
 
 /// The welder roster as ExcelWriter.WriteRoster writes it.
@@ -274,18 +287,30 @@ pub const ROSTER_HEADERS: [&str; 9] = [
 
 /// One roster row in the exact column order of ROSTER_HEADERS. Kept pure so a
 /// parity test can assert the wire shape without a database.
-#[allow(clippy::too_many_arguments)]
-pub fn roster_cells(
-    name: &str,
-    id_number: Option<&str>,
-    dob: Option<NaiveDate>,
-    phone: Option<&str>,
-    status: &str,
-    notes: Option<&str>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    version: i32,
-) -> Vec<Option<String>> {
+pub struct RosterRow<'a> {
+    pub name: &'a str,
+    pub id_number: Option<&'a str>,
+    pub dob: Option<NaiveDate>,
+    pub phone: Option<&'a str>,
+    pub status: &'a str,
+    pub notes: Option<&'a str>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub version: i32,
+}
+
+pub fn roster_cells(row: RosterRow<'_>) -> Vec<Option<String>> {
+    let RosterRow {
+        name,
+        id_number,
+        dob,
+        phone,
+        status,
+        notes,
+        created_at,
+        updated_at,
+        version,
+    } = row;
     vec![
         Some(name.to_string()),
         cell(id_number.map(str::to_string)),
@@ -312,19 +337,19 @@ pub async fn export_welders(pool: &PgPool, org_id: i64) -> ApiResult<Vec<u8>> {
     .fetch_all(pool)
     .await?;
     for row in rows {
-        data.push(roster_cells(
-            &row.get::<String, _>("name"),
-            row.get("id_number"),
-            row.get("dob"),
-            row.get("phone"),
-            &row.get::<String, _>("status"),
-            row.get("notes"),
-            row.get("created_at"),
-            row.get("updated_at"),
-            row.get("version"),
-        ));
+        data.push(roster_cells(RosterRow {
+            name: &row.get::<String, _>("name"),
+            id_number: row.get("id_number"),
+            dob: row.get("dob"),
+            phone: row.get("phone"),
+            status: &row.get::<String, _>("status"),
+            notes: row.get("notes"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+            version: row.get("version"),
+        }));
     }
-    bytes("Welders", data)
+    bytes("Welders", data).await
 }
 
 /// A `Content-Disposition` safe for any download name.
@@ -420,17 +445,17 @@ mod roster_tests {
 
     #[test]
     fn an_unknown_date_of_birth_is_an_empty_cell_not_a_blank_value() {
-        let cells = roster_cells(
-            "NGUYEN VAN A",
-            Some("123456789012"),
-            None,
-            None,
-            "Active",
-            None,
-            stamp(),
-            stamp(),
-            7,
-        );
+        let cells = roster_cells(RosterRow {
+            name: "NGUYEN VAN A",
+            id_number: Some("123456789012"),
+            dob: None,
+            phone: None,
+            status: "Active",
+            notes: None,
+            created_at: stamp(),
+            updated_at: stamp(),
+            version: 7,
+        });
         assert_eq!(cells.len(), 9);
         assert_eq!(cells[0].as_deref(), Some("NGUYEN VAN A"));
         assert_eq!(cells[2], None, "no dob means no value at all");
@@ -439,21 +464,21 @@ mod roster_tests {
         assert_eq!(cells[8].as_deref(), Some("7"));
     }
 
-    #[test]
-    fn the_xlsx_round_trip_carries_the_same_nine_column_grid() {
+    #[tokio::test]
+    async fn the_xlsx_round_trip_carries_the_same_nine_column_grid() {
         let mut data = vec![headers(&ROSTER_HEADERS)];
-        data.push(roster_cells(
-            "TRAN VAN B",
-            Some("012345678901"),
-            NaiveDate::from_ymd_opt(1990, 2, 3),
-            Some("09x"),
-            "Active",
-            Some("note"),
-            stamp(),
-            stamp(),
-            2,
-        ));
-        let bytes = bytes("Welders", data.clone()).unwrap();
+        data.push(roster_cells(RosterRow {
+            name: "TRAN VAN B",
+            id_number: Some("012345678901"),
+            dob: NaiveDate::from_ymd_opt(1990, 2, 3),
+            phone: Some("09x"),
+            status: "Active",
+            notes: Some("note"),
+            created_at: stamp(),
+            updated_at: stamp(),
+            version: 2,
+        }));
+        let bytes = bytes("Welders", data.clone()).await.unwrap();
         let parsed = wms_file::read_sheet(&bytes, None).unwrap();
         assert_eq!(parsed.sheet_name, "Welders");
         assert_eq!(parsed.rows.len(), 2);

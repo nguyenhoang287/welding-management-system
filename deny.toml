@@ -1,0 +1,71 @@
+# Dependency policy for the Rust workspace.
+#
+# CI runs this on a Linux runner because the Windows job already spends its time
+# on the real database and the three binaries. The target list still names the
+# Windows triple: that is the deployment this repository ships, and checking a
+# different target would miss the crates that only appear there.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+# Keep the defaults: vulnerabilities are errors, unmaintained/unsound crates in
+# the workspace are reported. A new advisory is exactly what this gate exists for.
+yanked = "deny"
+# docx-rs 0.4.22 pins zip ^8.6.0 and has no newer release. WMS only WRITES docx
+# (zip's writer path); it never feeds an untrusted archive to ZipStreamReader or
+# ZipArchive::extract, and the legacy-zip feature is not enabled. The dev-only
+# zip dependency was moved to 9.x so these ignores cover only docx-rs.
+ignore = [
+    # Every remaining zip advisory is on the 8.6.0 copy that docx-rs pins. The
+    # WMS document path only WRITES docx; it never calls extract(), never enables
+    # the legacy-zip feature and never opens an untrusted archive.
+    { id = "RUSTSEC-2026-0367", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never extracts archives" },
+    { id = "RUSTSEC-2026-0368", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never extracts archives" },
+    { id = "RUSTSEC-2026-0369", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never extracts archives" },
+    { id = "RUSTSEC-2026-0429", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never extracts archives" },
+    { id = "RUSTSEC-2026-0545", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never reads AES entries" },
+    { id = "RUSTSEC-2026-0546", reason = "docx-rs 0.4.22 pins zip 8.x; WMS writes docx, never extracts archives" },
+    { id = "RUSTSEC-2026-0547", reason = "docx-rs 0.4.22 pins zip 8.x; legacy-zip feature is off" },
+    { id = "RUSTSEC-2026-0548", reason = "docx-rs 0.4.22 pins zip 8.x; WMS never uses ZipStreamReader" },
+    # chrono is a hard dependency of sqlx's chrono feature and of the domain
+    # date type. Replacing it is a separate migration; track the advisory rather
+    # than hide it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is a hard sqlx/domain dependency; replacement tracked separately" },
+]
+
+[bans]
+# Multiple versions are common in a Dioxus/WebView tree; report them without
+# turning every dependency refresh into a red build.
+multiple-versions = "warn"
+wildcards = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[licenses]
+# These are workspace members, not published crates; the root workspace license
+# is "UNLICENSED" by design. Third-party licenses still have to match the allow
+# list below.
+private = { ignore = true }
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]

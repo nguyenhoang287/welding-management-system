@@ -1279,10 +1279,10 @@ impl WeldMapFilterDraft {
         let result = (|| {
             let minimum = parse_number_bound(&self.minimum)?;
             let maximum = parse_number_bound(&self.maximum)?;
-            if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
-                if minimum > maximum {
-                    return Err("Minimum must be less than or equal to maximum.".to_string());
-                }
+            if let (Some(minimum), Some(maximum)) = (minimum, maximum)
+                && minimum > maximum
+            {
+                return Err("Minimum must be less than or equal to maximum.".to_string());
             }
             Ok(ColumnFilter {
                 values: self.values.clone(),

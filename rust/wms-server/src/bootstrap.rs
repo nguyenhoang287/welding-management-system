@@ -118,22 +118,24 @@ pub async fn run(
     // records who was created, which is what a reviewer needs.
     crate::audit::record(
         &mut tx,
-        org_id,
-        None,
-        None,
-        "app_user",
-        Some(&user_id.to_string()),
-        "create",
-        None,
-        Some(serde_json::json!({
-            "orgId": org_id,
-            "username": username,
-            "displayName": username,
-            "role": AppRole::Admin.as_str(),
-            "isActive": true,
-        })),
-        serde_json::json!({}),
-        None,
+        crate::audit::AuditRecord {
+            org_id,
+            project_id: None,
+            operation_id: None,
+            entity: "app_user",
+            entity_id: Some(&user_id.to_string()),
+            action: "create",
+            before: None,
+            after: Some(serde_json::json!({
+                "orgId": org_id,
+                "username": username,
+                "displayName": username,
+                "role": AppRole::Admin.as_str(),
+                "isActive": true,
+            })),
+            diff: serde_json::json!({}),
+            actor_id: None,
+        },
     )
     .await
     .map_err(|error| BootstrapError::Validation(error.message))?;

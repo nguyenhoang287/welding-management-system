@@ -58,20 +58,32 @@ fn parse_status(value: &str) -> JointStageStatus {
 
 /// One append plus its audit row, shared by the single write and the batch so
 /// the two cannot describe the same fact differently.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_event(
-    tx: &mut PgConnection,
-    project: &crate::materials::ProjectRef,
-    drawing_no: &str,
-    joint_no: &str,
-    stage: JointStage,
-    status: JointStageStatus,
-    event_date: NaiveDate,
-    welder_id: Option<i64>,
-    notes: Option<&str>,
-    user: &crate::auth::CurrentUser,
-    operation_id: &str,
-) -> ApiResult<i64> {
+pub(crate) struct JointEvent<'a> {
+    pub project: &'a crate::materials::ProjectRef,
+    pub drawing_no: &'a str,
+    pub joint_no: &'a str,
+    pub stage: JointStage,
+    pub status: JointStageStatus,
+    pub event_date: NaiveDate,
+    pub welder_id: Option<i64>,
+    pub notes: Option<&'a str>,
+    pub user: &'a crate::auth::CurrentUser,
+    pub operation_id: &'a str,
+}
+
+pub(crate) async fn insert_event(tx: &mut PgConnection, event: JointEvent<'_>) -> ApiResult<i64> {
+    let JointEvent {
+        project,
+        drawing_no,
+        joint_no,
+        stage,
+        status,
+        event_date,
+        welder_id,
+        notes,
+        user,
+        operation_id,
+    } = event;
     let row = crate::db::query(
         "INSERT INTO joint_stage_event
             (project_id, weld_map_drawing_no, joint_no, stage, status,
@@ -113,16 +125,18 @@ pub(crate) async fn insert_event(
     )?;
     crate::audit::record(
         &mut *tx,
-        documents.org_id,
-        documents.project_id,
-        Some(operation_id),
-        "joint_stage_event",
-        documents.entity_id.as_deref(),
-        "create",
-        None,
-        None,
-        documents.diff,
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: Some(operation_id),
+            entity: "joint_stage_event",
+            entity_id: documents.entity_id.as_deref(),
+            action: "create",
+            before: None,
+            after: None,
+            diff: documents.diff,
+            actor_id: Some(user.id),
+        },
     )
     .await?;
     Ok(event_id)
@@ -339,16 +353,18 @@ pub async fn record(
         .filter(|v| !v.is_empty());
     insert_event(
         &mut tx,
-        project,
-        drawing_no,
-        joint_no,
-        request.stage,
-        request.status,
-        event_date,
-        request.welder_id,
-        notes,
-        user,
-        &operation_id,
+        JointEvent {
+            project,
+            drawing_no,
+            joint_no,
+            stage: request.stage,
+            status: request.status,
+            event_date,
+            welder_id: request.welder_id,
+            notes,
+            user,
+            operation_id: &operation_id,
+        },
     )
     .await?;
 
@@ -432,16 +448,18 @@ pub async fn submit_batch(
         }
         insert_event(
             &mut tx,
-            project,
-            drawing_no,
-            joint_no,
-            request.stage,
-            JointStageStatus::Submitted,
-            event_date,
-            None,
-            notes,
-            user,
-            &operation_id,
+            JointEvent {
+                project,
+                drawing_no,
+                joint_no,
+                stage: request.stage,
+                status: JointStageStatus::Submitted,
+                event_date,
+                welder_id: None,
+                notes,
+                user,
+                operation_id: &operation_id,
+            },
         )
         .await?;
         submitted += 1;

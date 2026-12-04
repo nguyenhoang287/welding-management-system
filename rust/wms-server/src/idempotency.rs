@@ -70,6 +70,28 @@ pub enum Lookup {
     Failed(Box<ApiError>),
 }
 
+/// The identity of one idempotent write: the key, its scope and the caller it
+/// belongs to. Grouping them keeps `lookup`, `claim` and the claim path at
+/// readable arities instead of threading eight values through every call.
+struct KeyRef<'a> {
+    org_id: i64,
+    key: &'a str,
+    scope: &'a str,
+    method: &'a Method,
+    path: &'a str,
+    hash: &'a str,
+    user_id: Option<i64>,
+}
+
+/// The stored side of a lookup, grouped for the same reason.
+struct StoredLookup<'a> {
+    user: Option<i64>,
+    scope: &'a str,
+    hash: &'a str,
+    status: Option<i32>,
+    body: Option<&'a str>,
+}
+
 /// Runs before the handler: claims the key, and either replays an answer or lets the
 /// request through.
 pub async fn middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
@@ -131,8 +153,17 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
         Err(error) => return error.into_response(),
     };
     let request = Request::from_parts(parts, Body::from(bytes));
+    let key_ref = KeyRef {
+        org_id,
+        key: &key,
+        scope: &scope,
+        method: &method,
+        path: &path,
+        hash: &hash,
+        user_id,
+    };
 
-    let lookup_result = lookup(&state, org_id, &key, &scope, &hash, user_id).await;
+    let lookup_result = lookup(&state, &key_ref).await;
     match lookup_result {
         Lookup::Replay { status, body } => stored_response(
             status,
@@ -146,7 +177,7 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
             // Like .NET's SettleAfterLostRace, look again before refusing: the
             // winner may have committed during the round trip. Replay is the only
             // answer that can be settled; a still-running request must retry.
-            match lookup(&state, org_id, &key, &scope, &hash, user_id).await {
+            match lookup(&state, &key_ref).await {
                 Lookup::Replay { status, body } => stored_response(
                     status,
                     body,
@@ -158,12 +189,7 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
                 Lookup::Fresh | Lookup::InFlight | Lookup::Reuse => refusal_or_reuse(user_id),
             }
         }
-        Lookup::Fresh => {
-            proceed_after_claim(
-                &state, org_id, &key, &scope, &method, &path, &hash, user_id, request, next,
-            )
-            .await
-        }
+        Lookup::Fresh => proceed_after_claim(&state, &key_ref, request, next).await,
         Lookup::Failed(error) => (*error).into_response(),
     }
 }
@@ -195,30 +221,23 @@ async fn idempotency_org_id(state: &AppState, caller: Option<&CurrentUser>) -> A
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn proceed_after_claim(
     state: &AppState,
-    org_id: i64,
-    key: &str,
-    scope: &str,
-    method: &Method,
-    path: &str,
-    hash: &str,
-    user_id: Option<i64>,
+    key: &KeyRef<'_>,
     request: Request,
     next: Next,
 ) -> Response {
-    let claim_refusal = claim(state, org_id, key, scope, method, path, hash, user_id).await;
+    let claim_refusal = claim(state, key).await;
     if let Some(response) = claim_refusal {
         // A conflict means the row already existed. Look once more before refusing:
         // the winner may have committed between its INSERT and our second lookup.
         if response.status() == StatusCode::CONFLICT {
-            return match lookup(state, org_id, key, scope, hash, user_id).await {
+            return match lookup(state, key).await {
                 Lookup::Replay { status, body } => stored_response(
                     status,
                     body,
-                    user_id,
-                    || tracing::info!(scope = %scope, "replaying an answer committed during a race"),
+                    key.user_id,
+                    || tracing::info!(scope = %key.scope, "replaying an answer committed during a race"),
                 ),
                 Lookup::Failed(error) => (*error).into_response(),
                 Lookup::Refusal(refusal) => return refusal,
@@ -238,7 +257,7 @@ async fn proceed_after_claim(
         Err(_) => {
             // Never leave a claim behind when its response could not be captured:
             // the client would be told "in flight" forever by a request that ended.
-            abandon(state, org_id, key).await;
+            abandon(state, key.org_id, key.key).await;
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -250,11 +269,11 @@ async fn proceed_after_claim(
     };
     if (200..300).contains(&status) {
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        complete(state, org_id, key, status, &text).await;
+        complete(state, key.org_id, key.key, status, &text).await;
     } else {
         // A refusal is not a result to replay: the client may fix the problem and
         // send the same key again.
-        abandon(state, org_id, key).await;
+        abandon(state, key.org_id, key.key).await;
     }
     Response::from_parts(parts, Body::from(bytes))
 }
@@ -317,22 +336,15 @@ pub fn spawn_prune_task(pool: crate::db::PgPool) {
     });
 }
 
-async fn lookup(
-    state: &AppState,
-    org_id: i64,
-    key: &str,
-    scope: &str,
-    hash: &str,
-    user_id: Option<i64>,
-) -> Lookup {
+async fn lookup(state: &AppState, key: &KeyRef<'_>) -> Lookup {
     let row =
         match crate::db::query_as::<_, (Option<i64>, String, String, Option<i32>, Option<String>)>(
             "SELECT user_id, scope, request_hash, response_status, response_body
          FROM idempotency_record
          WHERE org_id = $1 AND key = $2",
         )
-        .bind(org_id)
-        .bind(key)
+        .bind(key.org_id)
+        .bind(key.key)
         .fetch_optional(&state.pool)
         .await
         {
@@ -340,7 +352,7 @@ async fn lookup(
             Err(error) => {
                 // A store outage must not look like a fresh key. Continuing would run
                 // a write whose duplicate cannot be recognised when the store recovers.
-                let error = if user_id.is_none() {
+                let error = if key.user_id.is_none() {
                     ApiError::not_signed_in()
                 } else {
                     ApiError::from(error)
@@ -358,74 +370,54 @@ async fn lookup(
     // Scope AND hash must both match; an empty successful body is still replayable,
     // while a missing status means the claim is still in flight.
     classify_lookup(
-        stored_user,
-        &stored_scope,
-        &stored_hash,
-        status,
-        body.as_deref(),
-        user_id,
-        scope,
-        hash,
+        StoredLookup {
+            user: stored_user,
+            scope: &stored_scope,
+            hash: &stored_hash,
+            status,
+            body: body.as_deref(),
+        },
+        key,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn classify_lookup(
-    stored_user: Option<i64>,
-    stored_scope: &str,
-    stored_hash: &str,
-    status: Option<i32>,
-    body: Option<&str>,
-    user_id: Option<i64>,
-    scope: &str,
-    hash: &str,
-) -> Lookup {
+fn classify_lookup(stored: StoredLookup<'_>, key: &KeyRef<'_>) -> Lookup {
     // A UUID is not a secret. Ownership is checked before scope/hash so an
     // anonymous caller or a different signed-in user never receives the response.
-    if stored_user != user_id {
-        return Lookup::Refusal(refusal_or_reuse(user_id));
+    if stored.user != key.user_id {
+        return Lookup::Refusal(refusal_or_reuse(key.user_id));
     }
     // Scope AND hash must both match. Dropping the scope would replay one PATCH's
     // answer for a different row whose body happens to be identical.
-    if stored_scope != scope || stored_hash != hash {
+    if stored.scope != key.scope || stored.hash != key.hash {
         return Lookup::Reuse;
     }
     // Only successful writes are stored. A status without a body is not replayable,
     // and an empty body still belongs to the caller rather than becoming a conflict.
-    let Some(status) = status else {
+    let Some(status) = stored.status else {
         return Lookup::InFlight;
     };
     Lookup::Replay {
         status,
-        body: body.unwrap_or_default().to_string(),
+        body: stored.body.unwrap_or_default().to_string(),
     }
 }
 
 /// Returns `None` when this caller won the claim, or the refusal when it did not.
-#[allow(clippy::too_many_arguments)]
-async fn claim(
-    state: &AppState,
-    org_id: i64,
-    key: &str,
-    scope: &str,
-    method: &Method,
-    path: &str,
-    hash: &str,
-    user_id: Option<i64>,
-) -> Option<Response> {
+async fn claim(state: &AppState, key: &KeyRef<'_>) -> Option<Response> {
     let result = crate::db::query(
         "INSERT INTO idempotency_record
              (key, org_id, user_id, scope, method, path, request_hash, created_by, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $3, now() + interval '24 hours')
          ON CONFLICT (org_id, key) DO NOTHING",
     )
-    .bind(key)
-    .bind(org_id)
-    .bind(user_id)
-    .bind(scope)
-    .bind(method.as_str())
-    .bind(path)
-    .bind(hash)
+    .bind(key.key)
+    .bind(key.org_id)
+    .bind(key.user_id)
+    .bind(key.scope)
+    .bind(key.method.as_str())
+    .bind(key.path)
+    .bind(key.hash)
     .execute(&state.pool)
     .await;
 
@@ -437,7 +429,7 @@ async fn claim(
             tracing::error!(error = %error, "could not claim an idempotency key");
             // Failure is not proof that another request won the claim. Return the
             // database refusal instead of sending a misleading key-reuse 409.
-            if user_id.is_none() {
+            if key.user_id.is_none() {
                 return Some(ApiError::not_signed_in().into_response());
             }
             Some(ApiError::from(error).into_response())
@@ -478,6 +470,18 @@ async fn abandon(state: &AppState, org_id: i64, key: &str) {
 mod tests {
     use super::*;
 
+    fn current(user_id: Option<i64>) -> KeyRef<'static> {
+        KeyRef {
+            org_id: 1,
+            key: "key",
+            scope: "PATCH /row",
+            method: &Method::PATCH,
+            path: "/row",
+            hash: "HASH",
+            user_id,
+        }
+    }
+
     #[test]
     fn the_hash_is_upper_case_hex_like_the_net_store() {
         let hash = hash_request(br#"{"version":1}"#);
@@ -498,14 +502,14 @@ mod tests {
     #[test]
     fn a_key_from_another_user_is_never_replayed() {
         let result = classify_lookup(
-            Some(8),
-            "PATCH /row",
-            "HASH",
-            Some(200),
-            Some("private response"),
-            Some(7),
-            "PATCH /row",
-            "HASH",
+            StoredLookup {
+                user: Some(8),
+                scope: "PATCH /row",
+                hash: "HASH",
+                status: Some(200),
+                body: Some("private response"),
+            },
+            &current(Some(7)),
         );
         let Lookup::Refusal(response) = result else {
             panic!("another user's key must be refused");
@@ -513,14 +517,14 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
 
         let anonymous = classify_lookup(
-            Some(8),
-            "PATCH /row",
-            "HASH",
-            Some(200),
-            Some("private response"),
-            None,
-            "PATCH /row",
-            "HASH",
+            StoredLookup {
+                user: Some(8),
+                scope: "PATCH /row",
+                hash: "HASH",
+                status: Some(200),
+                body: Some("private response"),
+            },
+            &current(None),
         );
         let Lookup::Refusal(response) = anonymous else {
             panic!("an anonymous caller must not learn that a key exists");
@@ -531,28 +535,28 @@ mod tests {
     #[test]
     fn an_empty_success_body_is_still_a_replay() {
         let result = classify_lookup(
-            Some(7),
-            "PATCH /row",
-            "HASH",
-            Some(204),
-            None,
-            Some(7),
-            "PATCH /row",
-            "HASH",
+            StoredLookup {
+                user: Some(7),
+                scope: "PATCH /row",
+                hash: "HASH",
+                status: Some(204),
+                body: None,
+            },
+            &current(Some(7)),
         );
         assert!(matches!(
             result,
             Lookup::Replay { status: 204, body } if body.is_empty()
         ));
         let result = classify_lookup(
-            Some(7),
-            "PATCH /row",
-            "HASH",
-            None,
-            None,
-            Some(7),
-            "PATCH /row",
-            "HASH",
+            StoredLookup {
+                user: Some(7),
+                scope: "PATCH /row",
+                hash: "HASH",
+                status: None,
+                body: None,
+            },
+            &current(Some(7)),
         );
         assert!(matches!(result, Lookup::InFlight));
     }

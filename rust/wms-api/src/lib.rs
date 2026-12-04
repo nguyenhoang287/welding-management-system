@@ -217,14 +217,14 @@ impl WmsApi {
         let result = self
             .post_raw::<SessionTokens>("/api/v1/auth/refresh", Some(bytes), None)
             .await;
-        if let Err(failure) = &result {
-            if matches!(failure.status(), Some(401)) {
-                // Detach before notifying: clear_session takes this same lock,
-                // and a retained observer could otherwise outlive sign-out.
-                let observer = self.unauthorized_observer.write().await.take();
-                if let Some(observer) = observer {
-                    tokio::spawn(async move { observer() });
-                }
+        if let Err(failure) = &result
+            && matches!(failure.status(), Some(401))
+        {
+            // Detach before notifying: clear_session takes this same lock,
+            // and a retained observer could otherwise outlive sign-out.
+            let observer = self.unauthorized_observer.write().await.take();
+            if let Some(observer) = observer {
+                tokio::spawn(async move { observer() });
             }
         }
         let tokens = result?;
@@ -1089,28 +1089,27 @@ impl WmsApi {
                 // Cache limits are an availability concern, not a reason to lose a
                 // successful server answer. Eviction below keeps the store bounded.
                 let fetched_at = chrono::Utc::now();
-                if bytes.len() <= MAX_CACHED_PAYLOAD_BYTES {
-                    if let Err(error) = store
+                if bytes.len() <= MAX_CACHED_PAYLOAD_BYTES
+                    && let Err(error) = store
                         .cache_put(wms_sync::CachedResponse {
                             resource_key: key.clone(),
                             body: bytes,
                             fetched_at,
                         })
                         .await
+                {
+                    let _ = self.prune_cache(store).await;
+                    if let Err(second) = store
+                        .cache_put(wms_sync::CachedResponse {
+                            resource_key: key,
+                            body: serde_json::to_vec(&data)?,
+                            fetched_at,
+                        })
+                        .await
                     {
-                        let _ = self.prune_cache(store).await;
-                        if let Err(second) = store
-                            .cache_put(wms_sync::CachedResponse {
-                                resource_key: key,
-                                body: serde_json::to_vec(&data)?,
-                                fetched_at,
-                            })
-                            .await
-                        {
-                            return Err(ApiFailure::Invalid(format!(
-                                "The response could not be cached ({error}); retry also failed ({second})."
-                            )));
-                        }
+                        return Err(ApiFailure::Invalid(format!(
+                            "The response could not be cached ({error}); retry also failed ({second})."
+                        )));
                     }
                 }
                 Ok(CachedRead::live(data))

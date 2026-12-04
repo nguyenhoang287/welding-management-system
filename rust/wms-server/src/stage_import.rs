@@ -231,16 +231,18 @@ pub async fn import_stages(
 
     crate::audit::record(
         &mut tx,
-        user.org_id,
-        Some(project.id),
-        None,
-        "joint_stage_event",
-        Some("Imported"),
-        "Imported",
-        None,
-        None,
-        json!({ "sourceName": source_name, "rows": parsed.rows.len(), "inserted": inserted }),
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: user.org_id,
+            project_id: Some(project.id),
+            operation_id: None,
+            entity: "joint_stage_event",
+            entity_id: Some("Imported"),
+            action: "Imported",
+            before: None,
+            after: None,
+            diff: json!({ "sourceName": source_name, "rows": parsed.rows.len(), "inserted": inserted }),
+            actor_id: Some(user.id),
+        },
     )
     .await?;
     tx.commit().await?;

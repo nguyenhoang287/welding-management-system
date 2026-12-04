@@ -31,8 +31,13 @@ use serde_json::{Map, Value, json};
 const REFERENCE: &str = include_str!("../tests/golden/openapi.json");
 
 /// The router source. Parsed at compile time so the catalogue cannot drift from
-/// the router without failing the build.
-const ROUTER_SOURCE: &str = include_str!("routes.rs");
+/// the router without failing the build. The route table lives in
+/// `routes/router.rs`; the handlers and middleware stay in `routes.rs`.
+const ROUTER_SOURCE: &str = concat!(
+    include_str!("routes.rs"),
+    "\n",
+    include_str!("routes/router.rs"),
+);
 
 /// One route the router mounts.
 #[derive(Debug, Clone, PartialEq, Eq)]

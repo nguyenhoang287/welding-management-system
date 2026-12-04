@@ -1025,25 +1025,27 @@ async fn record_audit(
         crate::audit::for_row(entity, action, before, after, Some(actor_id), Some(org_id))?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        entity,
-        documents.entity_id.as_deref(),
-        action,
-        documents.before,
-        documents.after,
-        documents.diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity,
+            entity_id: documents.entity_id.as_deref(),
+            action,
+            before: documents.before,
+            after: documents.after,
+            diff: documents.diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }
 
 fn unique_constraint(error: &crate::db::Error) -> Option<&str> {
-    if let crate::db::Error::Database(database_error) = error {
-        if database_error.is_unique_violation() {
-            return Some(database_error.constraint().unwrap_or("unnamed constraint"));
-        }
+    if let crate::db::Error::Database(database_error) = error
+        && database_error.is_unique_violation()
+    {
+        return Some(database_error.constraint().unwrap_or("unnamed constraint"));
     }
     None
 }
@@ -1087,18 +1089,28 @@ async fn changed_by(
 
 // The import/report service signatures mirror the .NET service calls;
 // grouping them into a context struct would not change behavior.
-#[allow(clippy::too_many_arguments)]
-async fn conflict(
-    pool: &PgPool,
-    resource: &str,
-    label: &str,
+struct ConflictInfo<'a> {
+    resource: &'a str,
+    label: &'a str,
     id: i64,
     expected_version: i32,
     current_version: i32,
     updated_at: DateTime<Utc>,
     updated_by: Option<i64>,
     current: Value,
-) -> ApiResult<ApiError> {
+}
+
+async fn conflict(pool: &PgPool, info: ConflictInfo<'_>) -> ApiResult<ApiError> {
+    let ConflictInfo {
+        resource,
+        label,
+        id,
+        expected_version,
+        current_version,
+        updated_at,
+        updated_by,
+        current,
+    } = info;
     let changed_by = changed_by(pool, updated_by).await?;
     let who = changed_by
         .as_ref()
@@ -2063,15 +2075,20 @@ async fn employment_conflict(
         .unwrap_or_else(|| current.clone());
     conflict(
         &state.pool,
-        "welder_employment",
-        "employment period",
-        current.id,
-        expected_version,
-        fresh.version,
-        fresh.updated_at,
-        fresh.updated_by,
-        serde_json::to_value(employment_dto(&fresh, wms_core::registers::today_local()))
+        ConflictInfo {
+            resource: "welder_employment",
+            label: "employment period",
+            id: current.id,
+            expected_version,
+            current_version: fresh.version,
+            updated_at: fresh.updated_at,
+            updated_by: fresh.updated_by,
+            current: serde_json::to_value(employment_dto(
+                &fresh,
+                wms_core::registers::today_local(),
+            ))
             .expect("an employment DTO serializes"),
+        },
     )
     .await
 }
@@ -2088,15 +2105,17 @@ async fn availability_conflict(
         .unwrap_or_else(|| current.clone());
     conflict(
         &state.pool,
-        "availability_block",
-        "availability block",
-        current.id,
-        expected_version,
-        fresh.version,
-        fresh.updated_at,
-        fresh.updated_by,
-        serde_json::to_value(availability_dto(&fresh, "Available"))
-            .expect("an availability DTO serializes"),
+        ConflictInfo {
+            resource: "availability_block",
+            label: "availability block",
+            id: current.id,
+            expected_version,
+            current_version: fresh.version,
+            updated_at: fresh.updated_at,
+            updated_by: fresh.updated_by,
+            current: serde_json::to_value(availability_dto(&fresh, "Available"))
+                .expect("an availability DTO serializes"),
+        },
     )
     .await
 }
@@ -2113,15 +2132,17 @@ async fn training_conflict(
         .unwrap_or_else(|| current.clone());
     conflict(
         &state.pool,
-        "training_record",
-        "training record",
-        current.id,
-        expected_version,
-        fresh.version,
-        fresh.updated_at,
-        fresh.updated_by,
-        serde_json::to_value(training_dto(&fresh, wms_core::registers::today_local()))
-            .expect("a training DTO serializes"),
+        ConflictInfo {
+            resource: "training_record",
+            label: "training record",
+            id: current.id,
+            expected_version,
+            current_version: fresh.version,
+            updated_at: fresh.updated_at,
+            updated_by: fresh.updated_by,
+            current: serde_json::to_value(training_dto(&fresh, wms_core::registers::today_local()))
+                .expect("a training DTO serializes"),
+        },
     )
     .await
 }

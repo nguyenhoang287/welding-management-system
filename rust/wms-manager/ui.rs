@@ -46,6 +46,12 @@ use wms_ui::{
     TextInput, ToastItem, ToastStack, TrendChart, all_css,
 };
 
+mod pages;
+use pages::{
+    AccountsPage, AdminsPage, AuditPage, BackupsPage, DashboardPage, MembersPage, MyAccountPage,
+    RolesPage, SessionsPage, SettingsPage,
+};
+
 use crate::core::{
     self, AdminDb, AdminGrants, AdminRoleRecord, AuthenticatedSession, BackupOptions, SignInRequest,
 };
@@ -726,6 +732,350 @@ fn status_banner(
 // The app.
 // ---------------------------------------------------------------------------
 
+/// The callbacks the route pages need. Grouping them here keeps App's render
+/// tree free of forty closure parameters and gives the page renderer one
+/// explicit, typed context.
+#[derive(Clone, Copy)]
+struct PageActions {
+    on_refresh: EventHandler<()>,
+    on_start: EventHandler<()>,
+    on_stop: EventHandler<()>,
+    on_restart: EventHandler<()>,
+    on_pg_start: EventHandler<()>,
+    on_pg_stop: EventHandler<()>,
+    on_save_config: EventHandler<ManagerConfig>,
+    on_create_backup: EventHandler<(String, bool)>,
+    on_restore_clone: EventHandler<(String, String)>,
+    on_verify_backup: EventHandler<String>,
+    on_reload_backups: EventHandler<()>,
+    on_reload_audit: EventHandler<()>,
+    on_search_audit: EventHandler<(String, u32)>,
+    on_reload_ws_audit: EventHandler<()>,
+    on_search_ws: EventHandler<(String, String)>,
+    on_reload_admins: EventHandler<()>,
+    on_create_admin: EventHandler<(String, String, String, bool)>,
+    on_set_admin_active: EventHandler<(i64, String, bool, bool)>,
+    on_set_admin_super: EventHandler<(i64, String, bool, bool)>,
+    on_edit_admin_display: EventHandler<(i64, String, bool, bool)>,
+    on_reset_admin_password: EventHandler<(i64, String)>,
+    on_unlock_admin: EventHandler<i64>,
+    on_open_grants: EventHandler<i64>,
+    on_save_grants: EventHandler<(i64, Vec<i64>, Vec<String>)>,
+    on_close_grants: EventHandler<()>,
+    on_select_member_project: EventHandler<i64>,
+    on_select_user_projects: EventHandler<i64>,
+    on_assign_member: EventHandler<(i64, i64, i64)>,
+    on_remove_member: EventHandler<(i64, i64)>,
+    on_reload_members: EventHandler<()>,
+    on_reload_roles: EventHandler<()>,
+    on_create_role: EventHandler<(String, String, Vec<String>)>,
+    on_update_role: EventHandler<(i64, String, String, bool, Vec<String>)>,
+    on_delete_role: EventHandler<i64>,
+    on_reload_sessions: EventHandler<()>,
+    on_revoke_app_session: EventHandler<(i64, String)>,
+    on_clear_session_filter: EventHandler<()>,
+    on_reload_users: EventHandler<()>,
+    on_create_app_user: EventHandler<(String, String, AppRole, String)>,
+    on_update_app_user: EventHandler<(i64, String, AppRole, bool)>,
+    on_reset_app_user_password: EventHandler<(i64, String, String)>,
+    on_unlock_app_user: EventHandler<i64>,
+    on_revoke_app_user_sessions: EventHandler<(i64, String)>,
+    on_view_user_sessions: EventHandler<(i64, String)>,
+    on_change_own_password: EventHandler<(String, String)>,
+}
+
+/// One render of the signed-in manager: the route plus the data and callbacks
+/// that page needs. Built once per render, passed to route_pages.
+struct PageContext {
+    route: Route,
+    manager: ManagerService,
+    granted: BTreeSet<String>,
+    status: Option<core::StatusOutput>,
+    health: Option<(bool, Option<u128>)>,
+    machine: Option<MachineHealth>,
+    stats: Option<core::DashboardStats>,
+    busy: Option<&'static str>,
+    backups: Vec<core::BackupRecord>,
+    backups_loaded: bool,
+    audit_entries: Vec<core::AuditEntry>,
+    audit_page: Option<core::AdminAuditPage>,
+    audit_loaded: bool,
+    ws_audit: Option<core::WorkspaceAuditPage>,
+    ws_audit_loaded: bool,
+    admins: Vec<core::AdminUser>,
+    admins_loaded: bool,
+    admin_roles: Vec<AdminRoleRecord>,
+    grants_editor: Option<(i64, Vec<i64>, Vec<String>)>,
+    projects: Vec<core::ProjectLite>,
+    projects_loaded: bool,
+    members: Vec<core::Membership>,
+    member_user_projects: Vec<core::UserProject>,
+    member_user_projects_loaded: bool,
+    pick_users: Vec<core::AppUserLite>,
+    pick_roles: Vec<core::AppRoleLite>,
+    member_project: Option<i64>,
+    members_loaded: bool,
+    pickers_loaded: bool,
+    roles: Vec<core::AppRoleRecord>,
+    roles_loaded: bool,
+    sessions: Vec<core::OperatorSession>,
+    session_user_filter: Option<(i64, String)>,
+    sessions_loaded: bool,
+    users: Vec<core::AppUser>,
+    users_loaded: bool,
+    my_admin: Option<core::AdminUser>,
+    on_sqlite: bool,
+    actions: PageActions,
+}
+
+/// Render the signed-in page from one explicit context. The shell keeps the
+/// navigation/toasts/confirmation; this function owns only the route body.
+fn route_pages(ctx: &PageContext) -> Element {
+    let route = ctx.route;
+    let manager = &ctx.manager;
+    let granted = &ctx.granted;
+    let status = ctx.status.clone();
+    let health = ctx.health;
+    let machine = ctx.machine.clone();
+    let stats = ctx.stats.clone();
+    let busy = ctx.busy;
+    let backups = ctx.backups.clone();
+    let backups_loaded = ctx.backups_loaded;
+    let audit_entries = ctx.audit_entries.clone();
+    let audit_page = ctx.audit_page.clone();
+    let audit_loaded = ctx.audit_loaded;
+    let ws_audit = ctx.ws_audit.clone();
+    let ws_audit_loaded = ctx.ws_audit_loaded;
+    let admins = ctx.admins.clone();
+    let admins_loaded = ctx.admins_loaded;
+    let admin_roles = ctx.admin_roles.clone();
+    let grants_editor = ctx.grants_editor.clone();
+    let projects = ctx.projects.clone();
+    let projects_loaded = ctx.projects_loaded;
+    let members = ctx.members.clone();
+    let member_user_projects = ctx.member_user_projects.clone();
+    let member_user_projects_loaded = ctx.member_user_projects_loaded;
+    let pick_users = ctx.pick_users.clone();
+    let pick_roles = ctx.pick_roles.clone();
+    let member_project = ctx.member_project;
+    let members_loaded = ctx.members_loaded;
+    let pickers_loaded = ctx.pickers_loaded;
+    let roles = ctx.roles.clone();
+    let roles_loaded = ctx.roles_loaded;
+    let sessions = ctx.sessions.clone();
+    let session_user_filter = ctx.session_user_filter.clone();
+    let sessions_loaded = ctx.sessions_loaded;
+    let users = ctx.users.clone();
+    let users_loaded = ctx.users_loaded;
+    let my_admin = ctx.my_admin.clone();
+    let on_sqlite = ctx.on_sqlite;
+    let PageActions {
+        on_refresh,
+        on_start,
+        on_stop,
+        on_restart,
+        on_pg_start,
+        on_pg_stop,
+        on_save_config,
+        on_create_backup,
+        on_restore_clone,
+        on_verify_backup,
+        on_reload_backups,
+        on_reload_audit,
+        on_search_audit,
+        on_reload_ws_audit,
+        on_search_ws,
+        on_reload_admins,
+        on_create_admin,
+        on_set_admin_active,
+        on_set_admin_super,
+        on_edit_admin_display,
+        on_reset_admin_password,
+        on_unlock_admin,
+        on_open_grants,
+        on_save_grants,
+        on_close_grants,
+        on_select_member_project,
+        on_select_user_projects,
+        on_assign_member,
+        on_remove_member,
+        on_reload_members,
+        on_reload_roles,
+        on_create_role,
+        on_update_role,
+        on_delete_role,
+        on_reload_sessions,
+        on_revoke_app_session,
+        on_clear_session_filter,
+        on_reload_users,
+        on_create_app_user,
+        on_update_app_user,
+        on_reset_app_user_password,
+        on_unlock_app_user,
+        on_revoke_app_user_sessions,
+        on_view_user_sessions,
+        on_change_own_password,
+    } = ctx.actions;
+    match route {
+        Route::Dashboard => rsx! {
+            DashboardPage {
+                status,
+                config: manager.config().clone(),
+                health,
+                machine,
+                stats,
+                can_view: granted.contains(access::DASHBOARD_VIEW),
+                can_control: granted.contains(access::SERVERS_CONTROL),
+                busy,
+                on_refresh,
+                on_start,
+                on_stop,
+                on_restart,
+                on_pg_start,
+                on_pg_stop,
+            }
+        },
+        Route::Settings => rsx! {
+            SettingsPage {
+                config: manager.config().clone(),
+                can_update: granted.contains(access::SETTINGS_UPDATE),
+                busy,
+                on_save: on_save_config,
+            }
+        },
+        Route::Backups => rsx! {
+            BackupsPage {
+                config: manager.config().clone(),
+                history: backups,
+                loaded: backups_loaded,
+                can_manage: granted.contains(access::BACKUP_MANAGE),
+                busy,
+                on_create: on_create_backup,
+                on_restore: on_restore_clone,
+                on_verify: on_verify_backup,
+                on_reload: on_reload_backups,
+            }
+        },
+        Route::Audit => rsx! {
+            AuditPage {
+                entries: audit_entries,
+                audit_page,
+                loaded: audit_loaded,
+                on_search_audit,
+                can_view: granted.contains(access::AUDIT_VIEW),
+                on_reload: on_reload_audit,
+                is_sqlite: on_sqlite,
+                ws_page: ws_audit,
+                ws_loaded: ws_audit_loaded,
+                on_reload_ws: on_reload_ws_audit,
+                on_search_ws,
+            }
+        },
+        Route::Admins => rsx! {
+            AdminsPage {
+                admins,
+                loaded: admins_loaded,
+                can_manage: granted.contains(access::ADMINS_MANAGE),
+                self_user_id: manager.session().user_id,
+                busy,
+                on_reload: on_reload_admins,
+                on_create: on_create_admin,
+                on_set_active: on_set_admin_active,
+                on_set_super: on_set_admin_super,
+                on_edit_display: on_edit_admin_display,
+                on_reset_password: on_reset_admin_password,
+                on_unlock: on_unlock_admin,
+                roles: admin_roles,
+                grants_editor,
+                on_open_grants,
+                on_save_grants,
+                on_close_grants,
+            }
+        },
+        Route::Members => rsx! {
+            MembersPage {
+                is_sqlite: on_sqlite,
+                can_manage: granted.contains(access::MEMBERS_MANAGE),
+                projects,
+                members,
+                user_projects: member_user_projects,
+                user_projects_loaded: member_user_projects_loaded,
+                pick_users,
+                pick_roles,
+                selected: member_project,
+                loaded: projects_loaded,
+                members_loaded,
+                pickers_loaded,
+                busy,
+                on_select: on_select_member_project,
+                on_select_user: on_select_user_projects,
+                on_assign: on_assign_member,
+                on_remove: on_remove_member,
+                on_reload: on_reload_members,
+            }
+        },
+        Route::Roles => rsx! {
+            RolesPage {
+                is_sqlite: on_sqlite,
+                can_manage: granted.contains(access::ROLES_MANAGE),
+                roles,
+                loaded: roles_loaded,
+                busy,
+                on_reload: on_reload_roles,
+                on_create: on_create_role,
+                on_update: on_update_role,
+                on_delete: on_delete_role,
+            }
+        },
+        Route::Sessions => rsx! {
+            SessionsPage {
+                is_sqlite: on_sqlite,
+                has_sessions_view: granted.contains(access::SESSIONS_VIEW),
+                has_users_manage: granted.contains(access::USERS_MANAGE),
+                sessions,
+                filter_name: session_user_filter.map(|(_, name)| name),
+                loaded: sessions_loaded,
+                busy,
+                on_reload: on_reload_sessions,
+                on_revoke: on_revoke_app_session,
+                on_clear_filter: on_clear_session_filter,
+            }
+        },
+        Route::Accounts => rsx! {
+            AccountsPage {
+                is_sqlite: on_sqlite,
+                can_manage: granted.contains(access::USERS_MANAGE),
+                users,
+                loaded: users_loaded,
+                busy,
+                on_reload: on_reload_users,
+                on_create: on_create_app_user,
+                on_update: on_update_app_user,
+                on_reset_password: on_reset_app_user_password,
+                on_unlock: on_unlock_app_user,
+                on_revoke_all: on_revoke_app_user_sessions,
+                on_view_sessions: on_view_user_sessions,
+            }
+        },
+        Route::MyAccount => rsx! {
+            MyAccountPage {
+                username: manager.session().username.clone(),
+                role_label: if manager.session().is_superadmin {
+                    "SuperAdmin".to_string()
+                } else {
+                    "Admin".to_string()
+                },
+                expires_at: manager.session().expires_at,
+                display_name: my_admin.as_ref().map(|user| user.display_name.clone()),
+                last_login: my_admin.as_ref().and_then(|user| user.last_login_at),
+                perms: granted.clone(),
+                busy,
+                on_change_password: on_change_own_password,
+            }
+        },
+    }
+}
+
 #[component]
 pub fn App() -> Element {
     // Context is read once at the component's top level. Putting the context
@@ -974,12 +1324,12 @@ pub fn App() -> Element {
                     // Keep the operator's selection; a first visit picks the
                     // first project so the members table is never waiting on
                     // a click that a fresh viewer would not know to make.
-                    if member_project().is_none() {
-                        if let Some(first) = list.first() {
-                            member_project.set(Some(first.id));
-                            members.set(Vec::new());
-                            members_loaded.set(false);
-                        }
+                    if member_project().is_none()
+                        && let Some(first) = list.first()
+                    {
+                        member_project.set(Some(first.id));
+                        members.set(Vec::new());
+                        members_loaded.set(false);
                     }
                     projects.set(list);
                     projects_loaded.set(true);
@@ -1145,14 +1495,14 @@ pub fn App() -> Element {
             // own task: a slow re-read never delays the next button press,
             // and each collection re-reads through its one fetch site.
             let follow_up = current.or_else(|| service.read().clone());
-            if outcome.refresh_status {
-                if let Some(manager) = follow_up.clone() {
-                    match block_status(manager.clone()).await {
-                        Ok(value) => status.set(Some(value)),
-                        Err(message) => push_toast(message, true),
-                    }
-                    health.set(Some(block_health(manager.config().clone()).await));
+            if outcome.refresh_status
+                && let Some(manager) = follow_up.clone()
+            {
+                match block_status(manager.clone()).await {
+                    Ok(value) => status.set(Some(value)),
+                    Err(message) => push_toast(message, true),
                 }
+                health.set(Some(block_health(manager.config().clone()).await));
             }
             if outcome.reload_backups {
                 load_backups_now();
@@ -1163,10 +1513,10 @@ pub fn App() -> Element {
             if outcome.reload_projects {
                 load_projects_now();
             }
-            if outcome.reload_members {
-                if let Some(project_id) = member_project() {
-                    load_members_now(project_id);
-                }
+            if outcome.reload_members
+                && let Some(project_id) = member_project()
+            {
+                load_members_now(project_id);
             }
             if outcome.reload_roles {
                 load_roles_now();
@@ -1439,7 +1789,7 @@ pub fn App() -> Element {
         );
     };
 
-    let mut on_stop_confirmed = move |_| {
+    let on_stop_confirmed = move |_| {
         run(
             "stop",
             Box::new(|mut manager: ManagerService| {
@@ -1449,7 +1799,7 @@ pub fn App() -> Element {
         );
     };
 
-    let mut on_restart_confirmed = move |_| {
+    let on_restart_confirmed = move |_| {
         run(
             "restart",
             Box::new(|mut manager: ManagerService| {
@@ -2130,12 +2480,11 @@ pub fn App() -> Element {
                 if can_manage && !pickers_loaded() {
                     load_pickers_now();
                 }
-                if can_manage {
-                    if let Some(project_id) = member_project() {
-                        if !members_loaded() {
-                            load_members_now(project_id);
-                        }
-                    }
+                if can_manage
+                    && let Some(project_id) = member_project()
+                    && !members_loaded()
+                {
+                    load_members_now(project_id);
                 }
             }
             Route::Roles if perms.read().contains(access::ROLES_MANAGE) && !roles_loaded() => {
@@ -2176,6 +2525,193 @@ pub fn App() -> Element {
         manager,
     });
 
+    let page_context = shell_view.as_ref().map(|view| PageContext {
+        route: route(),
+        manager: view.manager.clone(),
+        granted: view.granted.clone(),
+        status: status(),
+        health: health(),
+        machine: machine.read().clone(),
+        stats: stats.read().clone(),
+        busy: busy(),
+        backups: backups(),
+        backups_loaded: backups_loaded(),
+        audit_entries: audit_entries(),
+        audit_page: audit_page(),
+        audit_loaded: audit_loaded(),
+        ws_audit: ws_audit(),
+        ws_audit_loaded: ws_audit_loaded(),
+        admins: admins(),
+        admins_loaded: admins_loaded(),
+        admin_roles: admin_roles(),
+        grants_editor: grants_editor(),
+        projects: projects(),
+        projects_loaded: projects_loaded(),
+        members: members(),
+        member_user_projects: member_user_projects(),
+        member_user_projects_loaded: member_user_projects_loaded(),
+        pick_users: pick_users(),
+        pick_roles: pick_roles(),
+        member_project: member_project(),
+        members_loaded: members_loaded(),
+        pickers_loaded: pickers_loaded(),
+        roles: roles(),
+        roles_loaded: roles_loaded(),
+        sessions: sessions(),
+        session_user_filter: session_user_filter(),
+        sessions_loaded: sessions_loaded(),
+        users: users(),
+        users_loaded: users_loaded(),
+        my_admin: my_admin(),
+        on_sqlite,
+        actions: PageActions {
+            on_refresh: EventHandler::new(on_refresh),
+            on_start: EventHandler::new(on_start),
+            on_stop: EventHandler::new(move |_| confirm.set(Some(AppConfirm::StopServer))),
+            on_restart: EventHandler::new(move |_| confirm.set(Some(AppConfirm::RestartServer))),
+            on_pg_start: EventHandler::new(on_pg_start),
+            on_pg_stop: EventHandler::new(on_pg_stop),
+            on_save_config: EventHandler::new(on_save_config),
+            on_create_backup: EventHandler::new(on_create_backup),
+            on_restore_clone: EventHandler::new(on_restore_clone),
+            on_verify_backup: EventHandler::new(on_verify_backup),
+            on_reload_backups: EventHandler::new(on_reload_backups),
+            on_reload_audit: EventHandler::new(on_reload_audit),
+            on_search_audit: EventHandler::new(on_search_audit),
+            on_reload_ws_audit: EventHandler::new(on_reload_ws_audit),
+            on_search_ws: EventHandler::new(on_search_ws),
+            on_reload_admins: EventHandler::new(on_reload_admins),
+            on_create_admin: EventHandler::new(on_create_admin),
+            on_set_admin_active: EventHandler::new(on_set_admin_active),
+            on_set_admin_super: EventHandler::new(on_set_admin_super),
+            on_edit_admin_display: EventHandler::new(on_edit_admin_display),
+            on_reset_admin_password: EventHandler::new(on_reset_admin_password),
+            on_unlock_admin: EventHandler::new(on_unlock_admin),
+            on_open_grants: EventHandler::new(on_open_grants),
+            on_save_grants: EventHandler::new(on_save_grants),
+            on_close_grants: EventHandler::new(on_close_grants_handler),
+            on_select_member_project: EventHandler::new(on_select_member_project),
+            on_select_user_projects: EventHandler::new(load_user_projects_now),
+            on_assign_member: EventHandler::new(on_assign_member),
+            on_remove_member: EventHandler::new(on_remove_member),
+            on_reload_members: EventHandler::new(move |_| reload_members_page()),
+            on_reload_roles: EventHandler::new(on_reload_roles),
+            on_create_role: EventHandler::new(on_create_role),
+            on_update_role: EventHandler::new(on_update_role),
+            on_delete_role: EventHandler::new(on_delete_role),
+            on_reload_sessions: EventHandler::new(on_reload_sessions),
+            on_revoke_app_session: EventHandler::new(on_revoke_app_session),
+            on_clear_session_filter: EventHandler::new(on_clear_session_filter),
+            on_reload_users: EventHandler::new(on_reload_users),
+            on_create_app_user: EventHandler::new(on_create_app_user),
+            on_update_app_user: EventHandler::new(on_update_app_user),
+            on_reset_app_user_password: EventHandler::new(on_reset_app_user_password),
+            on_unlock_app_user: EventHandler::new(on_unlock_app_user),
+            on_revoke_app_user_sessions: EventHandler::new(on_revoke_app_user_sessions),
+            on_view_user_sessions: EventHandler::new(on_view_user_sessions),
+            on_change_own_password: EventHandler::new(on_change_own_password),
+        },
+    });
+
+    let app_view_context = AppViewContext {
+        css: &css,
+        shell_view,
+        page_context,
+        toasts,
+        route,
+        confirm,
+        busy: busy(),
+        on_sign_out: EventHandler::new(sign_out),
+        on_stop_confirmed: EventHandler::new(on_stop_confirmed),
+        on_restart_confirmed: EventHandler::new(on_restart_confirmed),
+        db_path,
+        admin_count: admin_count(),
+        probing: probing(),
+        signing_in: signing_in(),
+        setting_up: setting_up(),
+        username,
+        password,
+        remember,
+        auth_error: auth_error(),
+        auth_notice: auth_notice(),
+        restoring: restoring(),
+        setup_name,
+        setup_display,
+        setup_password,
+        context_path: context_path(),
+        on_probe: EventHandler::new(move |_| probe_now(injected_db())),
+        on_login: EventHandler::new(on_login),
+        on_setup: EventHandler::new(on_setup),
+    };
+    app_view(app_view_context)
+}
+
+// ---------------------------------------------------------------------------
+// Auth screen: sign in, or first-run setup when no admin exists yet.
+// ---------------------------------------------------------------------------
+
+struct AppViewContext<'a> {
+    css: &'a str,
+    shell_view: Option<ShellView>,
+    page_context: Option<PageContext>,
+    toasts: Signal<Vec<ToastItem>>,
+    route: Signal<Route>,
+    confirm: Signal<Option<AppConfirm>>,
+    busy: Option<&'static str>,
+    on_sign_out: EventHandler<()>,
+    on_stop_confirmed: EventHandler<()>,
+    on_restart_confirmed: EventHandler<()>,
+    db_path: Signal<PathBuf>,
+    admin_count: Option<i64>,
+    probing: bool,
+    signing_in: bool,
+    setting_up: bool,
+    username: Signal<String>,
+    password: Signal<String>,
+    remember: Signal<bool>,
+    auth_error: Option<String>,
+    auth_notice: Option<String>,
+    restoring: bool,
+    setup_name: Signal<String>,
+    setup_display: Signal<String>,
+    setup_password: Signal<String>,
+    context_path: Option<PathBuf>,
+    on_probe: EventHandler<()>,
+    on_login: EventHandler<()>,
+    on_setup: EventHandler<()>,
+}
+
+/// The shell/auth frame, split from App's state and effects. The route body
+/// itself comes from route_pages; this function only owns the frame around it.
+fn app_view(view: AppViewContext<'_>) -> Element {
+    let css = view.css;
+    let shell_view = view.shell_view;
+    let page_context = view.page_context;
+    let mut toasts = view.toasts;
+    let mut route = view.route;
+    let mut confirm = view.confirm;
+    let busy = view.busy;
+    let on_sign_out = view.on_sign_out;
+    let on_stop_confirmed = view.on_stop_confirmed;
+    let on_restart_confirmed = view.on_restart_confirmed;
+    let db_path = view.db_path;
+    let admin_count = view.admin_count;
+    let probing = view.probing;
+    let signing_in = view.signing_in;
+    let setting_up = view.setting_up;
+    let username = view.username;
+    let password = view.password;
+    let remember = view.remember;
+    let auth_error = view.auth_error;
+    let auth_notice = view.auth_notice;
+    let restoring = view.restoring;
+    let setup_name = view.setup_name;
+    let setup_display = view.setup_display;
+    let setup_password = view.setup_password;
+    let context_path = view.context_path;
+    let on_probe = view.on_probe;
+    let on_login = view.on_login;
+    let on_setup = view.on_setup;
     rsx! {
         // Embedded stylesheet: the manager launcher injects no custom head
         // HTML, so tokens and classes arrive at the root instead.
@@ -2205,166 +2741,9 @@ pub fn App() -> Element {
                 },
                 collapsible: true,
                 banner: view.banner,
-                on_sign_out: sign_out,
+                on_sign_out,
 
-                match route() {
-                    Route::Dashboard => rsx! {
-                        DashboardPage {
-                            status: status(),
-                            config: view.manager.config().clone(),
-                            health: health(),
-                            machine: machine.read().clone(),
-                            stats: stats.read().clone(),
-                            can_view: view.granted.contains(access::DASHBOARD_VIEW),
-                            can_control: view.granted.contains(access::SERVERS_CONTROL),
-                            busy: busy(),
-                            on_refresh,
-                            on_start,
-                            on_stop: move |_| confirm.set(Some(AppConfirm::StopServer)),
-                            on_restart: move |_| confirm.set(Some(AppConfirm::RestartServer)),
-                            on_pg_start,
-                            on_pg_stop,
-                        }
-                    },
-                    Route::Settings => rsx! {
-                        SettingsPage {
-                            config: view.manager.config().clone(),
-                            can_update: view.granted.contains(access::SETTINGS_UPDATE),
-                            busy: busy(),
-                            on_save: on_save_config,
-                        }
-                    },
-                    Route::Backups => rsx! {
-                        BackupsPage {
-                            config: view.manager.config().clone(),
-                            history: backups(),
-                            loaded: backups_loaded(),
-                            can_manage: view.granted.contains(access::BACKUP_MANAGE),
-                            busy: busy(),
-                            on_create: on_create_backup,
-                            on_restore: on_restore_clone,
-                            on_verify: on_verify_backup,
-                            on_reload: on_reload_backups,
-                        }
-                    },
-                    Route::Audit => rsx! {
-                        AuditPage {
-                            entries: audit_entries(),
-                            audit_page: audit_page(),
-                            loaded: audit_loaded(),
-                            on_search_audit,
-                            can_view: view.granted.contains(access::AUDIT_VIEW),
-                            on_reload: on_reload_audit,
-                            is_sqlite: on_sqlite,
-                            ws_page: ws_audit(),
-                            ws_loaded: ws_audit_loaded(),
-                            on_reload_ws: on_reload_ws_audit,
-                            on_search_ws,
-                        }
-                    },
-                    Route::Admins => rsx! {
-                        AdminsPage {
-                            admins: admins(),
-                            loaded: admins_loaded(),
-                            can_manage: view.granted.contains(access::ADMINS_MANAGE),
-                            self_user_id: view.manager.session().user_id,
-                            busy: busy(),
-                            on_reload: on_reload_admins,
-                            on_create: on_create_admin,
-                            on_set_active: on_set_admin_active,
-                            on_set_super: on_set_admin_super,
-                            on_edit_display: on_edit_admin_display,
-                            on_reset_password: on_reset_admin_password,
-                            on_unlock: on_unlock_admin,
-                            roles: admin_roles(),
-                            grants_editor: grants_editor(),
-                            on_open_grants,
-                            on_save_grants,
-                            on_close_grants: on_close_grants_handler,
-                        }
-                    },
-                    Route::Members => rsx! {
-                        MembersPage {
-                            is_sqlite: on_sqlite,
-                            can_manage: view.granted.contains(access::MEMBERS_MANAGE),
-                            projects: projects(),
-                            members: members(),
-                            user_projects: member_user_projects(),
-                            user_projects_loaded: member_user_projects_loaded(),
-                            pick_users: pick_users(),
-                            pick_roles: pick_roles(),
-                            selected: member_project(),
-                            loaded: projects_loaded(),
-                            members_loaded: members_loaded(),
-                            pickers_loaded: pickers_loaded(),
-                            busy: busy(),
-                            on_select: on_select_member_project,
-                            on_select_user: load_user_projects_now,
-                            on_assign: on_assign_member,
-                            on_remove: on_remove_member,
-                            on_reload: move |_| reload_members_page(),
-                        }
-                    },
-                    Route::Roles => rsx! {
-                        RolesPage {
-                            is_sqlite: on_sqlite,
-                            can_manage: view.granted.contains(access::ROLES_MANAGE),
-                            roles: roles(),
-                            loaded: roles_loaded(),
-                            busy: busy(),
-                            on_reload: on_reload_roles,
-                            on_create: on_create_role,
-                            on_update: on_update_role,
-                            on_delete: on_delete_role,
-                        }
-                    },
-                    Route::Sessions => rsx! {
-                        SessionsPage {
-                            is_sqlite: on_sqlite,
-                            has_sessions_view: view.granted.contains(access::SESSIONS_VIEW),
-                            has_users_manage: view.granted.contains(access::USERS_MANAGE),
-                            sessions: sessions(),
-                            filter_name: session_user_filter().map(|(_, name)| name),
-                            loaded: sessions_loaded(),
-                            busy: busy(),
-                            on_reload: on_reload_sessions,
-                            on_revoke: on_revoke_app_session,
-                            on_clear_filter: on_clear_session_filter,
-                        }
-                    },
-                    Route::Accounts => rsx! {
-                        AccountsPage {
-                            is_sqlite: on_sqlite,
-                            can_manage: view.granted.contains(access::USERS_MANAGE),
-                            users: users(),
-                            loaded: users_loaded(),
-                            busy: busy(),
-                            on_reload: on_reload_users,
-                            on_create: on_create_app_user,
-                            on_update: on_update_app_user,
-                            on_reset_password: on_reset_app_user_password,
-                            on_unlock: on_unlock_app_user,
-                            on_revoke_all: on_revoke_app_user_sessions,
-                            on_view_sessions: on_view_user_sessions,
-                        }
-                    },
-                    Route::MyAccount => rsx! {
-                        MyAccountPage {
-                            username: view.manager.session().username.clone(),
-                            role_label: if view.manager.session().is_superadmin {
-                                "SuperAdmin".to_string()
-                            } else {
-                                "Admin".to_string()
-                            },
-                            expires_at: view.manager.session().expires_at,
-                            display_name: my_admin().map(|user| user.display_name),
-                            last_login: my_admin().and_then(|user| user.last_login_at),
-                            perms: view.granted.clone(),
-                            busy: busy(),
-                            on_change_password: on_change_own_password,
-                        }
-                    },
-                }
+                { route_pages(page_context.as_ref().expect("the shell view has a page context")) }
             }
 
             ConfirmDialog {
@@ -2385,13 +2764,13 @@ pub fn App() -> Element {
                     None => String::new(),
                 },
                 danger: true,
-                busy: busy().is_some(),
+                busy: busy.is_some(),
                 on_confirm: move |_| {
                     let which = confirm();
                     confirm.set(None);
                     match which {
-                        Some(AppConfirm::StopServer) => on_stop_confirmed(()),
-                        Some(AppConfirm::RestartServer) => on_restart_confirmed(()),
+                        Some(AppConfirm::StopServer) => on_stop_confirmed.call(()),
+                        Some(AppConfirm::RestartServer) => on_restart_confirmed.call(()),
                         None => {}
                     }
                 },
@@ -2400,31 +2779,27 @@ pub fn App() -> Element {
         } else {
             AuthScreen {
                 db_path,
-                admin_count: admin_count(),
-                probing: probing(),
-                signing_in: signing_in(),
-                setting_up: setting_up(),
+                admin_count,
+                probing,
+                signing_in,
+                setting_up,
                 username,
                 password,
                 remember,
-                auth_error: auth_error(),
-                auth_notice: auth_notice(),
-                restoring: restoring(),
+                auth_error,
+                auth_notice,
+                restoring,
                 setup_name,
                 setup_display,
                 setup_password,
-                show_path_card: context_path().is_some(),
-                on_probe: move |_| probe_now(injected_db()),
+                show_path_card: context_path.is_some(),
+                on_probe,
                 on_login,
                 on_setup,
             }
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Auth screen: sign in, or first-run setup when no admin exists yet.
-// ---------------------------------------------------------------------------
 
 #[component]
 fn AuthScreen(
@@ -2487,7 +2862,9 @@ fn AuthScreen(
                             hint: Some("At least 8 characters.".into()),
                             TextInput {
                                 value: "{setup_password}",
-                                password: true,
+
+
+                    password: true,
                                 aria_label: Some("Password".into()),
                                 oninput: move |value| setup_password.set(value),
                             }
@@ -2607,384 +2984,6 @@ fn AuthScreen(
 // Dashboard: the four facts, and the process controls.
 // ---------------------------------------------------------------------------
 
-#[component]
-fn DashboardPage(
-    status: Option<core::StatusOutput>,
-    config: ManagerConfig,
-    health: Option<(bool, Option<u128>)>,
-    machine: Option<MachineHealth>,
-    stats: Option<core::DashboardStats>,
-    can_view: bool,
-    can_control: bool,
-    busy: Option<&'static str>,
-    on_refresh: EventHandler<()>,
-    on_start: EventHandler<()>,
-    on_stop: EventHandler<()>,
-    on_restart: EventHandler<()>,
-    on_pg_start: EventHandler<()>,
-    on_pg_stop: EventHandler<()>,
-) -> Element {
-    if !can_view {
-        return rsx! {
-            PageHead {
-                title: "Dashboard",
-                sub: Some("Server status and controls".into()),
-            }
-            Forbidden {
-                title: "This screen needs the dashboard.view permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    // The meta lines are plain strings: rsx children interpolate identifiers,
-    // not format argument lists.
-    let health_timeout_text = format!("{} ms", config.server.health_timeout_ms);
-    let pg_status = status.as_ref().map(|value| value.postgres.clone());
-    let unavailable_text = stats
-        .as_ref()
-        .map(|dashboard| dashboard.unavailable.join(", "))
-        .unwrap_or_default();
-    let memory_percent = machine.as_ref().and_then(|health| {
-        match (health.memory_used_bytes, health.memory_total_bytes) {
-            (Some(used), Some(total)) if total > 0 => Some(100.0 * used as f64 / total as f64),
-            _ => None,
-        }
-    });
-    let db_text = format!(
-        "{}:{}/{} — as user {}",
-        config.postgres.host,
-        config.postgres.port,
-        config.postgres.database,
-        config.postgres.username
-    );
-
-    let Some(value) = status else {
-        return rsx! {
-            PageHead {
-                title: "Dashboard",
-                sub: Some("Server status and controls".into()),
-                button { class: "btn", disabled: true, "Loading…" }
-            }
-            Skeleton { rows: 4 }
-        };
-    };
-
-    // The four facts. Numbers stay ordinary ink; the state lives in the pill
-    // (AGENTS: stat numbers are never coloured by state).
-    let (process_value, process_pill, process_note) = if value.process_alive && value.process_owned
-    {
-        let pid = value.process.as_ref().map(|state| state.pid);
-        (
-            "Running".to_string(),
-            Some((PillTone::Ok, "Owned".to_string())),
-            match pid {
-                Some(pid) => format!("PID {pid} — lives with this window"),
-                None => "Owned by this manager".to_string(),
-            },
-        )
-    } else if value.process_alive {
-        (
-            "Running".to_string(),
-            Some((PillTone::Warn, "Foreign".to_string())),
-            "A process is alive but was not started by this manager".to_string(),
-        )
-    } else if value.process.is_some() {
-        (
-            "Stopped".to_string(),
-            None,
-            format!(
-                "Recorded PID {} is gone",
-                value.process.as_ref().map(|state| state.pid).unwrap_or(0)
-            ),
-        )
-    } else {
-        (
-            "Not started".to_string(),
-            None,
-            "No process recorded".to_string(),
-        )
-    };
-
-    let (api_value, api_pill, api_note) = match health {
-        None => (
-            "—".to_string(),
-            None,
-            format!("Probing {}", config.server.api_url),
-        ),
-        Some((true, Some(ms))) => (
-            "Up".to_string(),
-            Some((PillTone::Ok, "Healthy".to_string())),
-            format!("{} · {ms} ms", config.server.api_url),
-        ),
-        Some((true, None)) => (
-            "Up".to_string(),
-            Some((PillTone::Ok, "Healthy".to_string())),
-            config.server.api_url.clone(),
-        ),
-        Some((false, _)) => (
-            "Down".to_string(),
-            Some((PillTone::Bad, "No answer".to_string())),
-            format!("{} does not answer /healthz", config.server.api_url),
-        ),
-    };
-
-    let (pg_value, pg_pill, pg_note) = if !value.postgres.exists {
-        (
-            "Missing".to_string(),
-            Some((PillTone::Bad, "Not installed".to_string())),
-            format!(
-                "Service \"{}\" does not exist on this machine",
-                value.postgres.name
-            ),
-        )
-    } else if value.postgres.running {
-        (
-            "Running".to_string(),
-            Some((PillTone::Ok, "Service up".to_string())),
-            value.postgres.name.clone(),
-        )
-    } else {
-        (
-            "Stopped".to_string(),
-            Some((PillTone::Warn, "Service down".to_string())),
-            value.postgres.name.clone(),
-        )
-    };
-
-    let (cfg_value, cfg_pill, cfg_note) = if value.config_valid && value.executable_found {
-        (
-            "Valid".to_string(),
-            Some((PillTone::Ok, "Ready".to_string())),
-            format!("v{}", config.version),
-        )
-    } else if !value.executable_found {
-        (
-            "Incomplete".to_string(),
-            Some((PillTone::Warn, "Executable missing".to_string())),
-            "Set the server path in Settings".to_string(),
-        )
-    } else {
-        (
-            "Invalid".to_string(),
-            Some((PillTone::Bad, "Rejected".to_string())),
-            "Open Settings to fix it".to_string(),
-        )
-    };
-
-    let process_line = value.process.as_ref().map(|state| {
-        format!(
-            "PID {} started {}",
-            state.pid,
-            fmt_unix(state.started_at_unix)
-        )
-    });
-
-    rsx! {
-        PageHead {
-            title: "Dashboard",
-            sub: Some("Server status and controls".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_refresh.call(()),
-                "Refresh"
-            }
-        }
-
-        div { class: "stats",
-            StatCard { label: "Server process", value: process_value, pill: process_pill, note: Some(process_note) }
-            StatCard { label: "API health".to_string(), value: api_value, pill: api_pill, note: Some(api_note) }
-            StatCard { label: "PostgreSQL".to_string(), value: pg_value, pill: pg_pill, note: Some(pg_note) }
-            StatCard { label: "Configuration".to_string(), value: cfg_value, pill: cfg_pill, note: Some(cfg_note) }
-        }
-
-        div { class: "stats",
-            if let Some(ref health) = machine {
-                StatCard {
-                    label: "CPU".to_string(),
-                    value: health.cpu_percent.map(|value| format!("{value:.1}%")).unwrap_or_else(|| "—".into()),
-                    pill: None,
-                    note: Some("Two samples, 300 ms apart".into()),
-                }
-                StatCard {
-                    label: "Memory".to_string(),
-                    value: match (health.memory_used_bytes, health.memory_total_bytes) {
-                        (Some(used), Some(total)) => format!("{:.1} / {:.1} GiB", wms_core::manager::gib(used), wms_core::manager::gib(total)),
-                        _ => "—".into(),
-                    },
-                    pill: None,
-                    note: Some("Physical memory".into()),
-                }
-                StatCard {
-                    label: "Fixed drives".to_string(),
-                    value: health.disks.len().to_string(),
-                    pill: None,
-                    note: health.disks.first().map(|disk| format!("{}: {:.1}% used", disk.name, disk.percent)),
-                }
-                div { class: "meter-grid",
-                MeterBar { label: "CPU".to_string(), value: health.cpu_percent, hint: None }
-                MeterBar { label: "RAM".to_string(), value: memory_percent, hint: match (health.memory_used_bytes, health.memory_total_bytes) {
-                    (Some(used), Some(total)) => Some(format!("{:.1} / {:.1} GiB", wms_core::manager::gib(used), wms_core::manager::gib(total))),
-                    _ => None,
-                } }
-                for disk in health.disks.iter() {
-                    MeterBar { label: disk.name.clone(), value: Some(disk.percent), hint: Some(format!("{:.1} / {:.1} GiB", wms_core::manager::gib(disk.used_bytes), wms_core::manager::gib(disk.total_bytes))) }
-                }
-                if !health.administrator { p { class: "muted small", "Chạy không có quyền Administrator: không thể điều khiển dịch vụ." } }
-                }
-            }
-        }
-
-        if let Some(ref dashboard) = stats {
-            div { class: "stats",
-                StatCard { label: "Projects".to_string(), value: dashboard.projects.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "Members".to_string(), value: dashboard.members.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "App accounts".to_string(), value: dashboard.app_users.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: dashboard.active_users.map(|n| format!("{n} active")).or(Some("Company-wide".into())) }
-                StatCard { label: "Welders".to_string(), value: dashboard.welders.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: Some("Company-wide".into()) }
-                StatCard { label: "Items".to_string(), value: dashboard.items.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "Welds".to_string(), value: dashboard.welds.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "Drawings".to_string(), value: dashboard.drawings.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "NDT".to_string(), value: dashboard.ndt.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-                StatCard { label: "Open NDT punch".to_string(), value: dashboard.open_punch.map(|n| n.to_string()).unwrap_or_else(|| "—".into()), pill: None, note: None }
-            }
-            if !dashboard.unavailable.is_empty() {
-                p { class: "alert alert-warn", "Không đọc được: {unavailable_text}" }
-            }
-            div { class: "grid3",
-                Card { title: "Ghi nhận hoạt động".to_string(), hint: Some("14 ngày qua".into()),
-                    TrendChart { label: "Audit".to_string(), points: dashboard.audit_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
-                }
-                Card { title: "Mối hàn".to_string(), hint: Some("14 ngày qua".into()),
-                    TrendChart { label: "Welds".to_string(), points: dashboard.weld_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
-                }
-                Card { title: "Đăng nhập app".to_string(), hint: Some("14 ngày qua".into()),
-                    TrendChart { label: "Sign-ins".to_string(), points: dashboard.sign_in_series.iter().map(|point| (point.day.format("%d/%m").to_string(), point.count)).collect(), error: None }
-                }
-            }
-            div { class: "grid2",
-                Card { title: "Dự án đang sử dụng".to_string(), flush: true,
-                    if dashboard.active_projects.is_empty() {
-                        p { class: "muted", "Chưa có mối hàn nào 14 ngày qua." }
-                    } else {
-                        Table {
-                            columns: vec!["Dự án".to_string(), "Tên".to_string(), "Mối hàn".to_string()],
-                            rows: dashboard.active_projects.iter().map(|project| Row::new(&project.code, vec![Cell::mono(&project.code), Cell::text(&project.name), Cell::num(project.welds.to_string())])).collect(),
-                        }
-                    }
-                }
-                Card { title: "Đăng nhập thất bại gần đây".to_string(), flush: true,
-                    if dashboard.failed_sign_ins.is_empty() {
-                        p { class: "muted", "Không có lần thử nào thất bại được ghi nhận." }
-                    } else {
-                        Table {
-                            columns: vec!["Ai".to_string(), "Vì sao".to_string(), "Lúc".to_string()],
-                            rows: dashboard.failed_sign_ins.iter().map(|entry| Row::new(format!("{}-{}", entry.who, entry.at), vec![Cell::mono(&entry.who), Cell::text(&entry.reason), Cell::text(entry.at.format("%d/%m %H:%M:%S").to_string())])).collect(),
-                        }
-                    }
-                }
-            }
-        }
-
-        div { class: "grid2",
-            Card {
-                title: "Server control".to_string(),
-                hint: Some("Start from here keeps the server owned by this window: closing the window stops it. The CLI's start/restart run detached instead.".into()),
-                if can_control {
-                    div { class: "card-actions",
-                        button {
-                            class: "btn primary",
-                            disabled: busy.is_some(),
-                            onclick: move |_| on_start.call(()),
-                            "Start server"
-                        }
-                        button {
-                            class: "btn",
-                            disabled: busy.is_some(),
-                            onclick: move |_| on_stop.call(()),
-                            "Stop…"
-                        }
-                        button {
-                            class: "btn",
-                            disabled: busy.is_some(),
-                            onclick: move |_| on_restart.call(()),
-                            "Restart…"
-                        }
-                        if can_control {
-                            if let Some(ref pg) = pg_status {
-                                if pg.running {
-                                    button {
-                                        class: "btn ghost sm",
-                                        disabled: busy.is_some(),
-                                        onclick: move |_| on_pg_stop.call(()),
-                                        "Tắt PostgreSQL…"
-                                    }
-                                } else {
-                                    button {
-                                        class: "btn ghost sm",
-                                        disabled: busy.is_some(),
-                                        onclick: move |_| on_pg_start.call(()),
-                                        "Bật PostgreSQL"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    p { class: "field-hint",
-                        "Stop and restart ask for confirmation first. Starting an already-managed server answers \"already managed\" instead of launching a second process."
-                    }
-                } else {
-                    EmptyState {
-                        title: "Server control is not available".to_string(),
-                        detail: Some("Your account does not have the servers.control permission.".into()),
-                    }
-                }
-            }
-
-            Card {
-                title: "Status detail".to_string(),
-                flush: true,
-                div { class: "card-body",
-                    div { class: "kv",
-                        dt { "Executable" }
-                        dd { "{config.server.executable.display()}" }
-                        dt { "API URL" }
-                        dd { "{config.server.api_url}" }
-                        if let Some(directory) = &config.server.working_directory {
-                            dt { "Working directory" }
-                            dd { "{directory.display()}" }
-                        }
-                        if !config.server.extra_args.is_empty() {
-                            dt { "Extra arguments" }
-                            dd { "{describe_extra_args(&config.server.extra_args)}" }
-                        }
-                        dt { "Log path" }
-                        dd { "{config.server.log_path.display()}" }
-                        dt { "Health timeout" }
-                        dd { "{health_timeout_text}" }
-                        dt { "PostgreSQL service" }
-                        dd { "{value.postgres.name}" }
-                        dt { "Database" }
-                        dd { "{db_text}" }
-                        if let Some(pgdata) = &config.postgres.data_directory {
-                            dt { "PGDATA" }
-                            dd { "{pgdata.display()}" }
-                        }
-                        dt { "Backup directory" }
-                        dd { "{config.backup.directory.display()}" }
-                        if let Some(line) = process_line {
-                            dt { "Recorded process" }
-                            dd { "{line}" }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Settings: a typed form, never a JSON textarea.
 // ---------------------------------------------------------------------------
@@ -3089,215 +3088,6 @@ fn SettingsInput(
     }
 }
 
-#[component]
-fn SettingsPage(
-    config: ManagerConfig,
-    can_update: bool,
-    busy: Option<&'static str>,
-    on_save: EventHandler<ManagerConfig>,
-) -> Element {
-    // Drafts are strings because half the fields are numbers a person TYPES;
-    // parsing happens at save, so a half-typed port is not an error while it
-    // is being typed.
-    let draft_seed = SettingsDraft::from_config(&config);
-    let draft = use_signal(move || draft_seed);
-    let mut save_error = use_signal(|| None::<String>);
-    let current_config = config.clone();
-
-    let save = move |_| {
-        save_error.set(None);
-        match build_config(&draft.read().clone(), &current_config) {
-            Ok(next) => on_save.call(next),
-            Err(message) => save_error.set(Some(message)),
-        }
-    };
-
-    rsx! {
-        PageHead {
-            title: "Settings",
-            sub: Some("Validated here before saving; the service validates again with the same rules.".into()),
-            button {
-                class: "btn primary",
-                disabled: busy.is_some() || !can_update,
-                onclick: save,
-                if busy == Some("settings.save") { "Saving…" } else { "Save configuration" }
-            }
-        }
-
-        if !can_update {
-            Forbidden {
-                title: "Saving needs the settings.update permission.",
-                detail: Some("You can read the configuration; changes require the permission.".into()),
-            }
-        }
-        if let Some(error) = save_error() {
-            div { class: "banner bad", role: "alert",
-                span { class: "dot", "aria-hidden": "true" }
-                span { class: "banner-text", "{error}" }
-            }
-        }
-
-        Card {
-            title: "Server".to_string(),
-            hint: Some("Where the server lives, how it is reached, and where its log goes.".into()),
-            div { class: "form-grid",
-                SettingsInput {
-                    label: "Server executable",
-                    value: draft().executable,
-                    hint: Some("Absolute path to WMS.Server.exe (or a .dll run through dotnet)."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.executable = next),
-                }
-                SettingsInput {
-                    label: "API URL",
-                    value: draft().api_url,
-                    hint: Some("Absolute http(s) URL the health probe calls (/healthz)."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.api_url = next),
-                }
-                SettingsInput {
-                    label: "Working directory (optional)",
-                    value: draft().working_directory,
-                    hint: Some("The server resolves db/migrations relative to this directory."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.working_directory = next),
-                }
-                SettingsInput {
-                    label: "Log path",
-                    value: draft().log_path,
-                    hint: Some("Absolute path; the process runs hidden, so this file is where output lands."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.log_path = next),
-                }
-                SettingsInput {
-                    label: "Extra arguments",
-                    value: draft().extra_args,
-                    hint: Some("Space-separated (e.g. --urls http://127.0.0.1:5233). An argument containing a space cannot be expressed here."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.extra_args = next),
-                }
-                SettingsInput {
-                    label: "Health timeout (ms)",
-                    value: draft().health_timeout_ms,
-                    hint: Some("500–30000."),
-                    on_change: move |next| edit_draft(draft, move |d| d.health_timeout_ms = next),
-                }
-            }
-        }
-
-        Card {
-            title: "PostgreSQL".to_string(),
-            hint: Some("The connection pg_dump / pg_restore / psql receive explicitly — libpq's own fallback is the stale 5432 copy.".into()),
-            div { class: "form-grid",
-                SettingsInput {
-                    label: "Windows service name",
-                    value: draft().service_name,
-                    on_change: move |next| edit_draft(draft, move |d| d.service_name = next),
-                }
-                SettingsInput {
-                    label: "Host",
-                    value: draft().db_host,
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.db_host = next),
-                }
-                SettingsInput {
-                    label: "Port",
-                    value: draft().db_port,
-                    hint: Some("The dev instance is 5433 (pgdata D:/pgdata-wms); 5432 is the stale copy."),
-                    on_change: move |next| edit_draft(draft, move |d| d.db_port = next),
-                }
-                SettingsInput {
-                    label: "Username",
-                    value: draft().db_user,
-                    on_change: move |next| edit_draft(draft, move |d| d.db_user = next),
-                }
-                SettingsInput {
-                    label: "Database",
-                    value: draft().db_name,
-                    hint: Some("ASCII letters, digits and underscore; \"wms\" is production on a real host."),
-                    on_change: move |next| edit_draft(draft, move |d| d.db_name = next),
-                }
-                SettingsInput {
-                    label: "PGDATA (optional)",
-                    value: draft().db_data_directory,
-                    hint: Some("e.g. D:/pgdata-wms. The backup guard refuses a target inside it; empty disables that guard."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.db_data_directory = next),
-                }
-                SettingsInput {
-                    label: "pg_dump path",
-                    value: draft().pg_dump,
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.pg_dump = next),
-                }
-                SettingsInput {
-                    label: "pg_restore path",
-                    value: draft().pg_restore,
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.pg_restore = next),
-                }
-                SettingsInput {
-                    label: "psql path",
-                    value: draft().psql,
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.psql = next),
-                }
-            }
-        }
-
-        Card {
-            title: "Backup".to_string(),
-            hint: Some("Where dumps go, and whether a production backup is ever allowed.".into()),
-            div { class: "form-grid",
-                SettingsInput {
-                    label: "Backup directory",
-                    value: draft().backup_directory,
-                    hint: Some("Absolute; must sit OUTSIDE PGDATA."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.backup_directory = next),
-                }
-            }
-            Checkbox {
-                label: "Allow production backups (still requires confirming each one)".to_string(),
-                checked: draft().allow_production,
-                onchange: move |checked| edit_draft(draft, move |d| d.allow_production = checked),
-            }
-        }
-
-        Card {
-            title: "Security".to_string(),
-            hint: Some("Session lifetimes and where the .NET panel binds.".into()),
-            div { class: "form-grid",
-                SettingsInput {
-                    label: "Session days",
-                    value: draft().session_days,
-                    hint: Some("1–90; used when \"remember\" is off."),
-                    on_change: move |next| edit_draft(draft, move |d| d.session_days = next),
-                }
-                SettingsInput {
-                    label: "Remember-me days",
-                    value: draft().remember_days,
-                    hint: Some("1–90; used when \"remember\" is on."),
-                    on_change: move |next| edit_draft(draft, move |d| d.remember_days = next),
-                }
-                SettingsInput {
-                    label: "Panel bind address",
-                    value: draft().bind_address,
-                    hint: Some("IPv4, e.g. 127.0.0.1."),
-                    mono: true,
-                    on_change: move |next| edit_draft(draft, move |d| d.bind_address = next),
-                }
-                SettingsInput {
-                    label: "Panel port",
-                    value: draft().admin_port,
-                    hint: Some("The .NET panel port (5240)."),
-                    on_change: move |next| edit_draft(draft, move |d| d.admin_port = next),
-                }
-            }
-        }
-    }
-}
-
 /// Draft -> typed config. Parse errors name the FIELD, because "invalid
 /// configuration" next to twenty fields tells nobody anything.
 fn build_config(draft: &SettingsDraft, current: &ManagerConfig) -> Result<ManagerConfig, String> {
@@ -3391,498 +3181,9 @@ enum BackupConfirm {
     Restore { backup: String, target: String },
 }
 
-#[component]
-fn BackupsPage(
-    config: ManagerConfig,
-    history: Vec<core::BackupRecord>,
-    loaded: bool,
-    can_manage: bool,
-    busy: Option<&'static str>,
-    on_create: EventHandler<(String, bool)>,
-    on_restore: EventHandler<(String, String)>,
-    on_verify: EventHandler<String>,
-    on_reload: EventHandler<()>,
-) -> Element {
-    // Default to the configured database, with "wms_test" as the safe
-    // fallback the CLI also uses — never silently default to production.
-    let default_database = {
-        let configured = config.postgres.database.trim().to_string();
-        if configured.is_empty() {
-            "wms_test".to_string()
-        } else {
-            configured
-        }
-    };
-    let mut database = use_signal(move || default_database);
-    let mut production_confirmed = use_signal(|| false);
-    let mut restore_path = use_signal(String::new);
-    let mut restore_target = use_signal(|| "wms_restore_check".to_string());
-    let mut pending = use_signal(|| None::<BackupConfirm>);
-
-    if !can_manage {
-        return rsx! {
-            PageHead {
-                title: "Backups",
-                sub: Some("Dump, verify and restore into a clone database".into()),
-            }
-            Forbidden {
-                title: "This screen needs the backup.manage permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    // The production marker is the DATABASE NAME, exactly as the service
-    // decides it — the UI must not invent a different rule.
-    let is_production = database().eq_ignore_ascii_case("wms");
-
-    let ask_create = move |_| {
-        let name = database().trim().to_string();
-        if is_production {
-            pending.set(Some(BackupConfirm::ProductionBackup { database: name }));
-        } else {
-            on_create.call((name, false));
-        }
-    };
-
-    let ask_restore = move |_| {
-        let backup = restore_path().trim().to_string();
-        let target = restore_target().trim().to_string();
-        if backup.is_empty() || target.is_empty() {
-            return;
-        }
-        pending.set(Some(BackupConfirm::Restore { backup, target }));
-    };
-
-    let confirm_open = pending().is_some();
-    let (confirm_title, confirm_message, confirm_label) = match pending() {
-        Some(BackupConfirm::ProductionBackup { database }) => (
-            "Back up the production database".to_string(),
-            format!(
-                "This creates a dump of \"{database}\" — the live database. It can take minutes and holds locks while pg_dump runs."
-            ),
-            "Create production backup".to_string(),
-        ),
-        Some(BackupConfirm::Restore { backup, target }) => (
-            "Restore into a clone database".to_string(),
-            format!(
-                "pg_restore will write \"{backup}\" into a NEW database \"{target}\". The file's SHA-256 is verified against the manager's history first. Production restore and live swap do not exist."
-            ),
-            "Restore clone".to_string(),
-        ),
-        None => (String::new(), String::new(), String::new()),
-    };
-
-    let rows: Vec<Row> = history
-        .iter()
-        .map(|record| {
-            let path = record.file_path.clone();
-            let restore_path_value = path.clone();
-            let cells = vec![
-                Cell::text(fmt_utc(record.created_at)),
-                Cell::text(record.database_name.clone()),
-                Cell::num(fmt_bytes(record.size_bytes)),
-                Cell::mono(format!(
-                    "{}…",
-                    &record.sha256[..record.sha256.len().min(16)]
-                )),
-                Cell::wrapped(record.file_path.clone()),
-            ];
-            Row::new(record.id.to_string(), cells).with_action(rsx! {
-                div { class: "card-actions",
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| on_verify.call(path.clone()),
-                        "Verify"
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| restore_path.set(restore_path_value.clone()),
-                        "Use for restore"
-                    }
-                }
-            })
-        })
-        .collect();
-
-    rsx! {
-        PageHead {
-            title: "Backups",
-            sub: Some("Dumps are hashed, recorded and verified before any restore.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh history"
-            }
-        }
-
-        div { class: "grid2",
-            Card {
-                title: "Create backup",
-                hint: Some("Never writes inside PGDATA; production dumps additionally need the config switch and a confirmation here.".into()),
-                Field {
-                    label: "Database name".to_string(),
-                    hint: Some("ASCII letters, digits and underscore.".into()),
-                    TextInput {
-                        value: "{database}",
-                        mono: true,
-                        aria_label: Some("Database name".into()),
-                        oninput: move |value| database.set(value),
-                    }
-                }
-                if is_production {
-                    div { class: "banner warn",
-                        span { class: "dot", "aria-hidden": "true" }
-                        span { class: "banner-text",
-                            if config.backup.allow_production_backup {
-                                "\"wms\" is the production database — the dump needs your confirmation."
-                            } else {
-                                "\"wms\" is the production database and allow_production_backup is OFF, so the service will refuse."
-                            }
-                        }
-                    }
-                    Checkbox {
-                        label: "I confirm a production backup of this database".to_string(),
-                        checked: production_confirmed(),
-                        onchange: move |checked| production_confirmed.set(checked),
-                    }
-                }
-                button {
-                    class: if is_production { "btn danger-solid" } else { "btn primary" },
-                    disabled: busy.is_some() || database().trim().is_empty(),
-                    onclick: ask_create,
-                    if busy == Some("backup") { "Dumping…" } else { "Create backup" }
-                }
-            }
-
-            Card {
-                title: "Restore into a clone".to_string(),
-                hint: Some("Only wms_restore_* targets are accepted. The source must be in this manager's history and its SHA-256 must match.".into()),
-                Field {
-                    label: "Backup file".to_string(),
-                    hint: Some("Pick one from the history with \"Use for restore\" — the service refuses paths it did not record.".into()),
-                    TextInput {
-                        value: "{restore_path}",
-                        mono: true,
-                        aria_label: Some("Backup file".into()),
-                        oninput: move |value| restore_path.set(value),
-                    }
-                }
-                Field {
-                    label: "Target clone database".to_string(),
-                    hint: Some("Must start with wms_restore_ (e.g. wms_restore_check).".into()),
-                    TextInput {
-                        value: "{restore_target}",
-                        mono: true,
-                        aria_label: Some("Target clone database".into()),
-                        oninput: move |value| restore_target.set(value),
-                    }
-                }
-                button {
-                    class: "btn danger-solid",
-                    disabled: busy.is_some()
-                        || restore_path().trim().is_empty()
-                        || restore_target().trim().is_empty(),
-                    onclick: ask_restore,
-                    if busy == Some("restore") { "Restoring…" } else { "Restore clone" }
-                }
-                p { class: "field-hint",
-                    "A restore runs pg_restore with --exit-on-error and can take minutes; the buttons stay disabled until it finishes."
-                }
-            }
-        }
-
-        Card {
-            title: "Backup history".to_string(),
-            hint: Some("Recorded by this manager, newest first.".into()),
-            actions: Some(rsx! {
-                if busy == Some("verify") {
-                    Spinner {}
-                }
-            }),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 4 }
-            } else if history.is_empty() {
-                EmptyState {
-                    title: "No backups recorded yet".to_string(),
-                    detail: Some("Create one above; the file, its SHA-256 and its size are recorded here.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "Created".into(),
-                        "Database".into(),
-                        "Size".into(),
-                        "SHA-256".into(),
-                        "File".into(),
-                    ],
-                    rows,
-                    wide: true,
-                }
-            }
-        }
-        ConfirmDialog {
-            open: confirm_open,
-            title: confirm_title,
-            message: confirm_message,
-            confirm_label,
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = pending();
-                pending.set(None);
-                match which {
-                    Some(BackupConfirm::ProductionBackup { database }) => {
-                        on_create.call((database, true))
-                    }
-                    Some(BackupConfirm::Restore { backup, target }) => {
-                        on_restore.call((backup, target))
-                    }
-                    None => {}
-                }
-            },
-            on_cancel: move |_| pending.set(None),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Audit log.
 // ---------------------------------------------------------------------------
-
-#[component]
-fn AuditPage(
-    entries: Vec<core::AuditEntry>,
-    audit_page: Option<core::AdminAuditPage>,
-    loaded: bool,
-    can_view: bool,
-    on_reload: EventHandler<()>,
-    on_search_audit: EventHandler<(String, u32)>,
-    is_sqlite: bool,
-    ws_page: Option<core::WorkspaceAuditPage>,
-    ws_loaded: bool,
-    on_reload_ws: EventHandler<()>,
-    on_search_ws: EventHandler<(String, String)>,
-) -> Element {
-    let mut audit_query_value = use_signal(String::new);
-    let mut ws_entity_value = use_signal(String::new);
-    let mut ws_query_value = use_signal(String::new);
-    let audit_page_no_signal = use_signal(|| 1u32);
-    if !can_view {
-        return rsx! {
-            PageHead {
-                title: "Audit log",
-                sub: Some("Append-only administration history".into()),
-            }
-            Forbidden {
-                title: "This screen needs the audit.view permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    let rows: Vec<Row> = entries
-        .iter()
-        .map(|entry| {
-            let cells = vec![
-                Cell::text(fmt_utc(entry.created_at)),
-                Cell::text(entry.actor_name.clone()),
-                Cell::mono(entry.action.clone()),
-                Cell::text(entry.target.clone().unwrap_or_else(|| "—".into())),
-                Cell::wrapped(entry.detail.clone().unwrap_or_else(|| "—".into())),
-            ];
-            Row::new(entry.id.to_string(), cells)
-        })
-        .collect();
-
-    // The application's own trail: what app accounts did to projects, roles
-    // and accounts. Kept as a SEPARATE table — merging it with the manager
-    // audit would invite reading one as the other, and they audit different
-    // worlds (admin_* here, audit_log of the WMS application there).
-    let ws_rows: Vec<Row> = ws_page
-        .as_ref()
-        .map(|page| {
-            page.items
-                .iter()
-                .map(|entry| {
-                    // No actor name means the write was made from a manager
-                    // surface (this window or the admin panel), whose actors
-                    // live outside app_user — say so instead of a blank cell.
-                    let actor = entry
-                        .actor_name
-                        .clone()
-                        .unwrap_or_else(|| "Manager (no app account)".into());
-                    let cells = vec![
-                        Cell::text(fmt_utc(entry.created_at)),
-                        Cell::mono(entry.entity.clone()),
-                        Cell::mono(entry.entity_id.clone()),
-                        Cell::mono(entry.action.clone()),
-                        Cell::text(actor),
-                    ];
-                    Row::new(entry.id.to_string(), cells)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let pager = audit_page
-        .clone()
-        .map(|page| (page.page, page.page_count, page.total));
-    rsx! {
-        PageHead {
-            title: "Audit log",
-            sub: Some(format!(
-                "Append-only administration history — the latest {AUDIT_LIMIT} entries per panel. Rows cannot be edited or deleted (database triggers refuse)."
-            )),
-            button {
-                class: "btn",
-                onclick: move |_| on_reload.call(()),
-                "Refresh manager audit"
-            }
-        }
-
-        div { class: "inline-form",
-            TextInput {
-                value: "{audit_query_value}",
-                aria_label: Some("Search the panel audit trail".into()),
-                placeholder: Some("Action / target / actor".into()),
-                oninput: move |value| audit_query_value.set(value),
-            }
-            button {
-                class: "btn",
-                onclick: move |_| on_search_audit.call((audit_query_value(), audit_page_no_signal())),
-                "Tìm"
-            }
-        }
-
-        Card {
-            title: "Manager entries".to_string(),
-            hint: Some("This window's own history: sign-ins, configuration saves, server start/stop, backups.".into()),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 6 }
-            } else if entries.is_empty() {
-                EmptyState {
-                    title: "No audit entries yet".to_string(),
-                    detail: Some("Every sign-in, configuration save, server start/stop and backup lands here.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "When".into(),
-                        "Actor".into(),
-                        "Action".into(),
-                        "Target".into(),
-                        "Detail".into(),
-                    ],
-                    rows,
-                    wide: true,
-                }
-
-            div { class: "btn-row",
-                if let Some((page_current, page_last, total)) = pager {
-                    button {
-                        class: "btn btn-sm",
-                        disabled: page_current <= 1,
-                        onclick: move |_| on_search_audit.call((audit_query_value(), page_current - 1)),
-                        "← Trước"
-                    }
-                    span { class: "muted small", "{total} hành động · trang {page_current}/{page_last}" }
-                    button {
-                        class: "btn btn-sm",
-                        disabled: page_current >= page_last,
-                        onclick: move |_| on_search_audit.call((audit_query_value(), page_current + 1)),
-                        "Sau →"
-                    }
-                }
-            }
-
-            }
-        }
-
-        Card {
-            title: "App audit (WMS application)".to_string(),
-            hint: Some("What the application accounts did to projects, roles and accounts — a DIFFERENT trail from the manager panel above. A row without an actor was made by the Manager or the admin panel, not by an app account.".into()),
-            actions: Some(rsx! {
-                div { class: "inline-form",
-                    select {
-                        class: "inp",
-                        "aria-label": "Entity",
-                        value: ws_entity_value(),
-                        onchange: move |event| ws_entity_value.set(event.value()),
-                        option { value: "", "— mọi bảng —" }
-                        option { value: "app_user", "app_user" }
-                        option { value: "project", "project" }
-                        option { value: "drawing", "drawing" }
-                        option { value: "material", "material" }
-                        option { value: "welder", "welder" }
-                        option { value: "certificate", "certificate" }
-                        option { value: "weld_map_row", "weld_map_row" }
-                    }
-                    TextInput {
-                        value: ws_query_value(),
-                        aria_label: Some("Tìm trong nhật ký app".into()),
-                        placeholder: Some("Tìm theo bản ghi / hành động…".into()),
-                        oninput: move |value| ws_query_value.set(value),
-                        onkeydown: move |event: dioxus::prelude::KeyboardEvent| {
-                            if event.key() == Key::Enter {
-                                on_search_ws.call((ws_entity_value(), ws_query_value()));
-                            }
-                        },
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        onclick: move |_| on_search_ws.call((ws_entity_value(), ws_query_value())),
-                        "Tìm"
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        onclick: move |_| on_reload_ws.call(()),
-                        "Refresh"
-                    }
-                }
-            }),
-            flush: true,
-            if is_sqlite {
-                ServerBanner {
-                    tone: PillTone::Warn,
-                    text: "Local SQLite mirror — changes do not affect the live application database.".to_string(),
-                }
-            }
-            if !ws_loaded {
-                Skeleton { rows: 6 }
-            } else if let Some(page) = ws_page.as_ref().filter(|page| !page.items.is_empty()) {
-                Table {
-                    columns: vec![
-                        "When".into(),
-                        "Entity".into(),
-                        "Entity id".into(),
-                        "Action".into(),
-                        "Actor".into(),
-                    ],
-                    rows: ws_rows,
-                    wide: true,
-                }
-                p { class: "field-hint",
-                    "Page {page.page}, showing {page.items.len()} of {page.total} entries. An empty actor means the change came from the Manager."
-                }
-            } else {
-                EmptyState {
-                    title: "No application audit entries yet".to_string(),
-                    detail: Some("Membership, role and account changes made in the application (or through this manager) are recorded there.".into()),
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Admin accounts: list, create, activate/deactivate, grant/revoke SuperAdmin.
@@ -3893,543 +3194,6 @@ enum AdminConfirm {
     Deactivate { user: core::AdminUser },
     RevokeSuper { user: core::AdminUser },
     GrantSuper { user: core::AdminUser },
-}
-
-#[component]
-fn AdminsPage(
-    admins: Vec<core::AdminUser>,
-    loaded: bool,
-    can_manage: bool,
-    self_user_id: i64,
-    busy: Option<&'static str>,
-    on_reload: EventHandler<()>,
-    on_create: EventHandler<(String, String, String, bool)>,
-    on_set_active: EventHandler<(i64, String, bool, bool)>,
-    on_set_super: EventHandler<(i64, String, bool, bool)>,
-    on_edit_display: EventHandler<(i64, String, bool, bool)>,
-    on_reset_password: EventHandler<(i64, String)>,
-    on_unlock: EventHandler<i64>,
-    roles: Vec<AdminRoleRecord>,
-    grants_editor: Option<(i64, Vec<i64>, Vec<String>)>,
-    on_open_grants: EventHandler<i64>,
-    on_save_grants: EventHandler<(i64, Vec<i64>, Vec<String>)>,
-    on_close_grants: EventHandler<()>,
-) -> Element {
-    let mut create_open = use_signal(|| false);
-    let mut edit_for = use_signal(|| None::<core::AdminUser>);
-    let mut edit_display = use_signal(String::new);
-    let mut reset_for = use_signal(|| None::<core::AdminUser>);
-    let mut reset_password = use_signal(String::new);
-    let mut grant_role_ids = use_signal(std::collections::BTreeSet::<i64>::new);
-    let mut grant_permissions = use_signal(std::collections::BTreeSet::<String>::new);
-    let mut new_username = use_signal(String::new);
-    let mut new_display = use_signal(String::new);
-    let mut new_password = use_signal(String::new);
-    let mut new_super = use_signal(|| false);
-    let mut create_error = use_signal(|| None::<String>);
-    let mut grant_editor = use_signal(|| grants_editor.clone());
-    let role_list: Vec<(i64, String)> = roles
-        .iter()
-        .map(|role| {
-            (
-                role.id,
-                format!("{} — {} holder(s)", role.name, role.member_count),
-            )
-        })
-        .collect();
-    let mut pending = use_signal(|| None::<AdminConfirm>);
-
-    if !can_manage {
-        return rsx! {
-            PageHead {
-                title: "Admin accounts",
-                sub: Some("Who may open this manager".into()),
-            }
-            Forbidden {
-                title: "This screen needs the admins.manage permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    let now = Utc::now();
-    let grants_editor_ref = grants_editor.clone();
-    let _roles_for_dialog = roles.clone();
-    let rows: Vec<Row> = admins
-        .iter()
-        .map(|user| {
-            let is_self = user.id == self_user_id;
-            // A locked-but-active account is neither Active nor Disabled: it
-            // exists and cannot sign in for a while. The pill says which.
-            let state = if !user.is_active {
-                (PillTone::Neutral, "Disabled")
-            } else if user.locked_until.is_some_and(|until| until > now) {
-                (PillTone::Warn, "Locked")
-            } else {
-                (PillTone::Ok, "Active")
-            };
-            let mut cells = vec![
-                Cell::text(user.username.clone()),
-                Cell::text(user.display_name.clone()),
-                Cell::pill(
-                    if user.is_superadmin {
-                        PillTone::Info
-                    } else {
-                        PillTone::Neutral
-                    },
-                    if user.is_superadmin {
-                        "SuperAdmin"
-                    } else {
-                        "Admin"
-                    },
-                ),
-                Cell::pill(state.0, state.1),
-                Cell::text(
-                    user.last_login_at
-                        .map(fmt_utc)
-                        .unwrap_or_else(|| "Never".into()),
-                ),
-                Cell::text(fmt_utc(user.created_at)),
-            ];
-            if user.failed_attempts > 0 {
-                cells.push(Cell::num(user.failed_attempts.to_string()));
-            }
-
-            let action = if is_self {
-                // The database guard refuses self-changes anyway ("cannot
-                // disable yourself"); showing dead buttons would be worse
-                // than saying why the row has none.
-                let for_self = user.clone();
-                rsx! {
-                    div { class: "card-actions",
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| {
-                                edit_display.set(for_self.display_name.clone());
-                                edit_for.set(Some(for_self.clone()));
-                            },
-                            "Sửa tên…"
-                        }
-                        span { class: "pill neutral", "This is you" }
-                    }
-                }
-            } else {
-                let for_deactivate = user.clone();
-                let for_unlock = user.clone();
-                let for_edit = user.clone();
-                let for_reset = user.clone();
-                let for_activate = user.clone();
-                let for_super = user.clone();
-                let value = grants_editor_ref.clone();
-                let for_grants = user.clone();
-                rsx! {
-                    div { class: "card-actions",
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| {
-                                let existing = value.clone().unwrap_or((
-                                    for_grants.id, Vec::new(), Vec::new()
-                                ));
-                                grant_role_ids.set(existing.1.into_iter().collect());
-                                grant_permissions.set(existing.2.into_iter().collect());
-                                on_open_grants.call(for_grants.id);
-                            },
-                            "Grants…"
-                        }
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| {
-                                edit_display.set(for_edit.display_name.clone());
-                                edit_for.set(Some(for_edit.clone()));
-                            },
-                            "Sửa tên…"
-                        }
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| {
-                                reset_password.set(String::new());
-                                reset_for.set(Some(for_reset.clone()));
-                            },
-                            "Đặt mật khẩu…"
-                        }
-                        if user.failed_attempts > 0 || user.locked_until.is_some() {
-                            button {
-                                class: "btn ghost sm",
-                                disabled: busy.is_some(),
-                                onclick: move |_| on_unlock.call(for_unlock.id),
-                                "Mở khoá"
-                            }
-                        }
-                        if user.is_active {
-                            button {
-                                class: "btn ghost sm",
-                                disabled: busy.is_some(),
-                                onclick: move |_| {
-                                    pending.set(Some(AdminConfirm::Deactivate {
-                                        user: for_deactivate.clone(),
-                                    }));
-                                },
-                                "Deactivate…"
-                            }
-                        } else {
-                            // Activation is not destructive: one press, no dialog.
-                            button {
-                                class: "btn ghost sm",
-                                disabled: busy.is_some(),
-                                onclick: move |_| {
-                                    on_set_active.call((
-                                        for_activate.id,
-                                        for_activate.display_name.clone(),
-                                        true,
-                                        for_activate.is_superadmin,
-                                    ));
-                                },
-                                "Activate"
-                            }
-                        }
-                        if user.is_superadmin {
-                            button {
-                                class: "btn ghost sm",
-                                disabled: busy.is_some(),
-                                onclick: move |_| {
-                                    pending.set(Some(AdminConfirm::RevokeSuper {
-                                        user: for_super.clone(),
-                                    }));
-                                },
-                                "Revoke SuperAdmin…"
-                            }
-                        } else {
-                            button {
-                                class: "btn ghost sm",
-                                disabled: busy.is_some(),
-                                onclick: move |_| {
-                                    pending.set(Some(AdminConfirm::GrantSuper {
-                                        user: for_super.clone(),
-                                    }));
-                                },
-                                "Grant SuperAdmin…"
-                            }
-                        }
-                    }
-                }
-            };
-
-            Row::new(user.id.to_string(), cells).with_action(action)
-        })
-        .collect();
-
-    let confirm_open = pending().is_some();
-    let (confirm_title, confirm_message, confirm_label) = match pending() {
-        Some(AdminConfirm::Deactivate { user }) => (
-            format!("Deactivate {}", user.username),
-            "The account can no longer sign in, and every manager session it holds is revoked immediately. You cannot deactivate yourself, and the manager refuses to weaken the last active SuperAdmin.".to_string(),
-            "Deactivate".to_string(),
-        ),
-        Some(AdminConfirm::RevokeSuper { user }) => (
-            format!("Revoke SuperAdmin from {}", user.username),
-            "The account keeps signing in but loses the bypass-everything role. Make sure another active SuperAdmin remains — the manager refuses to weaken the last one.".to_string(),
-            "Revoke SuperAdmin".to_string(),
-        ),
-        Some(AdminConfirm::GrantSuper { user }) => (
-            format!("Grant SuperAdmin to {}", user.username),
-            "SuperAdmin bypasses every permission check in this manager, including account changes and production backups.".to_string(),
-            "Grant SuperAdmin".to_string(),
-        ),
-        None => (String::new(), String::new(), String::new()),
-    };
-
-    let submit_create = move |_| {
-        create_error.set(None);
-        let name = new_username().trim().to_string();
-        let display = new_display().trim().to_string();
-        let pass = new_password();
-        if name.is_empty() || pass.chars().count() < 8 {
-            create_error.set(Some(
-                "A username is required and the password needs at least 8 characters.".into(),
-            ));
-            return;
-        }
-        on_create.call((name, pass, display, new_super()));
-        // The dialog closes now and the password is dropped: the toast
-        // reports the outcome, and a duplicate-name failure is re-openable
-        // without the secret sitting in a box.
-        new_password.set(String::new());
-        new_super.set(false);
-        create_open.set(false);
-    };
-
-    rsx! {
-        PageHead {
-            title: "Admin accounts",
-            sub: Some("Who may open this manager. Separate from the app's own accounts (app_user) — the two are never mixed.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh"
-            }
-            button {
-                class: "btn primary",
-                disabled: busy.is_some(),
-                onclick: move |_| {
-                    create_error.set(None);
-                    create_open.set(true);
-                },
-                "Create admin"
-            }
-        }
-
-        Card {
-            title: "Accounts",
-            hint: Some("Deactivating revokes sessions immediately; the last active SuperAdmin cannot be weakened.".into()),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 4 }
-            } else if admins.is_empty() {
-                EmptyState {
-                    title: "No admin accounts".to_string(),
-                    detail: Some("Create one with the button above.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "Username".into(),
-                        "Display name".into(),
-                        "Role".into(),
-                        "State".into(),
-                        "Last sign-in".into(),
-                        "Created".into(),
-                        "Failed".into(),
-                    ],
-                    rows,
-                    wide: true,
-                }
-            }
-        }
-
-        if create_open() {
-            Dialog {
-                title: "Create an admin account".to_string(),
-                detail: Some("Separate from the app's own accounts.".into()),
-                on_close: move |_| create_open.set(false),
-                children: rsx! {
-                    if let Some(error) = create_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "Username".to_string(),
-                        TextInput {
-                            value: "{new_username}",
-                            aria_label: Some("Username".into()),
-                            oninput: move |value| new_username.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Display name",
-                        hint: Some("Empty means the username.".into()),
-                        TextInput {
-                            value: "{new_display}",
-                            aria_label: Some("Display name".into()),
-                            oninput: move |value| new_display.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Password",
-                        hint: Some("8–256 characters.".into()),
-                        TextInput {
-                            value: "{new_password}",
-                            password: true,
-                            aria_label: Some("Password".into()),
-                            oninput: move |value| new_password.set(value),
-                        }
-                    }
-                    Checkbox {
-                        label: "SuperAdmin (bypasses every permission check)".to_string(),
-                        checked: new_super(),
-                        onchange: move |checked| new_super.set(checked),
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| create_open.set(false),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_create,
-                        if busy == Some("admins.create") { "Creating…" } else { "Create admin" }
-                    }
-                }),
-            }
-        }
-
-        if grants_editor.is_some() {
-            Dialog {
-                title: "Panel roles and direct permissions".to_string(),
-                detail: Some("Changing access revokes every manager session of this account. SuperAdmin already has the whole catalogue; the pickers apply to non-SuperAdmin accounts.".into()),
-                on_close: move |_| grant_editor.set(None),
-                children: rsx! {
-                    for (role_id, role_label) in role_list.clone() {
-                        Checkbox {
-                            label: role_label,
-                            checked: grant_editor().as_ref().is_some_and(|entry| entry.1.contains(&role_id)),
-                            onchange: move |checked| {
-                                let Some((id, mut roles, permissions)) = grant_editor() else { return };
-                                if checked { roles.push(role_id); } else { roles.retain(|value| *value != role_id); }
-                                grant_editor.set(Some((id, roles, permissions)));
-                            },
-                        }
-                    }
-                    for key in access::ALL_PERMISSIONS.iter() {
-                        Checkbox {
-                            label: format!("{} — {}", panel_permission_label(key), key),
-                            checked: grant_editor().as_ref().is_some_and(|entry| entry.2.contains(&key.to_string())),
-                            onchange: move |checked| {
-                                let Some((id, roles, mut permissions)) = grant_editor() else { return };
-                                if checked { permissions.push(key.to_string()); } else { permissions.retain(|value| value != *key); }
-                                grant_editor.set(Some((id, roles, permissions)));
-                            },
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn primary",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            if let Some((id, roles, permissions)) = grant_editor() {
-                                on_save_grants.call((id, roles, permissions));
-                            }
-                            grant_editor.set(None);
-                            on_close_grants.call(());
-                        },
-                        "Save grants"
-                    }
-                }),
-            }
-        }
-
-
-        if edit_for().is_some() {
-            Dialog {
-                title: "Sửa tên hiển thị".to_string(),
-                detail: Some("Thay đổi được áp dụng ngay và thu hồi phiên của tài khoản này.".into()),
-                on_close: move |_| edit_for.set(None),
-                children: rsx! {
-                    Field {
-                        label: "Tên hiển thị".to_string(),
-                        TextInput {
-                            value: "{edit_display}",
-                            aria_label: Some("Display name".into()),
-                            oninput: move |value| edit_display.set(value),
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button { class: "btn", r#type: "button", onclick: move |_| edit_for.set(None), "Cancel" }
-                    button {
-                        class: "btn primary",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            if let Some(user) = edit_for() {
-                                on_edit_display.call((
-                                    user.id,
-                                    edit_display(),
-                                    user.is_active,
-                                    user.is_superadmin,
-                                ));
-                            }
-                            edit_for.set(None);
-                        },
-                        "Lưu"
-                    }
-                }),
-            }
-        }
-
-        if reset_for().is_some() {
-            Dialog {
-                title: "Đặt mật khẩu mới".to_string(),
-                detail: Some("Mọi phiên của tài khoản này sẽ bị thu hồi ngay.".into()),
-                on_close: move |_| reset_for.set(None),
-                children: rsx! {
-                    Field {
-                        label: "Mật khẩu mới (tối thiểu 8 ký tự)".to_string(),
-                        TextInput {
-                            value: "{reset_password}",
-                            password: true,
-                            aria_label: Some("New password".into()),
-                            oninput: move |value| reset_password.set(value),
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button { class: "btn", r#type: "button", onclick: move |_| reset_for.set(None), "Cancel" }
-                    button {
-                        class: "btn primary",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            if let Some(user) = reset_for() {
-                                on_reset_password.call((user.id, reset_password()));
-                            }
-                            reset_for.set(None);
-                        },
-                        "Đặt lại"
-                    }
-                }),
-            }
-        }
-
-
-        ConfirmDialog {
-            open: confirm_open,
-            title: confirm_title,
-            message: confirm_message,
-            confirm_label,
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = pending();
-                pending.set(None);
-                match which {
-                    Some(AdminConfirm::Deactivate { user }) => on_set_active.call((
-                        user.id,
-                        user.display_name.clone(),
-                        false,
-                        user.is_superadmin,
-                    )),
-                    Some(AdminConfirm::RevokeSuper { user }) => on_set_super.call((
-                        user.id,
-                        user.display_name.clone(),
-                        false,
-                        user.is_active,
-                    )),
-                    Some(AdminConfirm::GrantSuper { user }) => on_set_super.call((
-                        user.id,
-                        user.display_name.clone(),
-                        true,
-                        user.is_active,
-                    )),
-                    None => {}
-                }
-            },
-            on_cancel: move |_| pending.set(None),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4541,350 +3305,6 @@ struct MemberRemove {
     project_code: String,
 }
 
-#[component]
-fn MembersPage(
-    is_sqlite: bool,
-    can_manage: bool,
-    projects: Vec<core::ProjectLite>,
-    members: Vec<core::Membership>,
-    user_projects: Vec<core::UserProject>,
-    user_projects_loaded: bool,
-    pick_users: Vec<core::AppUserLite>,
-    pick_roles: Vec<core::AppRoleLite>,
-    selected: Option<i64>,
-    loaded: bool,
-    members_loaded: bool,
-    pickers_loaded: bool,
-    busy: Option<&'static str>,
-    on_select: EventHandler<i64>,
-    on_select_user: EventHandler<i64>,
-    on_assign: EventHandler<(i64, i64, i64)>,
-    on_remove: EventHandler<(i64, i64)>,
-    on_reload: EventHandler<()>,
-) -> Element {
-    let mut assign_open = use_signal(|| false);
-    let mut assign_user = use_signal(|| None::<i64>);
-    let mut assign_role = use_signal(|| None::<i64>);
-    let mut assign_error = use_signal(|| None::<String>);
-    let mut pending_remove = use_signal(|| None::<MemberRemove>);
-    let mut member_tab = use_signal(|| 0u8);
-    let mut user_select = use_signal(|| None::<i64>);
-
-    if !can_manage {
-        return rsx! {
-            PageHead {
-                title: "Members",
-                sub: Some("Who works on which project, and as what role".into()),
-            }
-            Forbidden {
-                title: "This screen needs the members.manage permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    // rsx bodies cannot hold `let`: everything the markup interpolates is
-    // decided here, before the body.
-    let selected_project = selected.and_then(|id| projects.iter().find(|p| p.id == id).cloned());
-    let selected_code = selected_project
-        .as_ref()
-        .map(|project| project.code.clone())
-        .unwrap_or_else(|| "—".into());
-    let members_title = format!("Members of {selected_code}");
-    // Only ACTIVE accounts take on new project work. The backend returns the
-    // whole org on purpose (the accounts screen needs everyone); the picker
-    // narrows it here, exactly as the assign dialog promises.
-    let assignable: Vec<&core::AppUserLite> =
-        pick_users.iter().filter(|user| user.is_active).collect();
-
-    let member_rows: Vec<Row> = members
-        .iter()
-        .map(|member| {
-            let for_remove = MemberRemove {
-                user_id: member.user_id,
-                username: member.username.clone(),
-                project_id: selected.unwrap_or_default(),
-                project_code: selected_project
-                    .as_ref()
-                    .map(|project| project.code.clone())
-                    .unwrap_or_default(),
-            };
-            Row::new(
-                member.user_id.to_string(),
-                vec![
-                    Cell::text(member.username.clone()),
-                    Cell::text(member.display_name.clone()),
-                    Cell::pill(PillTone::Info, member.role_name.clone()),
-                    Cell::text(fmt_utc(member.created_at)),
-                ],
-            )
-            .with_action(rsx! {
-                button {
-                    class: "btn ghost sm",
-                    disabled: busy.is_some(),
-                    onclick: move |_| pending_remove.set(Some(for_remove.clone())),
-                    "Remove…"
-                }
-            })
-        })
-        .collect();
-
-    let submit_assign = move |_| {
-        assign_error.set(None);
-        let Some(user_id) = assign_user() else {
-            assign_error.set(Some("Choose an account to assign.".into()));
-            return;
-        };
-        let Some(role_id) = assign_role() else {
-            assign_error.set(Some("Choose a project role.".into()));
-            return;
-        };
-        let Some(project_id) = selected else {
-            assign_error.set(Some("Choose a project first.".into()));
-            return;
-        };
-        on_assign.call((user_id, project_id, role_id));
-        assign_open.set(false);
-    };
-
-    rsx! {
-        PageHead {
-            title: "Members",
-            sub: Some("Project membership lives in the application database; a role change applies to the user's very next request.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh"
-            }
-            button {
-                class: "btn primary",
-                disabled: busy.is_some() || selected.is_none() || !pickers_loaded,
-                onclick: move |_| {
-                    assign_error.set(None);
-                    assign_user.set(None);
-                    assign_role.set(None);
-                    assign_open.set(true);
-                },
-                "Assign member…"
-            }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
-        }
-
-        div { class: "tabs",
-            button { class: "tab", onclick: move |_| member_tab.set(0), "Theo dự án" }
-            button { class: "tab", onclick: move |_| member_tab.set(1), "Theo người dùng" }
-        }
-        if member_tab() == 1 {
-            Card {
-                title: "Dự án của người dùng".to_string(),
-                flush: true,
-                div { class: "inline-form",
-                    select {
-                        class: "inp",
-                        "aria-label": "User",
-                        value: user_select().map(|id| id.to_string()).unwrap_or_default(),
-                        onchange: move |event| {
-                            if let Ok(id) = event.value().parse::<i64>() {
-                                user_select.set(Some(id));
-                                on_select_user.call(id);
-                            }
-                        },
-                        option { value: "", "Chọn người dùng…" }
-                        for user in pick_users.iter() {
-                            option { value: "{user.id}", "{user.username} — {user.display_name}" }
-                        }
-                    }
-                }
-                if !user_projects_loaded {
-                    Skeleton { rows: 3 }
-                } else if user_projects.is_empty() {
-                    p { class: "muted", "Người này chưa ở dự án nào." }
-                } else {
-                    Table {
-                        columns: vec!["Dự án".to_string(), "Tên".to_string(), "Vai trò".to_string()],
-                        rows: user_projects.iter().map(|project| Row::new(project.project_id.to_string(), vec![Cell::mono(&project.code), Cell::text(&project.name), Cell::text(&project.role_name)])).collect(),
-                    }
-                }
-            }
-        } else {
-        Card {
-            title: "Project".to_string(),
-            hint: Some("Roles are per project: the same person can be an Operator here and a viewer elsewhere.".into()),
-            if projects.is_empty() && loaded {
-                EmptyState {
-                    title: "No projects in this store".to_string(),
-                    detail: Some("This manager assigns roles to projects that already exist in the WMS application — create the project there first.".into()),
-                }
-            } else {
-                Field {
-                    label: "Project".to_string(),
-                    select {
-                        class: "inp",
-                        "aria-label": "Project",
-                        value: selected.map(|id| id.to_string()).unwrap_or_default(),
-                        onchange: move |event| {
-                            if let Ok(id) = event.value().parse::<i64>() {
-                                on_select.call(id);
-                            }
-                        },
-                        if selected.is_none() {
-                            option { value: "", disabled: true, "Choose a project…" }
-                        }
-                        for project in projects.iter() {
-                            option {
-                                key: "{project.id}",
-                                value: "{project.id}",
-                                selected: selected == Some(project.id),
-                                "{project.code} — {project.name} ({project.member_count} members)"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        }
-
-        Card {
-            title: members_title,
-            hint: Some("Removing a member revokes every permission this project granted them, immediately.".into()),
-            flush: true,
-            if !members_loaded {
-                Skeleton { rows: 4 }
-            } else if members.is_empty() {
-                EmptyState {
-                    title: "No members in this project yet".to_string(),
-                    detail: Some("Use \"Assign member…\" to give an application account a role on this project.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "Username".into(),
-                        "Display name".into(),
-                        "Role".into(),
-                        "Joined".into(),
-                    ],
-                    rows: member_rows,
-                    wide: true,
-                }
-            }
-        }
-
-        if assign_open() {
-            Dialog {
-                title: format!("Assign a member to {selected_code}"),
-                detail: Some("The chosen role applies immediately — no cache, no waiting.".into()),
-                on_close: move |_| assign_open.set(false),
-                children: rsx! {
-                    if let Some(error) = assign_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    if pickers_loaded {
-                        Field {
-                            label: "Account".to_string(),
-                            hint: Some("Only active accounts can take new project work.".into()),
-                            select {
-                                class: "inp",
-                                "aria-label": "Account",
-                                value: assign_user().map(|id| id.to_string()).unwrap_or_default(),
-                                onchange: move |event| assign_user.set(event.value().parse::<i64>().ok()),
-                                if assign_user().is_none() {
-                                    option { value: "", disabled: true, "Choose an account…" }
-                                }
-                                for user in assignable.iter() {
-                                    option {
-                                        key: "{user.id}",
-                                        value: "{user.id}",
-                                        selected: assign_user() == Some(user.id),
-                                        "{user.username} — {user.display_name}"
-                                    }
-                                }
-                            }
-                        }
-                        Field {
-                            label: "Project role".to_string(),
-                            hint: Some("Editing a role later changes every project that uses it.".into()),
-                            select {
-                                class: "inp",
-                                "aria-label": "Project role",
-                                value: assign_role().map(|id| id.to_string()).unwrap_or_default(),
-                                onchange: move |event| assign_role.set(event.value().parse::<i64>().ok()),
-                                if assign_role().is_none() {
-                                    option { value: "", disabled: true, "Choose a role…" }
-                                }
-                                for role in pick_roles.iter() {
-                                    option {
-                                        key: "{role.id}",
-                                        value: "{role.id}",
-                                        selected: assign_role() == Some(role.id),
-                                        "{role.name}"
-                                    }
-                                }
-                            }
-                        }
-                        p { class: "field-hint",
-                            "Assigning someone who is already a member CHANGES their role — the backend upserts, so there is no duplicate row to fear."
-                        }
-                    } else {
-                        p { class: "field-hint", "Loading the account and role lists…" }
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| assign_open.set(false),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some() || !pickers_loaded,
-                        onclick: submit_assign,
-                        if busy == Some("members.assign") { "Assigning…" } else { "Assign member" }
-                    }
-                }),
-            }
-        }
-
-        ConfirmDialog {
-            open: pending_remove().is_some(),
-            title: match pending_remove() {
-                Some(remove) => format!("Remove {} from {}", remove.username, remove.project_code),
-                None => String::new(),
-            },
-            message: match pending_remove() {
-                Some(remove) => format!(
-                    "{} loses every permission {} granted them — their next request in that project is refused. Their account and their other projects are untouched.",
-                    remove.username, remove.project_code
-                ),
-                None => String::new(),
-            },
-            confirm_label: "Remove member".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = pending_remove();
-                pending_remove.set(None);
-                if let Some(remove) = which {
-                    on_remove.call((remove.user_id, remove.project_id));
-                }
-            },
-            on_cancel: move |_| pending_remove.set(None),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Roles
 // ---------------------------------------------------------------------------
@@ -4906,348 +3326,6 @@ struct RoleDraft {
 struct RoleConfirm {
     id: i64,
     name: String,
-}
-
-#[component]
-fn RolesPage(
-    is_sqlite: bool,
-    can_manage: bool,
-    roles: Vec<core::AppRoleRecord>,
-    loaded: bool,
-    busy: Option<&'static str>,
-    on_reload: EventHandler<()>,
-    on_create: EventHandler<(String, String, Vec<String>)>,
-    on_update: EventHandler<(i64, String, String, bool, Vec<String>)>,
-    on_delete: EventHandler<i64>,
-) -> Element {
-    let mut dialog = use_signal(|| None::<RoleDraft>);
-    let mut dialog_error = use_signal(|| None::<String>);
-    let mut pending_delete = use_signal(|| None::<RoleConfirm>);
-
-    if !can_manage {
-        return rsx! {
-            PageHead {
-                title: "Roles",
-                sub: Some("The project-role catalogue and its permission set".into()),
-            }
-            Forbidden {
-                title: "This screen needs the roles.manage permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    let role_rows: Vec<Row> = roles
-        .iter()
-        .map(|role| {
-            let for_edit = role.clone();
-            let for_delete = role.clone();
-            Row::new(
-                role.id.to_string(),
-                vec![
-                    Cell::mono(role.key.clone()),
-                    Cell::text(role.name.clone()),
-                    Cell::pill(
-                        if role.is_system {
-                            PillTone::Info
-                        } else {
-                            PillTone::Neutral
-                        },
-                        if role.is_system { "System" } else { "—" },
-                    ),
-                    Cell::pill(
-                        if role.is_active {
-                            PillTone::Ok
-                        } else {
-                            PillTone::Neutral
-                        },
-                        if role.is_active { "Active" } else { "Inactive" },
-                    ),
-                    Cell::num(role.member_count.to_string()),
-                    // Counted against the CODE catalogue, the same keys the
-                    // dialog offers — never against whatever the row holds.
-                    Cell::num(format!(
-                        "{}/{}",
-                        role.permissions.iter().filter(|key| is_known(key)).count(),
-                        ALL_KEYS.len()
-                    )),
-                ],
-            )
-            .with_action(rsx! {
-                div { class: "card-actions",
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            dialog_error.set(None);
-                            dialog.set(Some(RoleDraft {
-                                id: Some(for_edit.id),
-                                name: for_edit.name.clone(),
-                                description: for_edit.description.clone(),
-                                is_active: for_edit.is_active,
-                                is_system: for_edit.is_system,
-                                // Unknown keys cannot be checked (they are not
-                                // in the catalogue) and the backend drops them
-                                // on write anyway.
-                                keys: for_edit
-                                    .permissions
-                                    .iter()
-                                    .filter(|key| is_known(key))
-                                    .cloned()
-                                    .collect(),
-                            }));
-                        },
-                        "Edit…"
-                    }
-                    if role.is_system {
-                        span { class: "pill neutral", "System — update only" }
-                    } else if role.member_count > 0 {
-                        span { class: "pill neutral", "In use" }
-                    } else {
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| {
-                                pending_delete.set(Some(RoleConfirm {
-                                    id: for_delete.id,
-                                    name: for_delete.name.clone(),
-                                }));
-                            },
-                            "Delete…"
-                        }
-                    }
-                }
-            })
-        })
-        .collect();
-
-    let mut toggle_key = move |key: &'static str| {
-        if let Some(mut draft) = dialog() {
-            if draft.keys.contains(key) {
-                draft.keys.remove(key);
-            } else {
-                draft.keys.insert(key.to_string());
-            }
-            dialog.set(Some(draft));
-        }
-    };
-
-    let submit_role = move |_| {
-        dialog_error.set(None);
-        let Some(draft) = dialog() else {
-            return;
-        };
-        let name = draft.name.trim().to_string();
-        if name.is_empty() {
-            dialog_error.set(Some("Enter a role name.".into()));
-            return;
-        }
-        // The catalogue is code: anything outside ALL_KEYS is dropped here AND
-        // at the backend (belt and braces), so a stale table row can never
-        // widen a role through this screen.
-        let keys: Vec<String> = draft
-            .keys
-            .iter()
-            .filter(|key| is_known(key))
-            .cloned()
-            .collect();
-        let description = draft.description.trim().to_string();
-        match draft.id {
-            None => on_create.call((name, description, keys)),
-            Some(id) => on_update.call((id, name, description, draft.is_active, keys)),
-        }
-        dialog.set(None);
-    };
-
-    let editing = dialog();
-    let groups = perm_groups();
-
-    rsx! {
-        PageHead {
-            title: "Roles",
-            sub: Some("A role's permission set applies to every member of every project that uses it, immediately on save.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh"
-            }
-            button {
-                class: "btn primary",
-                disabled: busy.is_some(),
-                onclick: move |_| {
-                    dialog_error.set(None);
-                    dialog.set(Some(RoleDraft {
-                        id: None,
-                        name: String::new(),
-                        description: String::new(),
-                        is_active: true,
-                        is_system: false,
-                        keys: BTreeSet::new(),
-                    }));
-                },
-                "Create role…"
-            }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
-        }
-
-        Card {
-            title: "Role catalogue".to_string(),
-            hint: Some("System roles come with the schema: they can be updated, never deleted. A role with members cannot be deleted either — remove its members first.".into()),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 4 }
-            } else if roles.is_empty() {
-                EmptyState {
-                    title: "No project roles yet".to_string(),
-                    detail: Some("Create a role, tick the permissions it grants, then assign it on the Members screen.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "Key".into(),
-                        "Name".into(),
-                        "System".into(),
-                        "Active".into(),
-                        "Members".into(),
-                        "Permissions".into(),
-                    ],
-                    rows: role_rows,
-                    wide: true,
-                }
-            }
-        }
-
-        if let Some(draft) = editing {
-            Dialog {
-                title: if draft.id.is_some() {
-                    format!("Edit role {}", draft.name)
-                } else {
-                    "Create a project role".to_string()
-                },
-                detail: Some("The permission set applies to every member immediately after saving.".into()),
-                on_close: move |_| dialog.set(None),
-                children: rsx! {
-                    if let Some(error) = dialog_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "Role name".to_string(),
-                        TextInput {
-                            value: "{draft.name}",
-                            aria_label: Some("Role name".into()),
-                            oninput: move |value| {
-                                if let Some(mut next) = dialog() {
-                                    next.name = value;
-                                    dialog.set(Some(next));
-                                }
-                            },
-                        }
-                    }
-                    Field {
-                        label: "Description".to_string(),
-                        hint: Some("One line on what this role is for.".into()),
-                        TextInput {
-                            value: "{draft.description}",
-                            aria_label: Some("Description".into()),
-                            oninput: move |value| {
-                                if let Some(mut next) = dialog() {
-                                    next.description = value;
-                                    dialog.set(Some(next));
-                                }
-                            },
-                        }
-                    }
-                    Checkbox {
-                        label: "Active (assignable to members)".to_string(),
-                        checked: draft.is_active,
-                        onchange: move |checked| {
-                            if let Some(mut next) = dialog() {
-                                next.is_active = checked;
-                                dialog.set(Some(next));
-                            }
-                        },
-                    }
-                    div { style: "display:flex; flex-direction:column; gap:4px; padding-top:8px;",
-                        p { class: "field-hint",
-                            "Permissions come from the code catalogue ({ALL_KEYS_LEN} keys). Reserved keys stay assignable for migration continuity, but the server does not enforce them yet."
-                        }
-                        for (group, keys) in groups.into_iter() {
-                            div { key: "{group}",
-                                span { class: "field-label", "{group}" }
-                                div { style: "display:flex; flex-direction:column; gap:2px; padding:4px 0;",
-                                    for key in keys.into_iter() {
-                                        Checkbox {
-                                            key: "{key}",
-                                            label: permission_checkbox_label(key),
-                                            checked: draft.keys.contains(key),
-                                            onchange: move |_| toggle_key(key),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| dialog.set(None),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_role,
-                        if draft.id.is_some() {
-                            if busy == Some("roles.update") { "Saving…" } else { "Save role" }
-                        } else if busy == Some("roles.create") {
-                            "Creating…"
-                        } else {
-                            "Create role"
-                        }
-                    }
-                }),
-            }
-        }
-
-        ConfirmDialog {
-            open: pending_delete().is_some(),
-            title: match pending_delete() {
-                Some(role) => format!("Delete role {}", role.name),
-                None => String::new(),
-            },
-            message: match pending_delete() {
-                Some(role) => format!(
-                    "The role \"{}\" and its permission set disappear. Only a role with no members can be deleted; this cannot be undone.",
-                    role.name
-                ),
-                None => String::new(),
-            },
-            confirm_label: "Delete role".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = pending_delete();
-                pending_delete.set(None);
-                if let Some(role) = which {
-                    on_delete.call(role.id);
-                }
-            },
-            on_cancel: move |_| pending_delete.set(None),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5279,575 +3357,6 @@ struct UserResetConfirm {
     password: String,
 }
 
-#[component]
-fn AccountsPage(
-    is_sqlite: bool,
-    can_manage: bool,
-    users: Vec<core::AppUser>,
-    loaded: bool,
-    busy: Option<&'static str>,
-    on_reload: EventHandler<()>,
-    on_create: EventHandler<(String, String, AppRole, String)>,
-    on_update: EventHandler<(i64, String, AppRole, bool)>,
-    on_reset_password: EventHandler<(i64, String, String)>,
-    on_unlock: EventHandler<i64>,
-    on_revoke_all: EventHandler<(i64, String)>,
-    on_view_sessions: EventHandler<(i64, String)>,
-) -> Element {
-    let mut create_open = use_signal(|| false);
-    let mut new_username = use_signal(String::new);
-    let mut new_display = use_signal(String::new);
-    let mut new_password = use_signal(String::new);
-    let mut new_role = use_signal(|| AppRole::Operator);
-    let mut create_error = use_signal(|| None::<String>);
-
-    let mut edit_for = use_signal(|| None::<core::AppUser>);
-    let mut edit_display = use_signal(String::new);
-    let mut edit_role = use_signal(|| AppRole::Operator);
-    let mut edit_active = use_signal(|| false);
-    let mut edit_error = use_signal(|| None::<String>);
-    let mut edit_confirm = use_signal(|| None::<UserEditConfirm>);
-
-    let mut reset_for = use_signal(|| None::<core::AppUser>);
-    let mut reset_password = use_signal(String::new);
-    let mut reset_error = use_signal(|| None::<String>);
-    let mut reset_confirm = use_signal(|| None::<UserResetConfirm>);
-
-    let mut revoke_for = use_signal(|| None::<core::AppUser>);
-
-    if !can_manage {
-        return rsx! {
-            PageHead {
-                title: "App accounts",
-                sub: Some("Who signs in to the WMS application".into()),
-            }
-            Forbidden {
-                title: "This screen needs the users.manage permission.",
-                detail: Some(
-                    "Your manager roles do not grant it; ask a SuperAdmin to assign it.".into(),
-                ),
-            }
-        };
-    }
-
-    let now = Utc::now();
-
-    let user_rows: Vec<Row> = users
-        .iter()
-        .map(|user| {
-            // Same three-state pill the admin accounts use: a locked-but-active
-            // account is neither Active nor Disabled, and the pill says which.
-            let state = if !user.is_active {
-                (PillTone::Neutral, "Disabled")
-            } else if user.locked_until.is_some_and(|until| until > now) {
-                (PillTone::Warn, "Locked")
-            } else {
-                (PillTone::Ok, "Active")
-            };
-            let for_edit = user.clone();
-            let for_reset = user.clone();
-            let for_unlock = user.id;
-            let for_revoke = user.clone();
-            let for_sessions = (user.id, user.username.clone());
-            let can_unlock =
-                user.locked_until.is_some_and(|until| until > now) || user.failed_attempts > 0;
-            Row::new(
-                user.id.to_string(),
-                vec![
-                    Cell::text(user.username.clone()),
-                    Cell::text(user.display_name.clone()),
-                    Cell::pill(
-                        if user.role == AppRole::Admin {
-                            PillTone::Info
-                        } else {
-                            PillTone::Neutral
-                        },
-                        user.role.as_str(),
-                    ),
-                    Cell::pill(state.0, state.1),
-                    Cell::num(user.failed_attempts.to_string()),
-                    Cell::wrapped(if user.project_codes.is_empty() {
-                        "—".into()
-                    } else {
-                        user.project_codes.join(", ")
-                    }),
-                    Cell::text(
-                        user.last_login_at
-                            .map(fmt_utc)
-                            .unwrap_or_else(|| "Never".into()),
-                    ),
-                ],
-            )
-            .with_action(rsx! {
-                div { class: "card-actions",
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            edit_error.set(None);
-                            edit_for.set(Some(for_edit.clone()));
-                            edit_display.set(for_edit.display_name.clone());
-                            edit_role.set(for_edit.role);
-                            edit_active.set(for_edit.is_active);
-                        },
-                        "Edit…"
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| {
-                            reset_error.set(None);
-                            reset_password.set(String::new());
-                            reset_for.set(Some(for_reset.clone()));
-                        },
-                        "Reset password…"
-                    }
-                    if can_unlock {
-                        // Unlocking is not destructive: one press, no dialog.
-                        button {
-                            class: "btn ghost sm",
-                            disabled: busy.is_some(),
-                            onclick: move |_| on_unlock.call(for_unlock),
-                            "Unlock"
-                        }
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| revoke_for.set(Some(for_revoke.clone())),
-                        "Revoke sessions…"
-                    }
-                    button {
-                        class: "btn ghost sm",
-                        disabled: busy.is_some(),
-                        onclick: move |_| on_view_sessions.call(for_sessions.clone()),
-                        "View sessions"
-                    }
-                }
-            })
-        })
-        .collect();
-
-    let submit_create = move |_| {
-        create_error.set(None);
-        let name = new_username().trim().to_string();
-        let display = new_display().trim().to_string();
-        let pass = new_password();
-        if name.is_empty() || pass.chars().count() < 8 {
-            create_error.set(Some(
-                "A username is required and the password needs at least 8 characters.".into(),
-            ));
-            return;
-        }
-        on_create.call((name, display, new_role(), pass));
-        // The dialog closes now and the password is dropped: the toast reports
-        // the outcome, and a duplicate-name failure is re-openable without the
-        // secret sitting in a box (the admin dialog's exact contract).
-        new_password.set(String::new());
-        new_username.set(String::new());
-        new_display.set(String::new());
-        new_role.set(AppRole::Operator);
-        create_open.set(false);
-    };
-
-    let submit_edit = move |_| {
-        edit_error.set(None);
-        let Some(user) = edit_for() else {
-            return;
-        };
-        let display = edit_display().trim().to_string();
-        if display.is_empty() {
-            edit_error.set(Some("Enter a display name.".into()));
-            return;
-        }
-        let role = edit_role();
-        let active = edit_active();
-        let deactivate = user.is_active && !active;
-        let demote = user.role == AppRole::Admin && role == AppRole::Operator;
-        if deactivate || demote {
-            edit_confirm.set(Some(UserEditConfirm {
-                id: user.id,
-                username: user.username.clone(),
-                display_name: display,
-                role,
-                is_active: active,
-                deactivate,
-                demote,
-            }));
-        } else {
-            on_update.call((user.id, display, role, active));
-            edit_for.set(None);
-        }
-    };
-
-    let confirm_edit = move |_| {
-        let Some(next) = edit_confirm() else {
-            return;
-        };
-        edit_confirm.set(None);
-        edit_for.set(None);
-        on_update.call((next.id, next.display_name, next.role, next.is_active));
-    };
-
-    let submit_reset = move |_| {
-        reset_error.set(None);
-        let Some(user) = reset_for() else {
-            return;
-        };
-        let pass = reset_password();
-        if pass.chars().count() < 8 {
-            reset_error.set(Some("The new password needs at least 8 characters.".into()));
-            return;
-        }
-        // Cleared NOW, before the confirm: even a cancelled confirmation
-        // leaves no password sitting in the field.
-        reset_password.set(String::new());
-        reset_confirm.set(Some(UserResetConfirm {
-            id: user.id,
-            username: user.username.clone(),
-            password: pass,
-        }));
-    };
-
-    let confirm_reset = move |_| {
-        let Some(next) = reset_confirm() else {
-            return;
-        };
-        reset_confirm.set(None);
-        reset_for.set(None);
-        on_reset_password.call((next.id, next.username, next.password));
-    };
-
-    // The edit confirm's words are assembled before rsx: two flags joining
-    // into one sentence is a let, not markup.
-    let edit_pending = edit_confirm();
-    let (edit_confirm_title, edit_confirm_message) = match edit_pending {
-        Some(ref next) => {
-            let mut parts = Vec::new();
-            if next.deactivate {
-                parts.push("the account can no longer sign in to the application");
-            }
-            if next.demote {
-                parts.push("the account loses every admin-only capability");
-            }
-            (
-                format!("Apply changes to {}?", next.username),
-                format!(
-                    "Saving takes effect immediately: {}. The backend still refuses to weaken the last active Admin — this dialog cannot override that guard.",
-                    parts.join(" and ")
-                ),
-            )
-        }
-        None => (String::new(), String::new()),
-    };
-
-    let reset_pending = reset_confirm();
-
-    rsx! {
-        PageHead {
-            title: "App accounts",
-            sub: Some("Separate from the manager admins (Admin accounts) — the two stores are never mixed.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh"
-            }
-            button {
-                class: "btn primary",
-                disabled: busy.is_some(),
-                onclick: move |_| {
-                    create_error.set(None);
-                    create_open.set(true);
-                },
-                "Create account"
-            }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
-        }
-
-        Card {
-            title: "Accounts".to_string(),
-            hint: Some("Failed sign-ins lock an account automatically; Unlock clears the counter. Resetting a password also clears the lockout and signs their devices out.".into()),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 4 }
-            } else if users.is_empty() {
-                EmptyState {
-                    title: "No application accounts".to_string(),
-                    detail: Some("Create one with the button above; the account signs in to the WMS application, not to this manager.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "Username".into(),
-                        "Display name".into(),
-                        "Role".into(),
-                        "State".into(),
-                        "Failed".into(),
-                        "Projects".into(),
-                        "Last sign-in".into(),
-                    ],
-                    rows: user_rows,
-                    wide: true,
-                }
-            }
-        }
-
-        if create_open() {
-            Dialog {
-                title: "Create an application account".to_string(),
-                detail: Some("Signs in to the WMS application; never grants manager access.".into()),
-                on_close: move |_| create_open.set(false),
-                children: rsx! {
-                    if let Some(error) = create_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "Username".to_string(),
-                        TextInput {
-                            value: "{new_username}",
-                            aria_label: Some("Username".into()),
-                            oninput: move |value| new_username.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Display name".to_string(),
-                        hint: Some("Empty means the username.".into()),
-                        TextInput {
-                            value: "{new_display}",
-                            aria_label: Some("Display name".into()),
-                            oninput: move |value| new_display.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Password".to_string(),
-                        hint: Some("8–256 characters.".into()),
-                        TextInput {
-                            value: "{new_password}",
-                            password: true,
-                            aria_label: Some("Password".into()),
-                            oninput: move |value| new_password.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Global role".to_string(),
-                        hint: Some("Admin manages accounts and pickers; Operator works within their per-project roles (Members screen).".into()),
-                        select {
-                            class: "inp",
-                            "aria-label": "Global role",
-                            value: new_role().as_str().to_string(),
-                            onchange: move |event| {
-                                if let Ok(role) = event.value().parse::<AppRole>() {
-                                    new_role.set(role);
-                                }
-                            },
-                            for role in AppRole::ALL {
-                                option {
-                                    key: "{role.as_str()}",
-                                    value: "{role.as_str()}",
-                                    selected: new_role() == role,
-                                    "{role.as_str()}"
-                                }
-                            }
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| create_open.set(false),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_create,
-                        if busy == Some("users.create") { "Creating…" } else { "Create account" }
-                    }
-                }),
-            }
-        }
-
-        if let Some(user) = edit_for() {
-            Dialog {
-                title: format!("Edit {}", user.username),
-                detail: Some("Display name, global role and the active flag save together.".into()),
-                on_close: move |_| edit_for.set(None),
-                children: rsx! {
-                    if let Some(error) = edit_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "Display name".to_string(),
-                        TextInput {
-                            value: "{edit_display}",
-                            aria_label: Some("Display name".into()),
-                            oninput: move |value| edit_display.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Global role".to_string(),
-                        hint: Some("Demoting the last active Admin is refused by the backend.".into()),
-                        select {
-                            class: "inp",
-                            "aria-label": "Global role",
-                            value: edit_role().as_str().to_string(),
-                            onchange: move |event| {
-                                if let Ok(role) = event.value().parse::<AppRole>() {
-                                    edit_role.set(role);
-                                }
-                            },
-                            for role in AppRole::ALL {
-                                option {
-                                    key: "{role.as_str()}",
-                                    value: "{role.as_str()}",
-                                    selected: edit_role() == role,
-                                    "{role.as_str()}"
-                                }
-                            }
-                        }
-                    }
-                    Checkbox {
-                        label: "Active (may sign in)".to_string(),
-                        checked: edit_active(),
-                        onchange: move |checked| edit_active.set(checked),
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| edit_for.set(None),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_edit,
-                        if busy == Some("users.update") { "Saving…" } else { "Save changes" }
-                    }
-                }),
-            }
-        }
-
-        if let Some(user) = reset_for() {
-            Dialog {
-                title: format!("Reset the password of {}", user.username),
-                detail: Some("Their current password stops working and their devices are signed out.".into()),
-                on_close: move |_| reset_for.set(None),
-                children: rsx! {
-                    if let Some(error) = reset_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "New password".to_string(),
-                        hint: Some("8–256 characters.".into()),
-                        TextInput {
-                            value: "{reset_password}",
-                            password: true,
-                            aria_label: Some("New password".into()),
-                            oninput: move |value| reset_password.set(value),
-                        }
-                    }
-                    p { class: "field-hint",
-                        "Give the new password to the person through a channel you would trust with a key — this screen never shows it again."
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| reset_for.set(None),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_reset,
-                        "Set password…"
-                    }
-                }),
-            }
-        }
-
-        ConfirmDialog {
-            open: edit_confirm().is_some(),
-            title: edit_confirm_title,
-            message: edit_confirm_message,
-            confirm_label: "Apply changes".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: confirm_edit,
-            on_cancel: move |_| edit_confirm.set(None),
-        }
-
-        ConfirmDialog {
-            open: reset_confirm().is_some(),
-            title: match reset_pending {
-                Some(ref next) => format!("Set a new password for {}", next.username),
-                None => String::new(),
-            },
-            message: match reset_pending {
-                Some(ref next) => format!(
-                    "{}'s current password stops working immediately and every device they are signed in on is signed out. Make sure they expect it.",
-                    next.username
-                ),
-                None => String::new(),
-            },
-            confirm_label: "Set password".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: confirm_reset,
-            on_cancel: move |_| reset_confirm.set(None),
-        }
-
-        ConfirmDialog {
-            open: revoke_for().is_some(),
-            title: match revoke_for() {
-                Some(ref user) => format!("Revoke every session of {}", user.username),
-                None => String::new(),
-            },
-            message: match revoke_for() {
-                Some(ref user) => format!(
-                    "{} is signed out on every device immediately and must sign in again. Nothing else about the account changes.",
-                    user.username
-                ),
-                None => String::new(),
-            },
-            confirm_label: "Revoke all sessions".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = revoke_for();
-                revoke_for.set(None);
-                if let Some(user) = which {
-                    on_revoke_all.call((user.id, user.username));
-                }
-            },
-            on_cancel: move |_| revoke_for.set(None),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Live application sessions
 // ---------------------------------------------------------------------------
@@ -5861,357 +3370,10 @@ struct SessionRevoke {
     device: String,
 }
 
-#[component]
-fn SessionsPage(
-    is_sqlite: bool,
-    has_sessions_view: bool,
-    has_users_manage: bool,
-    sessions: Vec<core::OperatorSession>,
-    filter_name: Option<String>,
-    loaded: bool,
-    busy: Option<&'static str>,
-    on_reload: EventHandler<()>,
-    on_revoke: EventHandler<(i64, String)>,
-    on_clear_filter: EventHandler<()>,
-) -> Element {
-    let mut pending_revoke = use_signal(|| None::<SessionRevoke>);
-
-    if !has_sessions_view && !has_users_manage {
-        return rsx! {
-            PageHead {
-                title: "Sessions",
-                sub: Some("Live sessions of the application accounts".into()),
-            }
-            Forbidden {
-                title: "This screen needs the sessions.view and users.manage permissions.",
-                detail: Some(
-                    "Your manager roles do not grant them; ask a SuperAdmin to assign them.".into(),
-                ),
-            }
-        };
-    }
-    // The backend lists sessions behind users.manage, not sessions.view. A
-    // viewer holding only sessions.view can still REVOKE (by id), but there
-    // is no list to point at — say exactly that instead of a generic refusal.
-    if !has_users_manage {
-        return rsx! {
-            PageHead {
-                title: "Sessions",
-                sub: Some("Live sessions of the application accounts".into()),
-            }
-            Forbidden {
-                title: "Reading the live session list needs the users.manage permission.",
-                detail: Some(
-                    "You hold sessions.view, which is enough to revoke a session — but the backend refuses to LIST sessions without users.manage, so there is nothing to point at. Ask a SuperAdmin for users.manage.".to_string(),
-                ),
-            }
-        };
-    }
-
-    let card_title = match &filter_name {
-        Some(name) => format!("Live sessions of {name}"),
-        None => "Live sessions".to_string(),
-    };
-
-    let session_rows: Vec<Row> = sessions
-        .iter()
-        .map(|session| {
-            let for_revoke = SessionRevoke {
-                id: session.id,
-                username: session.username.clone(),
-                device: session
-                    .device_label
-                    .clone()
-                    .unwrap_or_else(|| "Unnamed device".into()),
-            };
-            Row::new(
-                session.id.to_string(),
-                vec![
-                    Cell::text(session.username.clone()),
-                    Cell::text(session.device_label.clone().unwrap_or_else(|| "—".into())),
-                    Cell::text(fmt_utc(session.issued_at)),
-                    Cell::text(
-                        session
-                            .last_used_at
-                            .map(fmt_utc)
-                            .unwrap_or_else(|| "Never".into()),
-                    ),
-                    Cell::text(fmt_utc(session.access_expires_at)),
-                    Cell::text(fmt_utc(session.refresh_expires_at)),
-                ],
-            )
-            .with_action(rsx! {
-                button {
-                    class: "btn ghost sm",
-                    disabled: busy.is_some(),
-                    onclick: move |_| pending_revoke.set(Some(for_revoke.clone())),
-                    "Revoke…"
-                }
-            })
-        })
-        .collect();
-
-    rsx! {
-        PageHead {
-            title: "Sessions",
-            sub: Some("Live sessions of the application accounts — where each sign-in came from and how long it may live. Tokens and their hashes are never shown.".into()),
-            button {
-                class: "btn",
-                disabled: busy.is_some(),
-                onclick: move |_| on_reload.call(()),
-                "Refresh"
-            }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
-        }
-
-        if let Some(name) = filter_name {
-            ServerBanner {
-                tone: PillTone::Info,
-                text: format!("Showing sessions of {name} only — set from the App accounts screen."),
-                action_label: Some("Clear filter".into()),
-                on_action: move |_| on_clear_filter.call(()),
-            }
-        }
-
-        Card {
-            title: card_title,
-            hint: Some("Revoking signs that device out immediately; the person signs in again. Expiry columns come from the session row itself.".into()),
-            flush: true,
-            if !loaded {
-                Skeleton { rows: 4 }
-            } else if sessions.is_empty() {
-                EmptyState {
-                    title: "No live sessions".to_string(),
-                    detail: Some("Sessions appear when an application account signs in — a revoked or expired one disappears from here.".into()),
-                }
-            } else {
-                Table {
-                    columns: vec![
-                        "User".into(),
-                        "Device".into(),
-                        "Issued".into(),
-                        "Last used".into(),
-                        "Access expiry".into(),
-                        "Refresh expiry".into(),
-                    ],
-                    rows: session_rows,
-                    wide: true,
-                }
-            }
-        }
-
-        ConfirmDialog {
-            open: pending_revoke().is_some(),
-            title: match pending_revoke() {
-                Some(revoke) => format!("Revoke {}'s session", revoke.username),
-                None => String::new(),
-            },
-            message: match pending_revoke() {
-                Some(revoke) => format!(
-                    "The session on \"{}\" ends immediately — the application on that device is signed out and must sign in again.",
-                    revoke.device
-                ),
-                None => String::new(),
-            },
-            confirm_label: "Revoke session".to_string(),
-            danger: true,
-            busy: busy.is_some(),
-            on_confirm: move |_| {
-                let which = pending_revoke();
-                pending_revoke.set(None);
-                if let Some(revoke) = which {
-                    on_revoke.call((revoke.id, revoke.username));
-                }
-            },
-            on_cancel: move |_| pending_revoke.set(None),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // My account — the signed-in manager's own session. No manager permission is
 // required: a valid session is enough, exactly like the backend rule.
 // ---------------------------------------------------------------------------
-
-#[component]
-fn MyAccountPage(
-    username: String,
-    role_label: String,
-    expires_at: chrono::DateTime<Utc>,
-    display_name: Option<String>,
-    last_login: Option<chrono::DateTime<Utc>>,
-    perms: BTreeSet<String>,
-    busy: Option<&'static str>,
-    on_change_password: EventHandler<(String, String)>,
-) -> Element {
-    let mut change_open = use_signal(|| false);
-    let mut current = use_signal(String::new);
-    let mut next = use_signal(String::new);
-    let mut confirm_pw = use_signal(String::new);
-    let mut change_error = use_signal(|| None::<String>);
-    let display_text = display_name.clone().unwrap_or_else(|| username.clone());
-    let last_login_text = last_login.map(fmt_utc).unwrap_or_else(|| "—".to_string());
-    let perm_groups: Vec<(String, String)> = panel_perm_groups()
-        .into_iter()
-        .map(|(group, keys)| {
-            let labels = keys
-                .iter()
-                .filter(|key| perms.contains(**key))
-                .map(|key| panel_permission_label(key))
-                .collect::<Vec<_>>()
-                .join(", ");
-            (group.to_string(), labels)
-        })
-        .collect();
-
-    let submit_change = move |_| {
-        change_error.set(None);
-        let next_password = next();
-        if next_password.chars().count() < 8 {
-            change_error.set(Some("The new password needs at least 8 characters.".into()));
-            return;
-        }
-        if next_password != confirm_pw() {
-            change_error.set(Some(
-                "The new password and its confirmation do not match.".into(),
-            ));
-            return;
-        }
-        on_change_password.call((current(), next_password));
-        // Close NOW and drop every secret from the fields: the backend
-        // revokes this session either way, so no field here has a future.
-        current.set(String::new());
-        next.set(String::new());
-        confirm_pw.set(String::new());
-        change_open.set(false);
-    };
-
-    rsx! {
-        PageHead {
-            title: "My account",
-            sub: Some("The manager session this window holds, and its permissions.".into()),
-        }
-
-        div { class: "grid2",
-            Card {
-                title: "Session".to_string(),
-                hint: Some("Signing out revokes this session; changing the password revokes every session of this account, this window's included.".into()),
-                div { class: "kv",
-                    dt { "Signed in as" }
-                    dd { "{username}" }
-                    dt { "Role" }
-                    dd { "{role_label}" }
-                    dt { "Session expires" }
-                    dd { "{fmt_utc(expires_at)}" }
-                    dt { "Tên hiển thị" }
-                    dd { "{display_text}" }
-                    dt { "Đăng nhập gần nhất" }
-                    dd { "{last_login_text}" }
-                }
-            }
-
-            Card {
-                title: "Effective permissions".to_string(),
-                hint: Some("Granted by your manager roles. The catalogue is code, so an unknown key can never appear here; app accounts' project permissions live on the Members screen.".into()),
-                if perms.is_empty() {
-                    EmptyState {
-                        title: "No permissions granted".to_string(),
-                        detail: Some("This account holds no manager permissions; screens will show refusals until a SuperAdmin grants some.".into()),
-                    }
-                } else {
-                    div { class: "perm-items",
-                        for group in perm_groups.iter() {
-                            div { class: "perm-group-line", key: "{group.0}",
-                                strong { "{group.0}: " }
-                                span { class: "muted small", "{group.1}" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Card {
-            title: "Change password".to_string(),
-            hint: Some("After a change every session is revoked and you sign in again. The window stays open so the confirmation can be read; nothing else answers until then.".into()),
-            button {
-                class: "btn primary",
-                disabled: busy.is_some(),
-                onclick: move |_| {
-                    change_error.set(None);
-                    current.set(String::new());
-                    next.set(String::new());
-                    confirm_pw.set(String::new());
-                    change_open.set(true);
-                },
-                "Change password…"
-            }
-        }
-
-        if change_open() {
-            Dialog {
-                title: "Change my password".to_string(),
-                detail: Some("Every session of this account — this window's included — is revoked afterwards.".into()),
-                on_close: move |_| change_open.set(false),
-                children: rsx! {
-                    if let Some(error) = change_error() {
-                        div { class: "banner bad", role: "alert",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { class: "banner-text", "{error}" }
-                        }
-                    }
-                    Field {
-                        label: "Current password".to_string(),
-                        TextInput {
-                            value: "{current}",
-                            password: true,
-                            aria_label: Some("Current password".into()),
-                            oninput: move |value| current.set(value),
-                        }
-                    }
-                    Field {
-                        label: "New password".to_string(),
-                        hint: Some("8–256 characters.".into()),
-                        TextInput {
-                            value: "{next}",
-                            password: true,
-                            aria_label: Some("New password".into()),
-                            oninput: move |value| next.set(value),
-                        }
-                    }
-                    Field {
-                        label: "Repeat the new password".to_string(),
-                        TextInput {
-                            value: "{confirm_pw}",
-                            password: true,
-                            aria_label: Some("Repeat the new password".into()),
-                            oninput: move |value| confirm_pw.set(value),
-                        }
-                    }
-                },
-                footer: Some(rsx! {
-                    button {
-                        class: "btn",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: move |_| change_open.set(false),
-                        "Cancel"
-                    }
-                    button {
-                        class: "btn primary",
-                        r#type: "button",
-                        disabled: busy.is_some(),
-                        onclick: submit_change,
-                        if busy == Some("my.password") { "Changing…" } else { "Change password" }
-                    }
-                }),
-            }
-        }
-    }
-}
 
 fn panel_permission_group(key: &str) -> &'static str {
     match key.split('.').next().unwrap_or_default() {

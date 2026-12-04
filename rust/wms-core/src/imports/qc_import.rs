@@ -283,14 +283,14 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
                 issues.push(ImportRowIssue::new(source_row, field, message));
             }
         }
-        if let (Some(requested), Some(inspected)) = (request_date, inspection_date) {
-            if inspected < requested {
-                issues.push(ImportRowIssue::new(
-                    source_row,
-                    "inspectionDate",
-                    "Inspection date cannot precede the request date.",
-                ));
-            }
+        if let (Some(requested), Some(inspected)) = (request_date, inspection_date)
+            && inspected < requested
+        {
+            issues.push(ImportRowIssue::new(
+                source_row,
+                "inspectionDate",
+                "Inspection date cannot precede the request date.",
+            ));
         }
         let identity = InspectionLifecycleRules::attempt_key(
             Some(&drawing),

@@ -29,22 +29,32 @@ const MAX_DESCRIPTION_LENGTH: usize = 400;
 const MAX_UNIT_LENGTH: usize = 20;
 const MAX_LOCATION_LENGTH: usize = 120;
 
+pub struct MaterialFields<'a> {
+    pub heat_no: Option<&'a str>,
+    pub qty: Option<QtySign>,
+    pub unit: Option<&'a str>,
+    pub mtc_no: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub grade: Option<&'a str>,
+    pub spec: Option<&'a str>,
+    pub size: Option<&'a str>,
+    pub location: Option<&'a str>,
+}
+
 /// Everything wrong with a material row about to be written. The keys are the
 /// client field names; empty means acceptable.
-// Mirror the .NET positional rule's argument list rather than hide several
-// independent optional values inside a bag the caller can populate incorrectly.
-#[allow(clippy::too_many_arguments)]
-pub fn validate(
-    heat_no: Option<&str>,
-    qty: Option<QtySign>,
-    unit: Option<&str>,
-    mtc_no: Option<&str>,
-    description: Option<&str>,
-    grade: Option<&str>,
-    spec: Option<&str>,
-    size: Option<&str>,
-    location: Option<&str>,
-) -> BTreeMap<String, String> {
+pub fn validate(fields: MaterialFields<'_>) -> BTreeMap<String, String> {
+    let MaterialFields {
+        heat_no,
+        qty,
+        unit,
+        mtc_no,
+        description,
+        grade,
+        spec,
+        size,
+        location,
+    } = fields;
     let mut errors = BTreeMap::new();
 
     let heat = heat_no.unwrap_or_default().trim();
@@ -100,7 +110,17 @@ mod tests {
 
     #[test]
     fn a_heat_number_is_required() {
-        let errors = validate(None, None, None, None, None, None, None, None, None);
+        let errors = validate(MaterialFields {
+            heat_no: None,
+            qty: None,
+            unit: None,
+            mtc_no: None,
+            description: None,
+            grade: None,
+            spec: None,
+            size: None,
+            location: None,
+        });
         assert_eq!(errors.len(), 1);
         assert_eq!(
             errors["heatNo"],
@@ -108,7 +128,17 @@ mod tests {
         );
 
         // Whitespace alone is the same as nothing.
-        let errors = validate(Some("   "), None, None, None, None, None, None, None, None);
+        let errors = validate(MaterialFields {
+            heat_no: Some("   "),
+            qty: None,
+            unit: None,
+            mtc_no: None,
+            description: None,
+            grade: None,
+            spec: None,
+            size: None,
+            location: None,
+        });
         assert_eq!(
             errors["heatNo"],
             "Heat number is required — it is what a trace runs on."
@@ -118,44 +148,64 @@ mod tests {
     #[test]
     fn a_long_heat_number_is_capped() {
         let heat = "h".repeat(121);
-        let errors = validate(Some(&heat), None, None, None, None, None, None, None, None);
+        let errors = validate(MaterialFields {
+            heat_no: Some(&heat),
+            qty: None,
+            unit: None,
+            mtc_no: None,
+            description: None,
+            grade: None,
+            spec: None,
+            size: None,
+            location: None,
+        });
         assert_eq!(
             errors["heatNo"],
             "Heat number must be 120 characters or fewer."
         );
         let heat = "h".repeat(120);
         assert_eq!(
-            validate(Some(&heat), None, None, None, None, None, None, None, None),
+            validate(MaterialFields {
+                heat_no: Some(&heat),
+                qty: None,
+                unit: None,
+                mtc_no: None,
+                description: None,
+                grade: None,
+                spec: None,
+                size: None,
+                location: None,
+            }),
             empty()
         );
     }
 
     #[test]
     fn negative_stock_is_a_typo_nobody_may_store() {
-        let errors = validate(
-            Some("H-1"),
-            Some(QtySign::Negative),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let errors = validate(MaterialFields {
+            heat_no: Some("H-1"),
+            qty: Some(QtySign::Negative),
+            unit: None,
+            mtc_no: None,
+            description: None,
+            grade: None,
+            spec: None,
+            size: None,
+            location: None,
+        });
         assert_eq!(errors["qty"], "The quantity cannot be negative.");
         assert_eq!(
-            validate(
-                Some("H-1"),
-                Some(QtySign::NonNegative),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None
-            ),
+            validate(MaterialFields {
+                heat_no: Some("H-1"),
+                qty: Some(QtySign::NonNegative),
+                unit: None,
+                mtc_no: None,
+                description: None,
+                grade: None,
+                spec: None,
+                size: None,
+                location: None,
+            }),
             empty()
         );
     }
@@ -163,34 +213,34 @@ mod tests {
     #[test]
     fn every_text_field_is_length_capped() {
         let long_unit = "u".repeat(21);
-        let errors = validate(
-            Some("H-1"),
-            None,
-            Some(&long_unit),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let errors = validate(MaterialFields {
+            heat_no: Some("H-1"),
+            qty: None,
+            unit: Some(&long_unit),
+            mtc_no: None,
+            description: None,
+            grade: None,
+            spec: None,
+            size: None,
+            location: None,
+        });
         assert_eq!(errors["unit"], "Unit must be 20 characters or fewer.");
 
         // mtcNo, description, grade, spec and size share the 120 cap; the
         // description alone may run to 400; location stops at 120.
         let long_120 = "x".repeat(121);
         let long_400 = "x".repeat(401);
-        let mut errors = validate(
-            Some("H-1"),
-            None,
-            None,
-            Some(&long_120),
-            Some(&long_400),
-            Some(&long_120),
-            Some(&long_120),
-            Some(&long_120),
-            Some(&long_120),
-        );
+        let mut errors = validate(MaterialFields {
+            heat_no: Some("H-1"),
+            qty: None,
+            unit: None,
+            mtc_no: Some(&long_120),
+            description: Some(&long_400),
+            grade: Some(&long_120),
+            spec: Some(&long_120),
+            size: Some(&long_120),
+            location: Some(&long_120),
+        });
         assert_eq!(
             errors.remove("mtcNo").unwrap(),
             "The field must be 120 characters or fewer."
@@ -212,17 +262,17 @@ mod tests {
         let ok_400 = "x".repeat(400);
         let ok_unit = "u".repeat(20);
         assert_eq!(
-            validate(
-                Some(&ok_120),
-                None,
-                Some(&ok_unit),
-                Some(&ok_120),
-                Some(&ok_400),
-                Some(&ok_120),
-                Some(&ok_120),
-                Some(&ok_120),
-                Some(&ok_120)
-            ),
+            validate(MaterialFields {
+                heat_no: Some(&ok_120),
+                qty: None,
+                unit: Some(&ok_unit),
+                mtc_no: Some(&ok_120),
+                description: Some(&ok_400),
+                grade: Some(&ok_120),
+                spec: Some(&ok_120),
+                size: Some(&ok_120),
+                location: Some(&ok_120),
+            }),
             empty()
         );
     }

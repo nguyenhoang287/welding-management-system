@@ -114,11 +114,14 @@ impl SyncStore for SqliteStore {
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
         // Count under the same mutex as the insert. The limit protects the user's
         // unsent work without silently discarding an older change to make room.
-        let count: usize = connection.query_row(
+        // rusqlite 0.43 no longer decodes COUNTA into usize directly; convert
+        // from the signed SQLite integer so a negative value cannot wrap.
+        let count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
             [],
             |row| row.get(0),
         )?;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
         if count >= wms_sync::rules::MAX_QUEUE_LENGTH {
             return Err(StorageFailure::QueueFull(wms_sync::rules::MAX_QUEUE_LENGTH));
         }

@@ -356,7 +356,6 @@ async fn send_json(
     send_json_with_key(app, token, method, path, body, &key).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_json_with_key(
     app: &axum::Router,
     access_token: &str,

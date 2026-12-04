@@ -331,7 +331,6 @@ async fn insert_welder(pool: &PgPool, org_id: i64, name: &str, status: &str) -> 
     .expect("insert welder")
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert_certificate(
     pool: &PgPool,
     org_id: i64,

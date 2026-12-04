@@ -957,12 +957,12 @@ fn insert_user(
 /// (PostgreSQL): a case-insensitive duplicate is a constraint violation the
 /// operator must be able to read, not a bare driver error.
 fn duplicate_username_error(error: rusqlite::Error, username: &str) -> Error {
-    if let rusqlite::Error::SqliteFailure(failure, _) = &error {
-        if failure.code == rusqlite::ffi::ErrorCode::ConstraintViolation {
-            return Error::Message(format!(
-                "The username '{username}' already exists (usernames ignore letter case)."
-            ));
-        }
+    if let rusqlite::Error::SqliteFailure(failure, _) = &error
+        && failure.code == rusqlite::ffi::ErrorCode::ConstraintViolation
+    {
+        return Error::Message(format!(
+            "The username '{username}' already exists (usernames ignore letter case)."
+        ));
     }
     Error::from(error)
 }
@@ -1699,6 +1699,13 @@ mod tests {
         })
         .unwrap()
         .session
+    }
+
+    #[test]
+    fn sqlite_matches_the_shared_admin_conformance_suite() {
+        let directory = tempdir().unwrap();
+        let mut db = AdminDb::open(&directory.path().join(ADMIN_DB_FILE)).unwrap();
+        crate::core::conformance::admin_suite(&mut db);
     }
 
     #[test]

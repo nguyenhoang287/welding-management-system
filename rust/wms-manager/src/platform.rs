@@ -3,6 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, FILETIME, HANDLE,
@@ -195,6 +196,7 @@ pub fn launch_hidden(
         working_directory,
         log_path,
         None,
+        None,
         JobLimits {
             active_process_limit: 0,
             kill_on_job_close: true,
@@ -209,6 +211,7 @@ pub fn launch_hidden_with_env(
     working_directory: &Path,
     log_path: &Path,
     migrations_dir: Option<&Path>,
+    shutdown_file: Option<&Path>,
 ) -> Result<HiddenJob> {
     launch_hidden_with_limits(
         command,
@@ -216,6 +219,7 @@ pub fn launch_hidden_with_env(
         working_directory,
         log_path,
         migrations_dir,
+        shutdown_file,
         JobLimits {
             active_process_limit: 0,
             kill_on_job_close: true,
@@ -236,6 +240,7 @@ pub fn launch_hidden_detached(
         working_directory,
         log_path,
         None,
+        None,
         JobLimits {
             active_process_limit: 0,
             kill_on_job_close: false,
@@ -250,6 +255,7 @@ pub fn launch_hidden_detached_with_env(
     working_directory: &Path,
     log_path: &Path,
     migrations_dir: Option<&Path>,
+    shutdown_file: Option<&Path>,
 ) -> Result<HiddenJob> {
     launch_hidden_with_limits(
         command,
@@ -257,6 +263,7 @@ pub fn launch_hidden_detached_with_env(
         working_directory,
         log_path,
         migrations_dir,
+        shutdown_file,
         JobLimits {
             active_process_limit: 0,
             kill_on_job_close: false,
@@ -270,6 +277,7 @@ fn launch_hidden_with_limits(
     working_directory: &Path,
     log_path: &Path,
     migrations_dir: Option<&Path>,
+    shutdown_file: Option<&Path>,
     limits: JobLimits,
 ) -> Result<HiddenJob> {
     if let Some(parent) = log_path.parent() {
@@ -347,7 +355,7 @@ fn launch_hidden_with_limits(
         ..Default::default()
     };
     let mut process = PROCESS_INFORMATION::default();
-    let environment = environment_block(migrations_dir);
+    let environment = environment_block(migrations_dir, shutdown_file);
     unsafe {
         CreateProcessW(
             None,
@@ -490,6 +498,31 @@ fn inspect_process_handle(handle: HANDLE) -> Option<ProcessInfo> {
             executable,
             started_at_unix: filetime_unix(created),
         })
+    }
+}
+
+/// Writes the file the server polls for a graceful stop. An empty file is
+/// enough; the path itself is the signal.
+pub fn request_shutdown(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, b"")?;
+    Ok(())
+}
+
+/// Waits until the PID is gone or the deadline passes. A PID that is already
+/// gone counts as exited, which makes this safe after `TerminateProcess`.
+pub fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if inspect_process(pid).is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -703,13 +736,21 @@ fn console_attached() -> bool {
     count > 1
 }
 
-fn environment_block(migrations_dir: Option<&Path>) -> Vec<u16> {
+fn environment_block(migrations_dir: Option<&Path>, shutdown_file: Option<&Path>) -> Vec<u16> {
     let mut entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     if let Some(folder) = migrations_dir {
         // Replaces any inherited value: the folder beside THIS server's exe is the
         // only schema that binary was built against.
         entries.retain(|(key, _)| !key.eq_ignore_ascii_case("WMS_MIGRATIONS_DIR"));
         entries.push(("WMS_MIGRATIONS_DIR".into(), folder.as_os_str().to_owned()));
+    }
+    if let Some(path) = shutdown_file {
+        // The manager starts the server without a console, so Ctrl+C is not
+        // available; this file is the only in-band stop signal it can deliver.
+        // Remove an inherited value first: a stale path from another manager
+        // must not make this child watch a file nobody will write.
+        entries.retain(|(key, _)| !key.eq_ignore_ascii_case("WMS_SHUTDOWN_FILE"));
+        entries.push(("WMS_SHUTDOWN_FILE".into(), path.as_os_str().to_owned()));
     }
     let mut block = entries
         .into_iter()
@@ -989,6 +1030,39 @@ mod tests {
             "the detached process must outlive the manager handle"
         );
         let _ = terminate_owned_process(pid);
+    }
+
+    #[test]
+    fn wait_for_exit_sees_a_process_leave_after_a_graceful_or_forced_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        let job = launch_hidden_detached(
+            &ping,
+            &[
+                "127.0.0.1".into(),
+                "-n".into(),
+                "2".into(),
+                "-w".into(),
+                "1000".into(),
+            ],
+            directory.path(),
+            &directory.path().join("wait.log"),
+        )
+        .unwrap();
+        let pid = job.process_id;
+        assert!(!wait_for_exit(pid, Duration::from_millis(10)));
+        terminate_owned_process(pid).unwrap();
+        assert!(wait_for_exit(pid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn request_shutdown_creates_the_signal_file_even_when_the_folder_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("nested").join("server.shutdown");
+        request_shutdown(&path).unwrap();
+        assert!(path.is_file());
     }
 
     #[test]

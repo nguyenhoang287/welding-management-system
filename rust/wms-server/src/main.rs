@@ -10,7 +10,9 @@
 //! schema step on its own — and so the dev workflow matches `dotnet run -- --migrate`
 //! on the other server.</para>
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use wms_server::{AppState, bootstrap, config::Config, db, migrations, routes};
 
@@ -53,7 +55,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let pool = db::connect(&config.database_url).await?;
+    let timeouts = db::DbTimeouts::from_env();
+    tracing::info!(
+        statement_timeout_ms = timeouts.statement_timeout_ms,
+        lock_timeout_ms = timeouts.lock_timeout_ms,
+        idle_in_transaction_timeout_ms = timeouts.idle_in_transaction_timeout_ms,
+        "database guardrails"
+    );
+    let pool = db::connect_with_timeouts(&config.database_url, timeouts).await?;
 
     let loaded = migrations::load_from_dir(std::path::Path::new(&config.migrations_dir))?;
     // A wrong working directory used to look healthy: zero files loaded, an empty
@@ -119,11 +128,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // §1.7). Prune it on a timer; without this the table only ever grows.
     wms_server::idempotency::spawn_prune_task(pool.clone());
 
-    let state = AppState::new(pool, config);
-    let app = routes::router(state);
+    let state = AppState::new(pool.clone(), config);
+    let app = routes::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!("listening on http://{address}");
-    axum::serve(listener, app).await?;
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(state));
+    // Axum stops accepting as soon as the signal resolves and waits for the
+    // requests already in flight. The timeout is the ceiling: a stuck handler
+    // must not keep the manager's stop button waiting forever.
+    match tokio::time::timeout(Duration::from_secs(10), server.into_future()).await {
+        Ok(result) => result?,
+        Err(_) => tracing::warn!("graceful shutdown exceeded 10 seconds; exiting"),
+    }
+    // Closing the pool waits for every checked-out connection to return, so a
+    // stop leaves PostgreSQL with clean session ends instead of reset sockets.
+    // Bound it too: a handler that outlived the drain must not turn the exit
+    // into a second indefinite wait.
+    if tokio::time::timeout(Duration::from_secs(5), pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("pool close exceeded 5 seconds; exiting");
+    }
+    tracing::info!("server stopped");
     Ok(())
+}
+
+/// Resolves when the operator asks the server to stop.
+///
+/// <para>Two sources, because the two deployments are different. A console run
+/// gets Ctrl+C. The manager starts the server hidden, where a console event is
+/// not available, so it writes an empty file named by `WMS_SHUTDOWN_FILE`; the
+/// poll is deliberately small and only runs while the server is up.</para>
+async fn shutdown_signal(state: AppState) {
+    let shutdown_file = std::env::var_os("WMS_SHUTDOWN_FILE").map(std::path::PathBuf::from);
+    let ctrl_c = async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {}
+            Err(error) => {
+                // A hidden process may have no console to register against.
+                // Pending forever keeps that failure from looking like a
+                // shutdown request; the file path still works.
+                tracing::warn!(%error, "Ctrl+C listener unavailable; waiting for the manager signal");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let file_signal = async {
+        let Some(path) = shutdown_file else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        loop {
+            if tokio::fs::metadata(&path).await.is_ok() {
+                tracing::info!(path = %path.display(), "shutdown file observed");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("Ctrl+C received"),
+        _ = file_signal => {}
+    }
+    state.begin_shutdown();
+    tracing::info!("shutdown requested; draining in-flight requests");
 }

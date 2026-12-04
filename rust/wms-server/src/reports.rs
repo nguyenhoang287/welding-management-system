@@ -394,6 +394,33 @@ pub fn render(
     })
 }
 
+/// Rendering a PDF/XLSX/DOCX is CPU work (font shaping, ZIP compression, XML), not
+/// I/O. Running it on a Tokio worker lets one large export delay every other request
+/// on that thread, including `/readyz`. The model is owned, so moving it to the
+/// blocking pool costs a pointer move and keeps the async runtime free.
+pub async fn render_blocking(
+    format: wms_file::DocumentFormat,
+    file_stem: String,
+    report: ReportModel,
+) -> ApiResult<crate::qc::QcFileExport> {
+    tokio::task::spawn_blocking(move || render(format, &file_stem, report))
+        .await
+        .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))?
+}
+
+/// The same offload for the Weld Summary path, which already has `ReportData`
+/// rather than a `ReportModel`.
+pub async fn render_data_blocking(
+    format: wms_file::DocumentFormat,
+    file_stem: String,
+    data: wms_file::ReportData,
+) -> ApiResult<wms_file::RenderedReport> {
+    tokio::task::spawn_blocking(move || wms_file::render_data(format, &file_stem, &data))
+        .await
+        .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))?
+        .map_err(|error| ApiError::new_internal(error.to_string()))
+}
+
 #[derive(Debug, Clone)]
 pub enum ReportModel {
     Production(ProductionReport),

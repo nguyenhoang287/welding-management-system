@@ -14,15 +14,40 @@ on:
     branches: [main]
   pull_request:
 
+# The pipeline only reads the repository. Keeping the token read-only limits
+# what a compromised dependency or action can do with it.
+permissions:
+  contents: read
+
+# A new push to the same PR makes the previous run obsolete. Cancel it instead
+# of paying for two full Windows builds.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: rust fmt check test and clippy
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       WMS_TEST_CONNECTION: Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Actions are pinned to full commit SHAs. A tag or branch is mutable; the
+      # CI token is read-only, but the runner still executes whatever the ref
+      # points at. Comments keep the human-readable version.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Pinned to the toolchain in rust-toolchain.toml. Clippy runs with
+      # -D warnings, so a new stable release must be a deliberate change, not
+      # something that turns a green commit red overnight.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, pinned
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust
+          key: ${{ runner.os }}-rust-${{ hashFiles('rust/Cargo.lock') }}
       - name: start a real postgresql 17
         shell: pwsh
         run: |
@@ -97,7 +122,20 @@ jobs:
       - name: check
         run: cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
       - name: test
-        run: cargo test --manifest-path rust/Cargo.toml --workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # One run, not two. --nocapture is what makes the probe's skip note
+          # visible; the next step reads the same log instead of re-running the
+          # two heaviest crates (which used to add ~347s to a ~361s suite).
+          # Redirect rather than Tee: the full run is large, and the summary is
+          # enough on success; a failure still prints its tail.
+          cargo test --manifest-path rust/Cargo.toml --workspace -- --nocapture *> test-output.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { Get-Content test-output.log -Tail 200 }
+          exit $code
       - name: clippy
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: the gated database probes really ran
@@ -106,29 +144,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
 
-          # Database probes skip silently when WMS_TEST_CONNECTION is missing.
-          # Re-run the two crates with --nocapture so a skip becomes visible.
-          $gated = @('wms-manager', 'wms-server')
-          foreach ($t in $gated) {
-            Write-Host "gating: cargo test -p $t -- --nocapture"
-            $lines = & cargo test --manifest-path rust/Cargo.toml -p $t -- --nocapture 2>&1 |
-              ForEach-Object { "$_" }
-            if ($LASTEXITCODE -ne 0) {
-              $lines | Select-Object -Last 80 | ForEach-Object { Write-Host $_ }
-              exit $LASTEXITCODE
-            }
-            $skips = $lines | Select-String -Pattern 'WMS_TEST_CONNECTION|cannot reach the database'
-            if ($skips) {
-              $skips | ForEach-Object { Write-Host "skip note: $($_.Line)" }
-              throw 'a database probe skipped — the pipeline promised a real database'
-            }
-            $passed = ($lines | Select-String -Pattern 'test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum
-            if (-not $passed) {
-              throw "no database test actually executed in $t"
-            }
-            Write-Host "gated run ${t}: $passed passed, no skip notes"
+          $lines = Get-Content test-output.log
+          # "no project on this database" is a legitimate skip on a fresh
+          # cluster; the markers below are the ones that mean the probe never
+          # reached the database at all.
+          $skips = $lines | Select-String -Pattern 'WMS_TEST_CONNECTION|cannot reach the (database|fresh scratch database|database server)|cannot create the scratch database|skip:'
+          if ($skips) {
+            $skips | ForEach-Object { Write-Host "skip note: $($_.Line)" }
+            throw 'a database probe skipped — the pipeline promised a real database'
           }
-          Write-Host 'every database probe ran against the real postgres 17'
+          $passed = ($lines | Select-String -Pattern 'test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum
+          if (-not $passed) {
+            throw 'no test actually executed'
+          }
+          Write-Host "workspace test run: $passed passed, no skip notes"
+      - name: docs baseline matches the tree
+        run: python scripts/check-baseline.py
       - name: every route answers
         shell: pwsh
         run: |
@@ -187,8 +218,23 @@ jobs:
       - name: package the rust windows binaries
         shell: pwsh
         run: .\rust\scripts\build-rust-release.ps1 -Configuration Release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wms-rust-win-x64
           path: dist/rust
           retention-days: 14
+
+
+  # Advisories and licences do not need a Windows runner or a database. Keeping
+  # this job separate means the main job stays focused on the real PostgreSQL
+  # tests, and a vulnerable dependency fails even when the binaries still build.
+  dependency-policy:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: rust/Cargo.toml
+          arguments: --all-features

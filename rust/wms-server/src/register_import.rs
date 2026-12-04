@@ -66,16 +66,18 @@ async fn audit_import(
     )?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        entity,
-        Some(entity_id),
-        action,
-        None,
-        None,
-        documents.diff,
-        Some(user_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity,
+            entity_id: Some(entity_id),
+            action,
+            before: None,
+            after: None,
+            diff: documents.diff,
+            actor_id: Some(user_id),
+        },
     )
     .await
 }
@@ -100,17 +102,17 @@ pub async fn import_materials(
                 QtySign::NonNegative
             }
         });
-        let errors = wms_core::materials::validate(
-            Some(&row.heat_no),
+        let errors = wms_core::materials::validate(wms_core::materials::MaterialFields {
+            heat_no: Some(&row.heat_no),
             qty,
-            row.unit.as_deref(),
-            row.mtc_no.as_deref(),
-            row.description.as_deref(),
-            row.grade.as_deref(),
-            row.spec.as_deref(),
-            row.size.as_deref(),
-            row.location.as_deref(),
-        );
+            unit: row.unit.as_deref(),
+            mtc_no: row.mtc_no.as_deref(),
+            description: row.description.as_deref(),
+            grade: row.grade.as_deref(),
+            spec: row.spec.as_deref(),
+            size: row.size.as_deref(),
+            location: row.location.as_deref(),
+        });
         if !errors.is_empty() {
             tx.rollback().await.ok();
             return Err(ApiError::validation(errors));

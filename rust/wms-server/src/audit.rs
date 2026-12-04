@@ -420,20 +420,35 @@ fn read_optional_i64(
 /// Server-code only. The caller passes the SAME transaction as the business write.
 /// The documents bind as parsed JSON — the columns are JSONB, and a `&str`
 /// parameter is not a type PostgreSQL would accept for them here.
-#[allow(clippy::too_many_arguments)]
+pub struct AuditRecord<'a> {
+    pub org_id: i64,
+    pub project_id: Option<i64>,
+    pub operation_id: Option<&'a str>,
+    pub entity: &'a str,
+    pub entity_id: Option<&'a str>,
+    pub action: &'a str,
+    pub before: Option<serde_json::Value>,
+    pub after: Option<serde_json::Value>,
+    pub diff: serde_json::Value,
+    pub actor_id: Option<i64>,
+}
+
 pub async fn record(
     connection: &mut PgConnection,
-    org_id: i64,
-    project_id: Option<i64>,
-    operation_id: Option<&str>,
-    entity: &str,
-    entity_id: Option<&str>,
-    action: &str,
-    before: Option<serde_json::Value>,
-    after: Option<serde_json::Value>,
-    diff: serde_json::Value,
-    actor_id: Option<i64>,
+    record: AuditRecord<'_>,
 ) -> Result<(), ApiError> {
+    let AuditRecord {
+        org_id,
+        project_id,
+        operation_id,
+        entity,
+        entity_id,
+        action,
+        before,
+        after,
+        diff,
+        actor_id,
+    } = record;
     crate::db::query(
         "INSERT INTO audit_log
             (org_id, project_id, operation_id, entity, entity_id, action,

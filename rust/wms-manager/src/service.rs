@@ -247,6 +247,19 @@ impl ManagerService {
             .parent()
             .map(|folder| folder.join("migrations"))
             .filter(|folder| folder.is_dir());
+        // The hidden child has no console, so the manager stops it through a
+        // file the server polls. A stale file from a previous run would make the
+        // new server exit immediately, so clear it before the launch. This is
+        // deliberately after the "already running" return above: deleting the
+        // file while a live server owns it would strand that server.
+        let shutdown_file = self.data_dir.join("server.shutdown");
+        if let Err(error) = std::fs::remove_file(&shutdown_file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Error::Message(format!(
+                "Could not clear the previous shutdown signal: {error}"
+            )));
+        }
         let launched = match lifetime {
             ServerLifetime::ManagerOwned => platform::launch_hidden_with_env(
                 &command,
@@ -254,6 +267,7 @@ impl ManagerService {
                 &working_directory,
                 &log_path,
                 migrations_dir.as_deref(),
+                Some(&shutdown_file),
             )?,
             ServerLifetime::Detached => platform::launch_hidden_detached_with_env(
                 &command,
@@ -261,6 +275,7 @@ impl ManagerService {
                 &working_directory,
                 &log_path,
                 migrations_dir.as_deref(),
+                Some(&shutdown_file),
             )?,
         };
         let job = Arc::new(launched);
@@ -317,16 +332,31 @@ impl ManagerService {
             &self.config.server.executable,
         )
         .map_err(Error::Message)?;
-        platform::terminate_owned_process(pid)?;
+        // Ask first: the server drains in-flight requests for at most 10
+        // seconds, closes the pool and exits 0. The file is the only signal
+        // available to a hidden child; the 15 second ceiling here is longer than
+        // the server's own drain budget, so a normal stop is never force-killed
+        // just as it finishes. A server started before this protocol existed
+        // will not see the file and is force-stopped after the wait.
+        let shutdown_file = self.data_dir.join("server.shutdown");
+        let graceful = platform::request_shutdown(&shutdown_file).is_ok()
+            && platform::wait_for_exit(pid, Duration::from_secs(15));
+        if !graceful {
+            platform::terminate_owned_process(pid)?;
+        }
+        let _ = std::fs::remove_file(&shutdown_file);
         self.db.clear_process_state()?;
         self.server_job = None;
         self.db.write_audit(
             &self.session,
             "server.stop",
             Some(&self.config.server.executable.to_string_lossy()),
-            Some(&format!("pid={pid}")),
+            Some(&format!("pid={pid}; graceful={graceful}")),
         )?;
-        Ok(format!("Stopped server PID {pid}."))
+        Ok(format!(
+            "Stopped server PID {pid} ({}).",
+            if graceful { "graceful" } else { "forced" }
+        ))
     }
 
     /// Start/stop the configured PostgreSQL Windows service. The permission

@@ -641,10 +641,10 @@ fn xlsx_header_lines(report: &ReportData) -> Vec<String> {
         return lines;
     }
     let mut generated_qc = generated;
-    if let Some(client) = report.client.as_deref().filter(|c| !c.trim().is_empty()) {
-        if !report.is_qc() {
-            generated_qc.push_str(&format!(" · Chủ đầu tư: {client}"));
-        }
+    if let Some(client) = report.client.as_deref().filter(|c| !c.trim().is_empty())
+        && !report.is_qc()
+    {
+        generated_qc.push_str(&format!(" · Chủ đầu tư: {client}"));
     }
     // QcReportXlsx.WriteReport prints only the rule version on row 3. The
     // drawing/joint/method/result filters belong to the register export, not
@@ -1090,31 +1090,36 @@ fn write_structured_pdf(report: &ReportData) -> Result<Vec<u8>, ReportError> {
     let table_top = page_height.0 - margin - header_height;
     let header_size = layout.body_size.clamp(4.5, 6.5);
     let header_leading = header_size * 1.25;
+    let fonts = PdfFonts {
+        id: &font_id,
+        font: &font,
+        shaper: &shaper,
+    };
     for (index, plan) in layout.pages.iter().enumerate() {
         let mut ops = Vec::new();
         draw_pdf_header(
             &mut ops,
             report,
-            &font_id,
-            &shaper,
-            &font,
-            margin,
-            page_width.0 - margin,
-            page_height.0 - margin,
-            header_height,
-            available_width,
+            fonts,
+            PdfHeaderBox {
+                left: margin,
+                right: page_width.0 - margin,
+                top: page_height.0 - margin,
+                height: header_height,
+                width: available_width,
+            },
         )?;
         draw_pdf_table_header(
             &mut ops,
             report,
-            &font_id,
-            &font,
-            &shaper,
-            &column_edges,
-            table_top,
-            layout.header_height,
-            layout.body_size.clamp(4.5, 6.5),
-            header_leading,
+            fonts,
+            PdfTableHeaderBox {
+                edges: &column_edges,
+                top: table_top,
+                height: layout.header_height,
+                size: layout.body_size.clamp(4.5, 6.5),
+                leading: header_leading,
+            },
         );
         let mut row_top = table_top - layout.header_height;
         if plan.start_row == plan.end_row {
@@ -1122,13 +1127,13 @@ fn write_structured_pdf(report: &ReportData) -> Result<Vec<u8>, ReportError> {
                 &mut ops,
                 &[],
                 &[],
-                &font_id,
-                &font,
-                &shaper,
-                &column_edges,
-                row_top,
-                layout.body_size * 2.0 + 3.0,
-                layout.body_size,
+                fonts,
+                PdfRowBox {
+                    edges: &column_edges,
+                    top: row_top,
+                    height: layout.body_size * 2.0 + 3.0,
+                    size: layout.body_size,
+                },
             );
         } else {
             for source_index in plan.start_row..plan.end_row {
@@ -1136,22 +1141,20 @@ fn write_structured_pdf(report: &ReportData) -> Result<Vec<u8>, ReportError> {
                     &mut ops,
                     &report.rows[source_index],
                     &layout.wrapped[source_index],
-                    &font_id,
-                    &font,
-                    &shaper,
-                    &column_edges,
-                    row_top,
-                    layout.row_heights[source_index],
-                    layout.body_size,
+                    fonts,
+                    PdfRowBox {
+                        edges: &column_edges,
+                        top: row_top,
+                        height: layout.row_heights[source_index],
+                        size: layout.body_size,
+                    },
                 );
                 row_top -= layout.row_heights[source_index];
             }
         }
         draw_pdf_footer_ops(
             &mut ops,
-            &font_id,
-            &font,
-            &shaper,
+            fonts,
             index + 1,
             layout.pages.len(),
             margin + available_width / 2.0,
@@ -1181,21 +1184,64 @@ fn write_structured_pdf(report: &ReportData) -> Result<Vec<u8>, ReportError> {
     Ok(bytes)
 }
 
-// PDF layout helpers carry the shared font/geometry context as separate
-// arguments; grouping them would churn every call site without changing behavior.
-#[allow(clippy::too_many_arguments)]
-fn draw_pdf_header(
-    ops: &mut Vec<Op>,
-    report: &ReportData,
-    font_id: &FontId,
-    shaper: &printpdf::LineShaper,
-    font: &ParsedFont,
+/// The font handles every PDF helper needs. Grouping them keeps the drawing
+/// functions at readable arities; the fields are references, so the struct is
+/// cheap to copy into each call.
+#[derive(Clone, Copy)]
+struct PdfFonts<'a> {
+    id: &'a FontId,
+    font: &'a ParsedFont,
+    shaper: &'a printpdf::LineShaper,
+}
+
+/// One text run's style. `size` and `color` travel together with the centering
+/// decision because every append call needs all three.
+struct PdfTextSpec {
+    size: Pt,
+    color: PdfColor,
+    centered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PdfHeaderBox {
     left: f32,
     right: f32,
     top: f32,
     height: f32,
     width: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PdfTableHeaderBox<'a> {
+    edges: &'a [f32],
+    top: f32,
+    height: f32,
+    size: f32,
+    leading: f32,
+}
+
+#[derive(Clone, Copy)]
+struct PdfRowBox<'a> {
+    edges: &'a [f32],
+    top: f32,
+    height: f32,
+    size: f32,
+}
+
+fn draw_pdf_header(
+    ops: &mut Vec<Op>,
+    report: &ReportData,
+    fonts: PdfFonts<'_>,
+    geometry: PdfHeaderBox,
 ) -> Result<(), ReportError> {
+    let shaper = fonts.shaper;
+    let PdfHeaderBox {
+        left,
+        right,
+        top,
+        height,
+        width,
+    } = geometry;
     let header_parts = if report.is_qc() {
         // QcReportPdf prints five lines: title, project, generated + rule, the
         // four quality counters with the period, and one combined note line.
@@ -1277,15 +1323,15 @@ fn draw_pdf_header(
         let centered = index == 0 && title_count == 1;
         append_pdf_text(
             ops,
-            font_id,
-            font,
-            shaper,
+            fonts,
             &line,
             if centered { left + width / 2.0 } else { left },
             y,
-            Pt(size),
-            color,
-            centered,
+            PdfTextSpec {
+                size: Pt(size),
+                color,
+                centered,
+            },
         );
         y -= 10.0;
     }
@@ -1317,21 +1363,20 @@ fn draw_pdf_header(
     Ok(())
 }
 
-// PDF layout helpers carry the shared font/geometry context as separate
-// arguments; grouping them would churn every call site without changing behavior.
-#[allow(clippy::too_many_arguments)]
 fn draw_pdf_table_header(
     ops: &mut Vec<Op>,
     report: &ReportData,
-    font_id: &FontId,
-    font: &ParsedFont,
-    shaper: &printpdf::LineShaper,
-    edges: &[f32],
-    top: f32,
-    height: f32,
-    size: f32,
-    leading: f32,
+    fonts: PdfFonts<'_>,
+    geometry: PdfTableHeaderBox<'_>,
 ) {
+    let shaper = fonts.shaper;
+    let PdfTableHeaderBox {
+        edges,
+        top,
+        height,
+        size,
+        leading,
+    } = geometry;
     ops.push(Op::SetFillColor {
         col: pdf_color(HEADER_FILL),
     });
@@ -1358,15 +1403,15 @@ fn draw_pdf_table_header(
         for (line_index, line) in lines.iter().enumerate() {
             append_pdf_text(
                 ops,
-                font_id,
-                font,
-                shaper,
+                fonts,
                 line.as_str(),
                 edges[column] + PDF_CELL_PADDING_PT,
                 baseline - line_index as f32 * leading,
-                Pt(size),
-                pdf_color(HEADING_INK),
-                false,
+                PdfTextSpec {
+                    size: Pt(size),
+                    color: pdf_color(HEADING_INK),
+                    centered: false,
+                },
             );
         }
     }
@@ -1380,33 +1425,31 @@ fn draw_pdf_table_header(
     );
 }
 
-// PDF layout helpers carry the shared font/geometry context as separate
-// arguments; grouping them would churn every call site without changing behavior.
-#[allow(clippy::too_many_arguments)]
 fn draw_pdf_row(
     ops: &mut Vec<Op>,
     row: &[ReportCell],
     wrapped: &[Vec<String>],
-    font_id: &FontId,
-    font: &ParsedFont,
-    shaper: &printpdf::LineShaper,
-    edges: &[f32],
-    top: f32,
-    height: f32,
-    size: f32,
+    fonts: PdfFonts<'_>,
+    geometry: PdfRowBox<'_>,
 ) {
+    let PdfRowBox {
+        edges,
+        top,
+        height,
+        size,
+    } = geometry;
     if row.is_empty() {
         append_pdf_text(
             ops,
-            font_id,
-            font,
-            shaper,
+            fonts,
             "Không có dữ liệu",
             edges[0] + PDF_CELL_PADDING_PT,
             top - PDF_CELL_PADDING_PT - size,
-            Pt(size),
-            pdf_color("20242E"),
-            false,
+            PdfTextSpec {
+                size: Pt(size),
+                color: pdf_color("20242E"),
+                centered: false,
+            },
         );
     }
     for (column, cell) in row.iter().enumerate().take(edges.len().saturating_sub(1)) {
@@ -1415,15 +1458,15 @@ fn draw_pdf_row(
         for (line_index, line) in lines.iter().enumerate() {
             append_pdf_text(
                 ops,
-                font_id,
-                font,
-                shaper,
+                fonts,
                 line.as_str(),
                 edges[column] + PDF_CELL_PADDING_PT,
                 baseline - line_index as f32 * size * 1.25,
-                Pt(size),
-                pdf_text_color(cell.style),
-                false,
+                PdfTextSpec {
+                    size: Pt(size),
+                    color: pdf_text_color(cell.style),
+                    centered: false,
+                },
             );
         }
     }
@@ -1464,21 +1507,24 @@ fn draw_pdf_horizontal(ops: &mut Vec<Op>, left: f32, right: f32, y: f32, thickne
     });
 }
 
-// PDF layout helpers carry the shared font/geometry context as separate
-// arguments; grouping them would churn every call site without changing behavior.
-#[allow(clippy::too_many_arguments)]
 fn append_pdf_text(
     ops: &mut Vec<Op>,
-    font_id: &FontId,
-    font: &ParsedFont,
-    _shaper: &printpdf::LineShaper,
+    fonts: PdfFonts<'_>,
     text: &str,
     x: f32,
     y: f32,
-    size: Pt,
-    color: PdfColor,
-    centered: bool,
+    spec: PdfTextSpec,
 ) {
+    let PdfFonts {
+        id: font_id,
+        font,
+        shaper: _shaper,
+    } = fonts;
+    let PdfTextSpec {
+        size,
+        color,
+        centered,
+    } = spec;
     let shaped = match shape_line(font, text, size) {
         Ok(line) => line,
         Err(_) => return,
@@ -1502,14 +1548,9 @@ fn append_pdf_text(
     ops.push(Op::EndTextSection);
 }
 
-// PDF layout helpers carry the shared font/geometry context as separate
-// arguments; grouping them would churn every call site without changing behavior.
-#[allow(clippy::too_many_arguments)]
 fn draw_pdf_footer_ops(
     ops: &mut Vec<Op>,
-    font_id: &FontId,
-    font: &ParsedFont,
-    shaper: &printpdf::LineShaper,
+    fonts: PdfFonts<'_>,
     page: usize,
     total: usize,
     x: f32,
@@ -1518,15 +1559,15 @@ fn draw_pdf_footer_ops(
     let text = format!("Trang {page} / {total}");
     append_pdf_text(
         ops,
-        font_id,
-        font,
-        shaper,
+        fonts,
         &text,
         x,
         y,
-        Pt(7.0),
-        pdf_color("555555"),
-        true,
+        PdfTextSpec {
+            size: Pt(7.0),
+            color: pdf_color("555555"),
+            centered: true,
+        },
     );
 }
 
@@ -1941,7 +1982,10 @@ mod tests {
                 let mut entry = archive.by_index(index).unwrap();
                 let mut content = Vec::new();
                 entry.read_to_end(&mut content).unwrap();
-                (entry.name().to_string(), content)
+                (
+                    entry.name().expect("a zip entry has a name").to_string(),
+                    content,
+                )
             })
             .collect()
     }

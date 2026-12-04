@@ -363,23 +363,23 @@ pub fn parse_materials(grid: &Grid, set: &EntityFieldSet) -> ParseResult<Materia
         };
         let extra = custom_values(&row.cells, &custom, source_row, &mut result.issues);
         let unit = raw("unit");
-        let rule_errors = materials::validate(
-            Some(&heat_no),
-            qty.map(|value| {
+        let rule_errors = materials::validate(materials::MaterialFields {
+            heat_no: Some(&heat_no),
+            qty: qty.map(|value| {
                 if value.is_sign_negative() {
                     QtySign::Negative
                 } else {
                     QtySign::NonNegative
                 }
             }),
-            Some(&unit),
-            Some(&raw("mtcNo")),
-            Some(&raw("description")),
-            Some(&raw("grade")),
-            Some(&raw("spec")),
-            Some(&raw("size")),
-            Some(&raw("location")),
-        );
+            unit: Some(&unit),
+            mtc_no: Some(&raw("mtcNo")),
+            description: Some(&raw("description")),
+            grade: Some(&raw("grade")),
+            spec: Some(&raw("spec")),
+            size: Some(&raw("size")),
+            location: Some(&raw("location")),
+        });
         for (field, message) in rule_errors {
             result
                 .issues
@@ -591,16 +591,16 @@ pub fn parse_drawings(grid: &Grid, set: &EntityFieldSet) -> ParseResult<DrawingI
         let title = raw("title");
         let discipline = raw("discipline");
         let notes = raw("notes");
-        let rule_errors = registers::drawing_validate(
-            Some(&number),
-            Some(&revision),
-            Some(&title),
-            Some(&discipline),
-            status.as_deref(),
-            Some(&notes),
-            None,
-            0,
-        );
+        let rule_errors = registers::drawing_validate(registers::DrawingFields {
+            number: Some(&number),
+            revision: Some(&revision),
+            title: Some(&title),
+            discipline: Some(&discipline),
+            status: status.as_deref(),
+            notes: Some(&notes),
+            supersedes_id: None,
+            self_id: 0,
+        });
         for (field, message) in rule_errors {
             result
                 .issues

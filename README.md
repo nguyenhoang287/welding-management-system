@@ -14,7 +14,7 @@ binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiế
 | **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
 | **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
 | **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất (04/12/2026): **635 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất (04/12/2026): **644 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
 
 ## Layout
 
@@ -27,9 +27,9 @@ rust/                 11-crate workspace
   wms-storage/        SQLite cache/outbox + local token store
   wms-ui/             design token + component Dioxus dùng chung (desktop + manager)
   wms-file/           codec XLSX/PDF/DOCX
-  wms-desktop/        client Dioxus Desktop
+  wms-desktop/        client Dioxus Desktop; grid.rs là engine bảng tính dùng chung Data Control/QC
   wms-server/         API Axum/SQLx: write modules sau flag, idempotency, audit, change feed
-  wms-manager/        quản lý server/admin (SQLite hoặc PostgreSQL admin_* store)
+  wms-manager/        quản lý server/admin (SQLite hoặc PostgreSQL admin_* store); pages/ chứa các màn hình
   wms-smoke/          parity/write/QC/idempotency gate qua HTTP thật
 db/
   migrations/         migration server, ledger `schema_migration`, tới 0025 (59 bảng, gồm ledger)
@@ -49,12 +49,15 @@ $env:WMS_TEST_CONNECTION="Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Pas
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo deny --manifest-path rust/Cargo.toml --config deny.toml check
 cargo test --manifest-path rust/Cargo.toml --workspace -j 2
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/verify-rust.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-release.ps1 -Configuration Release
 ```
 
-`verify-rust.ps1` chạy gate Rust + smoke, đóng gói chỉ `dist/rust/`. Mọi script launch
+`verify-rust.ps1` chạy gate Rust + smoke, đóng gói chỉ `dist/rust/`. `rust-toolchain.toml` pin
+Rust 1.100.0 cho cả máy dev và CI; `scripts/check-baseline.py` chặn docs lệch migration/bảng/test.
+CI có thêm job `dependency-policy` chạy `cargo-deny` (advisory/license/source). Mọi script launch
 server/desktop/test đều ẩn cửa sổ. Smoke có xác thực cần `WMS_PASSWORD` qua env; không lưu
 mật khẩu trong source/package. Không cần .NET SDK.
 ## Bắt đầu từ đầu (một entry point)

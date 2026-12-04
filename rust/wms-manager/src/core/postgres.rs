@@ -2033,6 +2033,38 @@ mod tests {
     // drops the database afterwards — real data is never touched.
 
     #[test]
+    fn postgres_matches_the_shared_admin_conformance_suite() {
+        let Ok(base_url) = std::env::var("WMS_TEST_CONNECTION") else {
+            eprintln!("skip: WMS_TEST_CONNECTION is not set");
+            return;
+        };
+        let base_url = base_url.trim().to_string();
+        if base_url.is_empty() {
+            eprintln!("skip: WMS_TEST_CONNECTION is empty");
+            return;
+        }
+        let base = parse_dotnet_connection_string(&base_url)
+            .expect("WMS_TEST_CONNECTION must be a .NET connection string");
+        let server = PgAdminStore::connect(&base_url).expect("connect to PostgreSQL");
+        let scratch = format!(
+            "wms_manager_conf_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        run_raw(&server, &format!("CREATE DATABASE {scratch}"));
+        let _guard = ScratchDatabase {
+            server: &server,
+            name: scratch.clone(),
+        };
+        let scratch_url = dotnet_string_with_database(&base, &scratch);
+        let mut db =
+            AdminDb::connect_postgres(&scratch_url).expect("connect to the scratch database");
+        crate::core::conformance::admin_suite(&mut db);
+    }
+
+    #[test]
     fn postgres_backend_round_trip() {
         let Ok(base_url) = std::env::var("WMS_TEST_CONNECTION") else {
             eprintln!("skip: WMS_TEST_CONNECTION is not set");

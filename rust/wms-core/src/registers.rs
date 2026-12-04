@@ -362,21 +362,32 @@ const MAX_TITLE_LENGTH: usize = 200;
 const MAX_DISCIPLINE_LENGTH: usize = 60;
 const MAX_NOTES_LENGTH: usize = 2000;
 
+pub struct DrawingFields<'a> {
+    pub number: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub discipline: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub supersedes_id: Option<i64>,
+    pub self_id: i64,
+}
+
 /// Everything wrong with a drawing about to be written. The keys are the
 /// client field names; empty means the row is acceptable. A revision may not
 /// supersede ITSELF — longer cycles are the caller's, because they need the
 /// stored chain.
-#[allow(clippy::too_many_arguments)]
-pub fn drawing_validate(
-    number: Option<&str>,
-    revision: Option<&str>,
-    title: Option<&str>,
-    discipline: Option<&str>,
-    status: Option<&str>,
-    notes: Option<&str>,
-    supersedes_id: Option<i64>,
-    self_id: i64,
-) -> BTreeMap<String, String> {
+pub fn drawing_validate(fields: DrawingFields<'_>) -> BTreeMap<String, String> {
+    let DrawingFields {
+        number,
+        revision,
+        title,
+        discipline,
+        status,
+        notes,
+        supersedes_id,
+        self_id,
+    } = fields;
     let mut errors = BTreeMap::new();
 
     let the_number = number.unwrap_or_default().trim();
@@ -426,13 +437,14 @@ pub fn drawing_validate(
         );
     }
 
-    if let Some(target) = supersedes_id {
-        if self_id != 0 && target == self_id {
-            errors.insert(
-                "supersedesId".into(),
-                "A revision cannot supersede itself.".into(),
-            );
-        }
+    if let Some(target) = supersedes_id
+        && self_id != 0
+        && target == self_id
+    {
+        errors.insert(
+            "supersedesId".into(),
+            "A revision cannot supersede itself.".into(),
+        );
     }
 
     errors
@@ -461,21 +473,21 @@ pub fn project_validate_widths(
     cert_no_width: Option<i32>,
 ) -> BTreeMap<String, String> {
     let mut errors = BTreeMap::new();
-    if let Some(width) = id_width {
-        if !(1..=12).contains(&width) {
-            errors.insert(
-                "idWidth".into(),
-                "The id width must be between 1 and 12 digits.".into(),
-            );
-        }
+    if let Some(width) = id_width
+        && !(1..=12).contains(&width)
+    {
+        errors.insert(
+            "idWidth".into(),
+            "The id width must be between 1 and 12 digits.".into(),
+        );
     }
-    if let Some(width) = cert_no_width {
-        if !(1..=12).contains(&width) {
-            errors.insert(
-                "certNoWidth".into(),
-                "The certificate number width must be between 1 and 12 digits.".into(),
-            );
-        }
+    if let Some(width) = cert_no_width
+        && !(1..=12).contains(&width)
+    {
+        errors.insert(
+            "certNoWidth".into(),
+            "The certificate number width must be between 1 and 12 digits.".into(),
+        );
     }
     errors
 }
@@ -871,16 +883,16 @@ mod tests {
 
     #[test]
     fn drawing_validate_refuses_an_empty_number_and_unknown_status() {
-        let errors = drawing_validate(
-            Some("   "),
-            None,
-            None,
-            None,
-            Some("Archive"),
-            None,
-            None,
-            0,
-        );
+        let errors = drawing_validate(DrawingFields {
+            number: Some("   "),
+            revision: None,
+            title: None,
+            discipline: None,
+            status: Some("Archive"),
+            notes: None,
+            supersedes_id: None,
+            self_id: 0,
+        });
         assert_eq!(errors["number"], "Number is required.");
         assert!(errors["status"].starts_with("Status must be one of: Current, Superseded"));
     }
@@ -892,16 +904,16 @@ mod tests {
         let long_title = "T".repeat(201);
         let long_discipline = "D".repeat(61);
         let long_notes = "X".repeat(2001);
-        let errors = drawing_validate(
-            Some(&long_number),
-            Some(&long_revision),
-            Some(&long_title),
-            Some(&long_discipline),
-            None,
-            Some(&long_notes),
-            None,
-            0,
-        );
+        let errors = drawing_validate(DrawingFields {
+            number: Some(&long_number),
+            revision: Some(&long_revision),
+            title: Some(&long_title),
+            discipline: Some(&long_discipline),
+            status: None,
+            notes: Some(&long_notes),
+            supersedes_id: None,
+            self_id: 0,
+        });
         assert_eq!(errors.len(), 5, "{errors:?}");
         assert!(errors["number"].contains("120"));
         assert!(errors["revision"].contains("32"));
@@ -912,30 +924,49 @@ mod tests {
 
     #[test]
     fn a_drawing_cannot_supersede_itself() {
-        let errors = drawing_validate(Some("D-1"), Some("A"), None, None, None, None, Some(7), 7);
+        let errors = drawing_validate(DrawingFields {
+            number: Some("D-1"),
+            revision: Some("A"),
+            title: None,
+            discipline: None,
+            status: None,
+            notes: None,
+            supersedes_id: Some(7),
+            self_id: 7,
+        });
         assert_eq!(
             errors["supersedesId"],
             "A revision cannot supersede itself."
         );
         // The check needs a row to belong to: without one (self_id 0) it is silent.
         assert!(
-            drawing_validate(Some("D-1"), Some("A"), None, None, None, None, Some(7), 0).is_empty()
+            drawing_validate(DrawingFields {
+                number: Some("D-1"),
+                revision: Some("A"),
+                title: None,
+                discipline: None,
+                status: None,
+                notes: None,
+                supersedes_id: Some(7),
+                self_id: 0,
+            })
+            .is_empty()
         );
     }
 
     #[test]
     fn a_well_formed_drawing_is_silent_and_defaults_to_current() {
         assert!(
-            drawing_validate(
-                Some(" D-1 "),
-                Some(" A "),
-                None,
-                None,
-                Some("Current"),
-                None,
-                Some(3),
-                0
-            )
+            drawing_validate(DrawingFields {
+                number: Some(" D-1 "),
+                revision: Some(" A "),
+                title: None,
+                discipline: None,
+                status: Some("Current"),
+                notes: None,
+                supersedes_id: Some(3),
+                self_id: 0,
+            })
             .is_empty()
         );
     }

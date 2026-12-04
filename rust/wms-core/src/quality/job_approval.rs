@@ -155,16 +155,16 @@ impl JobApprovalRules {
                 errors.insert("spoolCode".into(), "Spool code is too long.".into());
             }
         }
-        if let Some(note) = input.note.as_deref() {
-            if note.trim().chars().count() > InspectionLifecycleRules::MAX_NOTES_LENGTH {
-                errors.insert(
-                    "note".into(),
-                    format!(
-                        "Note must be at most {} characters.",
-                        InspectionLifecycleRules::MAX_NOTES_LENGTH
-                    ),
-                );
-            }
+        if let Some(note) = input.note.as_deref()
+            && note.trim().chars().count() > InspectionLifecycleRules::MAX_NOTES_LENGTH
+        {
+            errors.insert(
+                "note".into(),
+                format!(
+                    "Note must be at most {} characters.",
+                    InspectionLifecycleRules::MAX_NOTES_LENGTH
+                ),
+            );
         }
         errors
     }

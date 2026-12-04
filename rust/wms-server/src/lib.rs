@@ -44,6 +44,7 @@ pub mod register_export;
 pub mod register_import;
 pub mod registers_write;
 pub mod reports;
+pub mod request_context;
 pub mod routes;
 pub mod security;
 pub mod stage_import;
@@ -55,20 +56,37 @@ pub mod weldmap;
 pub mod weldmap_import;
 pub mod workforce;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use db::PgPool;
 
 /// Everything a request needs, cloned into the state Axum hands each handler.
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
-    pub config: std::sync::Arc<config::Config>,
+    pub config: Arc<config::Config>,
+    /// Set by the shutdown signal before Axum stops accepting connections.
+    /// `/readyz` reads it so a caller can tell "draining" from "database down".
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {
     pub fn new(pool: PgPool, config: config::Config) -> Self {
         Self {
             pool,
-            config: std::sync::Arc::new(config),
+            config: Arc::new(config),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Flip the drain flag. Called once, by the signal future, before the
+    /// listener stops accepting; every clone observes the same flag.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
     }
 }

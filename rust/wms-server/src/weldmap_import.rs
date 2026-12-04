@@ -22,20 +22,31 @@ fn refused(issues: Vec<(usize, String)>, message: &str) -> ApiError {
     ApiError::import_failed(message, rows)
 }
 
+/// One Weld Map workbook to commit: the target project, the uploaded file and
+/// the settings the parser uses. Grouped so the import signature stays stable.
+pub struct WeldmapImport<'a> {
+    pub pool: &'a PgPool,
+    pub project_id: i64,
+    pub project_code: &'a str,
+    pub source_name: &'a str,
+    pub bytes: &'a [u8],
+    pub grid: &'a wms_file::Grid,
+    pub settings: &'a wms_contract::WeldMapSettings,
+    pub user: &'a crate::auth::CurrentUser,
+}
+
 /// Commit a Weld Map workbook as a new batch.
-// The import/report service signatures mirror the .NET service calls;
-// grouping them into a context struct would not change behavior.
-#[allow(clippy::too_many_arguments)]
-pub async fn import_weldmap(
-    pool: &PgPool,
-    project_id: i64,
-    project_code: &str,
-    source_name: &str,
-    bytes: &[u8],
-    grid: &wms_file::Grid,
-    settings: &wms_contract::WeldMapSettings,
-    user: &crate::auth::CurrentUser,
-) -> ApiResult<Value> {
+pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
+    let WeldmapImport {
+        pool,
+        project_id,
+        project_code,
+        source_name,
+        bytes,
+        grid,
+        settings,
+        user,
+    } = import;
     let parsed = weldmap_parser::parse(grid, settings);
     if let Some(error) = &parsed.error {
         return Err(ApiError::import_failed(
@@ -175,20 +186,22 @@ pub async fn import_weldmap(
 
     crate::audit::record(
         &mut tx,
-        user.org_id,
-        Some(project_id),
-        None,
-        "qac_import_batch",
-        Some(batch_id.to_string().as_str()),
-        "Imported",
-        None,
-        None,
-        serde_json::json!({
-            "sourceName": source_name,
-            "sha256": sha256,
-            "rows": parsed.rows.len(),
-        }),
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: user.org_id,
+            project_id: Some(project_id),
+            operation_id: None,
+            entity: "qac_import_batch",
+            entity_id: Some(batch_id.to_string().as_str()),
+            action: "Imported",
+            before: None,
+            after: None,
+            diff: serde_json::json!({
+                "sourceName": source_name,
+                "sha256": sha256,
+                "rows": parsed.rows.len(),
+            }),
+            actor_id: Some(user.id),
+        },
     )
     .await?;
     tx.commit().await?;

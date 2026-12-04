@@ -581,16 +581,18 @@ async fn record_audit(
         crate::audit::for_row("task", action, before, after, Some(actor_id), Some(org_id))?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        "task",
-        documents.entity_id.as_deref(),
-        action,
-        documents.before,
-        documents.after,
-        documents.diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity: "task",
+            entity_id: documents.entity_id.as_deref(),
+            action,
+            before: documents.before,
+            after: documents.after,
+            diff: documents.diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }

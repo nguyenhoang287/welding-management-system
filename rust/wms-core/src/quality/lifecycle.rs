@@ -574,10 +574,10 @@ impl InspectionLifecycleRules {
                     .into(),
             );
         }
-        if let Some(inspected) = input.inspection_date {
-            if inspected < request_date {
-                errors.push("Inspection date cannot precede the request date.".into());
-            }
+        if let Some(inspected) = input.inspection_date
+            && inspected < request_date
+        {
+            errors.push("Inspection date cannot precede the request date.".into());
         }
         errors
     }
@@ -593,10 +593,10 @@ impl InspectionLifecycleRules {
                 "A repair can only be created from a Reject, Repair, or Rework result.".into(),
             );
         }
-        if let Some(repaired) = input.repair_date {
-            if repaired < inspection_date {
-                errors.push("Repair date cannot precede the inspection date.".into());
-            }
+        if let Some(repaired) = input.repair_date
+            && repaired < inspection_date
+        {
+            errors.push("Repair date cannot precede the inspection date.".into());
         }
         errors
     }
@@ -727,24 +727,24 @@ impl InspectionLifecycleRules {
     }
 
     fn coverage(coverage: Option<Decimal>, errors: &mut BTreeMap<String, String>) {
-        if let Some(value) = coverage {
-            if value < Decimal::ZERO || value > Decimal::new(100, 0) {
-                errors.insert(
-                    "coveragePercent".into(),
-                    "Coverage must be between 0 and 100.".into(),
-                );
-            }
+        if let Some(value) = coverage
+            && (value < Decimal::ZERO || value > Decimal::new(100, 0))
+        {
+            errors.insert(
+                "coveragePercent".into(),
+                "Coverage must be between 0 and 100.".into(),
+            );
         }
     }
 
     fn measurement(value: Option<Decimal>, field: &str, errors: &mut BTreeMap<String, String>) {
-        if let Some(measurement) = value {
-            if measurement < Decimal::ZERO || measurement > Self::MAX_MEASUREMENT {
-                errors.insert(
-                    field.to_string(),
-                    "Measurement must be a non-negative number within the supported range.".into(),
-                );
-            }
+        if let Some(measurement) = value
+            && (measurement < Decimal::ZERO || measurement > Self::MAX_MEASUREMENT)
+        {
+            errors.insert(
+                field.to_string(),
+                "Measurement must be a non-negative number within the supported range.".into(),
+            );
         }
     }
 
@@ -756,13 +756,14 @@ impl InspectionLifecycleRules {
     ) {
         // An empty (or whitespace-only) string is "absent", not "too long" —
         // only a value that still exceeds the cap after trimming is an error.
-        if let Some(text) = value {
-            if !text.is_empty() && text.trim().chars().count() > max {
-                errors.insert(
-                    field.to_string(),
-                    format!("{field} must be at most {max} characters."),
-                );
-            }
+        if let Some(text) = value
+            && !text.is_empty()
+            && text.trim().chars().count() > max
+        {
+            errors.insert(
+                field.to_string(),
+                format!("{field} must be at most {max} characters."),
+            );
         }
     }
 

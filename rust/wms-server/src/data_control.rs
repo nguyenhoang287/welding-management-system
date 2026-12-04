@@ -609,10 +609,9 @@ fn welder_names(facts: &JointFacts) -> String {
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
+            && !names.contains(&name)
         {
-            if !names.contains(&name) {
-                names.push(name);
-            }
+            names.push(name);
         }
     }
     names.join("/")
@@ -777,10 +776,10 @@ fn data_issues(
             Some("Pending") | None => push(format!("{method} pending")),
             _ => push(format!("{method} rejected")),
         }
-        if let (Some(date), Some(fit_up_date)) = (inspection.inspection_date, fit_up_date) {
-            if date < fit_up_date {
-                push(format!("{method} date before Fit-up"));
-            }
+        if let (Some(date), Some(fit_up_date)) = (inspection.inspection_date, fit_up_date)
+            && date < fit_up_date
+        {
+            push(format!("{method} date before Fit-up"));
         }
     }
 
@@ -1097,16 +1096,18 @@ pub async fn update(
     let entity_id = format!("{}/{}", patch.drawing_no, patch.joint_no);
     crate::audit::record(
         &mut tx,
-        user.org_id,
-        Some(project.id),
-        None,
-        "data_control",
-        Some(&entity_id),
-        "Update",
-        None,
-        Some(after.clone()),
-        after,
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: user.org_id,
+            project_id: Some(project.id),
+            operation_id: None,
+            entity: "data_control",
+            entity_id: Some(&entity_id),
+            action: "Update",
+            before: None,
+            after: Some(after.clone()),
+            diff: after,
+            actor_id: Some(user.id),
+        },
     )
     .await?;
     tx.commit().await?;

@@ -39,11 +39,13 @@ $env:WMS_TEST_CONNECTION="Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Pas
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo deny --manifest-path rust/Cargo.toml --config deny.toml check   # advisory/license/source gate
 cargo test --manifest-path rust/Cargo.toml --workspace -j 2
 cargo test --manifest-path rust/Cargo.toml -p wms-server --test users_contract  # một file test
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/verify-rust.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-release.ps1 -Configuration Release
 python scripts/verify-api.py http://127.0.0.1:5233                                    # mọi operation trong openapi
+python scripts/check-baseline.py                                                      # docs khớp migration/bảng/test
 #   (server Rust phục vụ GET /openapi/v1.json — catalogue CHỈ gồm route instance đang mount,
 #    nên nó thu hẹp theo WMS_WRITE_MODULES. Metadata lấy từ golden .NET, danh sách route
 #    parse từ routes.rs lúc build ⇒ catalogue không bao giờ lệch router.)
@@ -62,9 +64,9 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (04/12/2026): workspace **635 PASS / 0 fail** (wms-server 191, wms-core 168,
-wms-desktop 103, wms-api 21, wms-manager 50, wms-sync 36, wms-contract 26, wms-file 15,
-wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy PASS. Cập nhật SỐ LIỆU test ở cả
+Gate gần nhất (04/12/2026): workspace **644 PASS / 0 fail** (wms-server 196, wms-core 168,
+wms-desktop 103, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
+wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy/deny PASS. Cập nhật SỐ LIỆU test ở cả
 README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -74,7 +76,12 @@ README và AGENTS.md khi thay đổi.
 - Rust: `WMS_DATABASE_URL` (thiếu = startup error; chỉ có default dev khi `WMS_ENVIRONMENT`/
   `ASPNETCORE_ENVIRONMENT=Development`), `WMS_BIND` (mặc định `127.0.0.1:5233`),
   `WMS_MIGRATIONS_DIR` (mặc định `db/migrations`), `WMS_ENABLE_WRITES`, `WMS_WRITE_MODULES`,
-  `WMS_ENABLE_EXPORT_LOGGING`. Port 5432 trong URL chỉ là warning lúc boot.
+  `WMS_ENABLE_EXPORT_LOGGING`, `WMS_SHUTDOWN_FILE` (server poll file này để drain; manager tự đặt
+  khi start và ghi khi stop). Port 5432 trong URL chỉ là warning lúc boot.
+- Guardrail DB: `WMS_DB_STATEMENT_TIMEOUT_MS` (mặc định 60000), `WMS_DB_LOCK_TIMEOUT_MS`
+  (5000), `WMS_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60000); `0` tắt riêng một giới hạn.
+- Mỗi response mang `X-Request-Id` (echo id hợp lệ, sinh UUID nếu không) và access log ghi
+  method/path/status/elapsed_ms/user_id/org_id; `/healthz` + `/readyz` không log để khỏi nhiễu.
 - Smoke xác thực cần `WMS_PASSWORD`; mật khẩu chỉ qua env, không source file/package. Tài khoản
   `wms-live-check*` sau verify phải `is_active=false` + xoá `auth_session`.
 - `dist/rust/` là nơi đóng gói release. `dist/rust/manager` cần rebuild sau mỗi sửa UI manager.
@@ -152,6 +159,9 @@ README và AGENTS.md khi thay đổi.
 - Comment code tiếng Anh giải thích WHY; comment SQL migration tiếng Việt. Repository SQL thuần,
   bind tham số, đọc theo TÊN cột; UTC timestamptz, ngày DateOnly. Migration: không `BEGIN/COMMIT`,
   có `IF NOT EXISTS`, id sortable; **file đã chạy là hồ sơ lịch sử — thêm migration mới**.
+- Stop server: manager ghi `server.shutdown`, chờ tối đa 15 giây cho server drain (server tự
+  giới hạn 10 giây) + đóng pool; hết hạn mới fallback `TerminateProcess`. Audit `server.stop`
+  ghi `graceful=true|false`.
 - `wms-manager`: session CLI/UI trong Windows Credential Manager (target
   `WMS.Manager.Session.<sha256(data_dir\0backend)>`, không session.json); UI "Remember" dùng
   `CRED_PERSIST_SESSION`; `--print-token` chỉ headless. `PgAdminStore` giữ tokio runtime trong

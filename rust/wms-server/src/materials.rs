@@ -366,17 +366,17 @@ pub async fn create(
     request: &CreateMaterialRequest,
     user: &crate::auth::CurrentUser,
 ) -> ApiResult<MaterialDto> {
-    let mut errors = wms_core::materials::validate(
-        request.heat_no.as_deref(),
-        qty_sign(request.qty),
-        request.unit.as_deref(),
-        request.mtc_no.as_deref(),
-        request.description.as_deref(),
-        request.grade.as_deref(),
-        request.spec.as_deref(),
-        request.size.as_deref(),
-        request.location.as_deref(),
-    );
+    let mut errors = wms_core::materials::validate(wms_core::materials::MaterialFields {
+        heat_no: request.heat_no.as_deref(),
+        qty: qty_sign(request.qty),
+        unit: request.unit.as_deref(),
+        mtc_no: request.mtc_no.as_deref(),
+        description: request.description.as_deref(),
+        grade: request.grade.as_deref(),
+        spec: request.spec.as_deref(),
+        size: request.size.as_deref(),
+        location: request.location.as_deref(),
+    });
     merge_into(
         &mut errors,
         validate_extra(project.field_sets.as_ref(), request.extra.as_ref()),
@@ -482,17 +482,17 @@ pub async fn update(
         Some(extra) => extra_value(Some(extra)),
     };
 
-    let mut errors = wms_core::materials::validate(
-        Some(&heat_no),
-        qty_sign(qty),
-        unit.as_deref(),
-        mtc_no.as_deref(),
-        description.as_deref(),
-        grade.as_deref(),
-        spec.as_deref(),
-        size.as_deref(),
-        location.as_deref(),
-    );
+    let mut errors = wms_core::materials::validate(wms_core::materials::MaterialFields {
+        heat_no: Some(&heat_no),
+        qty: qty_sign(qty),
+        unit: unit.as_deref(),
+        mtc_no: mtc_no.as_deref(),
+        description: description.as_deref(),
+        grade: grade.as_deref(),
+        spec: spec.as_deref(),
+        size: size.as_deref(),
+        location: location.as_deref(),
+    });
     if request.extra.is_some() {
         merge_into(
             &mut errors,
@@ -683,16 +683,18 @@ async fn record_audit(
         crate::audit::for_row(entity, action, before, after, Some(actor_id), Some(org_id))?;
     crate::audit::record(
         tx,
-        documents.org_id,
-        documents.project_id,
-        None,
-        entity,
-        documents.entity_id.as_deref(),
-        action,
-        documents.before,
-        documents.after,
-        documents.diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id: documents.org_id,
+            project_id: documents.project_id,
+            operation_id: None,
+            entity,
+            entity_id: documents.entity_id.as_deref(),
+            action,
+            before: documents.before,
+            after: documents.after,
+            diff: documents.diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }
@@ -701,15 +703,15 @@ async fn record_audit(
 /// runs on, and a duplicate is content the caller chose, not a server bug.
 /// Every other refusal keeps its shape.
 fn map_write_error(error: crate::db::Error) -> ApiError {
-    if let crate::db::Error::Database(ref database_error) = error {
-        if database_error.is_unique_violation() {
-            let constraint = database_error
-                .constraint()
-                .unwrap_or("unnamed constraint")
-                .to_string();
-            let message = format!("A row with the same unique key already exists ({constraint}).");
-            return ApiError::unique_violation(Some(heat_field_of(&constraint)), message);
-        }
+    if let crate::db::Error::Database(ref database_error) = error
+        && database_error.is_unique_violation()
+    {
+        let constraint = database_error
+            .constraint()
+            .unwrap_or("unnamed constraint")
+            .to_string();
+        let message = format!("A row with the same unique key already exists ({constraint}).");
+        return ApiError::unique_violation(Some(heat_field_of(&constraint)), message);
     }
     ApiError::from(error)
 }

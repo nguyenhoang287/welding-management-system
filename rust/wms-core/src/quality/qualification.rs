@@ -233,25 +233,25 @@ impl QualificationRangeRules {
             return QualificationDecision::NotJudged;
         }
 
-        if let Some(thickness) = job.thickness {
-            if !Self::range_contains(qualification.thickness_range.as_deref(), thickness) {
-                reasons.push("Thickness is missing or outside the qualified range.".into());
-                return if Self::present(qualification.thickness_range.as_deref()) {
-                    QualificationDecision::NotEligible
-                } else {
-                    QualificationDecision::NotJudged
-                };
-            }
+        if let Some(thickness) = job.thickness
+            && !Self::range_contains(qualification.thickness_range.as_deref(), thickness)
+        {
+            reasons.push("Thickness is missing or outside the qualified range.".into());
+            return if Self::present(qualification.thickness_range.as_deref()) {
+                QualificationDecision::NotEligible
+            } else {
+                QualificationDecision::NotJudged
+            };
         }
-        if let Some(od) = job.outside_diameter {
-            if !Self::range_contains(qualification.outside_diameter_range.as_deref(), od) {
-                reasons.push("Outside diameter is missing or outside the qualified range.".into());
-                return if Self::present(qualification.outside_diameter_range.as_deref()) {
-                    QualificationDecision::NotEligible
-                } else {
-                    QualificationDecision::NotJudged
-                };
-            }
+        if let Some(od) = job.outside_diameter
+            && !Self::range_contains(qualification.outside_diameter_range.as_deref(), od)
+        {
+            reasons.push("Outside diameter is missing or outside the qualified range.".into());
+            return if Self::present(qualification.outside_diameter_range.as_deref()) {
+                QualificationDecision::NotEligible
+            } else {
+                QualificationDecision::NotJudged
+            };
         }
         QualificationDecision::Eligible
     }

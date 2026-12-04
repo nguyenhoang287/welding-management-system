@@ -113,7 +113,7 @@ impl ChangeCursor {
             return None;
         }
         let mut padded = raw.trim().replace('-', "+").replace('_', "/");
-        while padded.len() % 4 != 0 {
+        while !padded.len().is_multiple_of(4) {
             padded.push('=');
         }
         let text = base64::engine::general_purpose::STANDARD

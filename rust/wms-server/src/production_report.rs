@@ -127,7 +127,6 @@ fn report_row(joint: JointProductionDto) -> ReportRow {
 /// Load every matching joint in one read. The stage filter mirrors the reference
 /// repository: a joint matches when that stage has at least one event, regardless
 /// of its verdict; `q` searches drawing/joint/WPS.
-#[allow(clippy::too_many_arguments)]
 pub async fn build(
     pool: &PgPool,
     project: &ProjectRef,

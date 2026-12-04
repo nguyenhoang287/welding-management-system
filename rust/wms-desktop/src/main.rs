@@ -37,6 +37,7 @@ mod dashboard;
 mod data_control;
 mod files;
 mod fit_up_report;
+mod grid;
 mod logging;
 mod ndt;
 mod ndt_report;
@@ -222,11 +223,10 @@ fn App() -> Element {
                         server_offline.set(!up);
                         if up {
                             let local = store.read().clone();
-                        if let Err(failure) = client.drain_outbox(local.as_ref()).await {
-                            if !matches!(failure.status(), Some(401)) {
+                        if let Err(failure) = client.drain_outbox(local.as_ref()).await
+                            && !matches!(failure.status(), Some(401)) {
                                 server_offline.set(failure.is_offline());
                             }
-                        }
                             let rows = local.pending().await.unwrap_or_default();
                             let counts = pending_writes::QueueCounts::from_entries(&rows);
                             pending_count.set(counts.pending);
@@ -242,11 +242,10 @@ fn App() -> Element {
                         server_offline.set(!up);
                         if up {
                             let local = store.read().clone();
-                            if let Err(failure) = client.drain_outbox(local.as_ref()).await {
-                                if !matches!(failure.status(), Some(401)) {
+                            if let Err(failure) = client.drain_outbox(local.as_ref()).await
+                                && !matches!(failure.status(), Some(401)) {
                                     server_offline.set(failure.is_offline());
                                 }
-                            }
                             let rows = local.pending().await.unwrap_or_default();
                             let counts = pending_writes::QueueCounts::from_entries(&rows);
                             pending_count.set(counts.pending);

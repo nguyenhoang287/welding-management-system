@@ -11,17 +11,30 @@ use crate::auth::CurrentUser;
 use crate::db::{PgConnection, Row};
 use crate::error::ApiResult;
 
-#[allow(clippy::too_many_arguments)]
+/// The fact one export writes: which project, which file and which rows.
+/// Grouping it keeps the audit boundary one call instead of eight arguments.
+pub struct ExportRecord<'a> {
+    pub project_id: i64,
+    pub revision: &'a str,
+    pub discipline: &'a str,
+    pub file_name: &'a str,
+    pub row_count: i32,
+    pub template: Option<&'a str>,
+}
+
 pub async fn record(
     connection: &mut PgConnection,
-    project_id: i64,
-    revision: &str,
-    discipline: &str,
-    file_name: &str,
-    row_count: i32,
-    template: Option<&str>,
+    record: ExportRecord<'_>,
     user: &CurrentUser,
 ) -> ApiResult<()> {
+    let ExportRecord {
+        project_id,
+        revision,
+        discipline,
+        file_name,
+        row_count,
+        template,
+    } = record;
     let row = crate::db::query(
         "INSERT INTO export_log
             (project_id, rev, discipline, filename, row_count, template, created_by, updated_by)
@@ -59,16 +72,18 @@ pub async fn record(
     });
     crate::audit::record(
         connection,
-        user.org_id,
-        Some(project_id),
-        Some(&crate::materials::new_operation_id()),
-        "export_log",
-        Some(&id.to_string()),
-        "Exported",
-        None,
-        Some(document),
-        diff,
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: user.org_id,
+            project_id: Some(project_id),
+            operation_id: Some(&crate::materials::new_operation_id()),
+            entity: "export_log",
+            entity_id: Some(&id.to_string()),
+            action: "Exported",
+            before: None,
+            after: Some(document),
+            diff,
+            actor_id: Some(user.id),
+        },
     )
     .await
 }

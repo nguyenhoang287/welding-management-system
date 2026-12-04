@@ -32,10 +32,8 @@ impl TaskDueRules {
                 .bytes()
                 .enumerate()
                 .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
-        if padded {
-            if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-                return Some(date);
-            }
+        if padded && let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+            return Some(date);
         }
         // DateOnly's `d`/`M` accept both one- and two-digit components.
         for format in ["%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y"] {
@@ -157,13 +155,13 @@ pub fn validate_task_range(
     };
     let due_from = parse("from", from);
     let due_to = parse("to", to);
-    if let (Some(from), Some(to)) = (due_from, due_to) {
-        if from > to {
-            errors.insert(
-                "from".into(),
-                "The start of the range must not be after its end.".into(),
-            );
-        }
+    if let (Some(from), Some(to)) = (due_from, due_to)
+        && from > to
+    {
+        errors.insert(
+            "from".into(),
+            "The start of the range must not be after its end.".into(),
+        );
     }
     if errors.is_empty() {
         Ok((due_from, due_to))

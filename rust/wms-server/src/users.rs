@@ -211,7 +211,6 @@ fn safe_audit_document(row: &crate::db::PgRow, column: &str) -> ApiResult<Value>
 /// An account audit entry, written on the caller's transaction. Account
 /// updates deliberately store only a hand-shaped diff, matching UserRepository;
 /// creates store the narrow after document. Neither shape contains credentials.
-#[allow(clippy::too_many_arguments)]
 async fn record_audit(
     tx: &mut Transaction<'_, Postgres>,
     org_id: i64,
@@ -259,16 +258,18 @@ async fn record_audit(
     };
     crate::audit::record(
         tx,
-        org_id,
-        None,
-        None,
-        "app_user",
-        Some(&entity_id.to_string()),
-        action,
-        before,
-        after,
-        diff,
-        Some(actor_id),
+        crate::audit::AuditRecord {
+            org_id,
+            project_id: None,
+            operation_id: None,
+            entity: "app_user",
+            entity_id: Some(&entity_id.to_string()),
+            action,
+            before,
+            after,
+            diff,
+            actor_id: Some(actor_id),
+        },
     )
     .await
 }
@@ -742,16 +743,18 @@ pub async fn change_password(
 
     crate::audit::record(
         &mut tx,
-        user.org_id,
-        None,
-        None,
-        "app_user",
-        Some(&id.to_string()),
-        "password-changed",
-        None,
-        None,
-        json!({}),
-        Some(user.id),
+        crate::audit::AuditRecord {
+            org_id: user.org_id,
+            project_id: None,
+            operation_id: None,
+            entity: "app_user",
+            entity_id: Some(&id.to_string()),
+            action: "password-changed",
+            before: None,
+            after: None,
+            diff: json!({}),
+            actor_id: Some(user.id),
+        },
     )
     .await?;
     tx.commit().await?;

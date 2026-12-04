@@ -217,11 +217,13 @@ pub fn Registers(
             page_no(),
             reload_api.clone(),
             reload_store.clone(),
-            pages,
-            notice,
-            loaded,
-            load_error,
-            page_no,
+            RegisterLoadUi {
+                pages,
+                notice,
+                loaded,
+                load_error,
+                page_no,
+            },
             on_error,
         );
     });
@@ -636,8 +638,7 @@ pub fn Registers(
                                                                     RegisterKind::Materials,
                                                                     row.id,
                                                                     row.version,
-                                                                    row.heat_no.clone(),
-                                                                    row.mtc_no.clone().unwrap_or_default(),
+                                                                    (row.heat_no.clone(), row.mtc_no.clone().unwrap_or_default()),
                                                                 )
                                                             }
                                                         },
@@ -680,8 +681,7 @@ pub fn Registers(
                                                                     RegisterKind::Drawings,
                                                                     row.id,
                                                                     row.version,
-                                                                    row.title.clone().unwrap_or_default(),
-                                                                    row.revision.clone(),
+                                                                    (row.title.clone().unwrap_or_default(), row.revision.clone()),
                                                                 )
                                                             }
                                                         },
@@ -720,8 +720,7 @@ pub fn Registers(
                                                                     RegisterKind::Welders,
                                                                     row.id,
                                                                     row.version,
-                                                                    row.name.clone(),
-                                                                    row.phone.clone().unwrap_or_default(),
+                                                                    (row.name.clone(), row.phone.clone().unwrap_or_default()),
                                                                 )
                                                             }
                                                         },
@@ -770,8 +769,7 @@ pub fn Registers(
                                                                     RegisterKind::Certificates,
                                                                     row.id,
                                                                     row.version,
-                                                                    row.code.clone(),
-                                                                    row.issuer_cert_no.clone().unwrap_or_default(),
+                                                                    (row.code.clone(), row.issuer_cert_no.clone().unwrap_or_default()),
                                                                 )
                                                             }
                                                         },
@@ -973,7 +971,6 @@ fn build_update(
 /// Puts a row's current values into the edit form. The text lives in its own
 /// signals rather than in `Editing`, so the form edits exactly what it shows and
 /// builds its request from the same values the person is looking at.
-#[allow(clippy::too_many_arguments)]
 fn start_editing(
     editing: &mut Signal<Option<Editing>>,
     primary: &mut Signal<String>,
@@ -981,11 +978,10 @@ fn start_editing(
     kind: RegisterKind,
     id: i64,
     version: i32,
-    primary_value: String,
-    secondary_value: String,
+    values: (String, String),
 ) {
-    primary.set(primary_value);
-    secondary.set(secondary_value);
+    primary.set(values.0);
+    secondary.set(values.1);
     editing.set(Some(Editing { kind, id, version }));
 }
 
@@ -1019,20 +1015,30 @@ fn enqueue(
 
 /// Load one register page. A free function rather than a closure because BOTH
 /// Refresh and the initial effect call it, and a `move` closure can only be consumed once.
-#[allow(clippy::too_many_arguments)]
+struct RegisterLoadUi {
+    pages: Signal<Option<RegisterPage>>,
+    notice: Signal<Option<String>>,
+    loaded: Signal<bool>,
+    load_error: Signal<Option<String>>,
+    page_no: Signal<i32>,
+}
+
 fn load_register(
     which: RegisterKind,
     code: String,
     page: i32,
     client: Arc<WmsApi>,
     local: Arc<SqliteStore>,
-    mut pages: Signal<Option<RegisterPage>>,
-    mut notice: Signal<Option<String>>,
-    mut loaded: Signal<bool>,
-    mut load_error: Signal<Option<String>>,
-    mut page_no: Signal<i32>,
+    ui: RegisterLoadUi,
     on_error: EventHandler<String>,
 ) {
+    let RegisterLoadUi {
+        mut pages,
+        mut notice,
+        mut loaded,
+        mut load_error,
+        mut page_no,
+    } = ui;
     spawn(async move {
         load_error.set(None);
         // The cache key is derived from the SAME path and query the request uses,

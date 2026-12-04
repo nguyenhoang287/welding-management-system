@@ -223,12 +223,12 @@ pub fn parse_certificates(grid: &Grid) -> ParseResult<CertificateImportRow> {
                     .push(ImportRowIssue::new(source_row, field, message));
             }
         }
-        if let (Some(test), Some(valid)) = (date_of_test, valid_until) {
-            if let Some(problem) = registers::cert_valid_until_problem(test, valid, Some(&origin)) {
-                result
-                    .issues
-                    .push(ImportRowIssue::new(source_row, "validUntil", problem));
-            }
+        if let (Some(test), Some(valid)) = (date_of_test, valid_until)
+            && let Some(problem) = registers::cert_valid_until_problem(test, valid, Some(&origin))
+        {
+            result
+                .issues
+                .push(ImportRowIssue::new(source_row, "validUntil", problem));
         }
 
         let key = format!("{welder}/{code}");

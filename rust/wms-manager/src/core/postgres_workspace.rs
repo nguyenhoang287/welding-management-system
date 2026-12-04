@@ -1463,12 +1463,12 @@ where
 /// the backstop for a concurrent create that slipped between the check and
 /// the INSERT.
 fn duplicate_role_name_error(error: sqlx_core::error::Error, name: &str) -> Error {
-    if let sqlx_core::error::Error::Database(database) = &error {
-        if database.code().as_deref() == Some("23505") {
-            return Error::Message(format!(
-                "A role named '{name}' already exists (names ignore letter case)."
-            ));
-        }
+    if let sqlx_core::error::Error::Database(database) = &error
+        && database.code().as_deref() == Some("23505")
+    {
+        return Error::Message(format!(
+            "A role named '{name}' already exists (names ignore letter case)."
+        ));
     }
     Error::from(error)
 }
