@@ -59,7 +59,10 @@ foreach ($name in $packages) {
         # The launcher delegates URL conversion to this file; packaging only the
         # launcher would make the copied release fail at its first dot-source.
         & (Join-Path $PSScriptRoot 'tests\ConnectionString.Tests.ps1')
-        if ($LASTEXITCODE -ne 0) { throw 'Connection-string regression tests failed.' }
+        # A PowerShell script signals failure with `throw`/`$?`, not
+        # `$LASTEXITCODE` (which belongs to native commands and can be stale in
+        # a -SkipBuild package run).
+        if (-not $?) { throw 'Connection-string regression tests failed.' }
         New-Item -ItemType Directory -Path (Join-Path $destination 'migrations') | Out-Null
         Copy-Item (Join-Path $root 'db\migrations\*.sql') `
             -Destination (Join-Path $destination 'migrations')

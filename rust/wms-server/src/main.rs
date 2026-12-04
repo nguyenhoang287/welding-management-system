@@ -133,13 +133,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!("listening on http://{address}");
-    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(state));
-    // Axum stops accepting as soon as the signal resolves and waits for the
-    // requests already in flight. The timeout is the ceiling: a stuck handler
-    // must not keep the manager's stop button waiting forever.
-    match tokio::time::timeout(Duration::from_secs(10), server.into_future()).await {
-        Ok(result) => result?,
-        Err(_) => tracing::warn!("graceful shutdown exceeded 10 seconds; exiting"),
+    // The drain deadline starts when a shutdown is REQUESTED, not when the server
+    // boots. Wrapping the whole serve future in `timeout` made every healthy
+    // instance exit after ten seconds, which looked like a manager stop that
+    // nobody sent.
+    let drain_state = state.clone();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(state))
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        _ = async move {
+            while !drain_state.is_shutting_down() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } => tracing::warn!("graceful shutdown exceeded 10 seconds; exiting"),
     }
     // Closing the pool waits for every checked-out connection to return, so a
     // stop leaves PostgreSQL with clean session ends instead of reset sockets.

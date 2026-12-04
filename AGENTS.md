@@ -136,6 +136,8 @@ README và AGENTS.md khi thay đổi.
 
 ## Bẫy đã đóng (giữ làm guard)
 
+- Drain 10 giây chỉ bắt đầu SAU khi có shutdown signal; không bọc toàn bộ serve future trong
+  `timeout` (từng làm server healthy tự thoát sau 10 giây). Manager chờ 15 giây rồi mới force-kill.
 - Readiness có 3 nhãn `Ready` / `Ready with warning` / `Not ready`; `NotJudged` chỉ thuộc QC.
 - QC `coveragePercent` giữ `Decimal` scale 2 (`NUMERIC(6,2)`) → JSON `100.00` ổn định; không qua `f64`.
 - Route có 2 path id dùng `NumericIdPair`; audit snapshot dùng `before_doc`/`after_doc`, diff-only,
