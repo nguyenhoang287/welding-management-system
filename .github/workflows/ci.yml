@@ -71,9 +71,19 @@ jobs:
 
           # A fresh cluster every run keeps the ledger checksum tests honest:
           # no migration can be "already applied" from a previous run.
-          $data = Join-Path $env:RUNNER_TEMP 'pgdata-wms'
+          #
+          # Keep the data directory on the system drive, under the runner
+          # user's profile. initdb re-applies the directory ACL, and the D:
+          # temp volume has answered that with "could not change permissions";
+          # the profile belongs to the runner user, so the rewrite is allowed.
+          # The explicit grant makes the step independent of how the image
+          # pre-creates that profile directory.
+          $data = Join-Path $env:USERPROFILE 'pgdata-wms'
           if (Test-Path $data) { Remove-Item -Recurse -Force $data }
           New-Item -ItemType Directory -Path $data | Out-Null
+          $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          & icacls.exe $data /grant "${me}:(OI)(CI)F" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "granting $me control of $data failed" }
           $pwfile = Join-Path $env:RUNNER_TEMP 'pg-wms-pw.txt'
           Set-Content -Path $pwfile -Value 'wms'
           & (Join-Path $pgBin 'initdb.exe') -D $data -U wms -A scram-sha-256 --pwfile=$pwfile --encoding=UTF8 --locale=C
