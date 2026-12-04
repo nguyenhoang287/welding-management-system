@@ -49,6 +49,7 @@ dist/
 
 ## Agent metadata and local machine data — never part of the product
 /.zcode/
+/.agents/
 /pgdata*/
 /sample-*.xlsx
 
