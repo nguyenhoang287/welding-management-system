@@ -1,112 +1,200 @@
-# WMS — Welding Management System (Rust-only)
+# WMS — Welding Management System
 
-Hệ thống quản lý dự án hàn cho kỹ sư/QC: thợ hàn, chứng chỉ, dự án, WPS, NDT, vật liệu,
-ITP sign-off, HSE và milestone thương mại. **Desktop-first**: client Dioxus, server Axum
-và server manager đều viết bằng Rust, dùng PostgreSQL.
+**English** · [Tiếng Việt](README.vi.md)
 
-Từ 01/12/2026 repo chỉ còn Rust. Toàn bộ mã C#/.NET (source, test, archive, rollback
-binary và script build liên quan) đã được xoá sau P5 cutover. Chi tiết: `docs/dotnet-removed.md`.
+Welding project control for welding engineers and QC teams: welders and their
+qualifications, WPS, weld maps, the joint pipeline, NDT, materials, ITP
+sign-off, HSE and commercial milestones. Desktop-first, Rust end to end,
+PostgreSQL underneath.
+
+WMS covers the work between the welding procedure and the signed dossier: who
+may weld, on which joint, under which document, and who signed it off. State
+changes are kept as evidence — append-only where it matters — rather than
+overwritten in place.
 
 | | |
 |---|---|
-| **Server** | Rust/Axum, API `http://127.0.0.1:5233`, catalogue `GET /openapi/v1.json`, PostgreSQL `5433`, 59 bảng (58 nghiệp vụ + `schema_migration`) qua migration 0025 |
-| **Client** | Rust + Dioxus Desktop (`rust/wms-desktop`) |
-| **Manager** | Rust (`rust/wms-manager`), backend SQLite (`admin.db`) hoặc PostgreSQL admin store |
-| **Rules** | `rust/wms-core` — luật thuần, không IO/framework; server và manager dùng chung |
-| **Conflicts** | Optimistic concurrency trên cột `version`; bảng event append-only không conflict |
-| **Status** | P5 cutover xong 01/12/2026; Rust là production write owner khi `WMS_ENABLE_WRITES=true`. Gate gần nhất (04/12/2026): **644 PASS / 0 fail**, fmt/check/clippy PASS. CI Rust-only, tự initdb PostgreSQL 17 và fail nếu probe DB bị skip. |
+| **Server** | Rust · Axum · SQLx · PostgreSQL 17, `127.0.0.1:5233` |
+| **Desktop** | Rust · Dioxus Desktop, local cache and write outbox |
+| **Manager** | Rust · admin panel, SQLite (`admin.db`) or PostgreSQL `admin_*` store |
+| **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
+| **Schema** | migrations `0001`–`0025`, 59 tables (58 business + ledger) |
+| **Quality** | **644 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
 
-## Layout
+## What it covers
 
+| Area | Capability |
+|---|---|
+| Welders | Roster, employment history, availability and training records |
+| Qualifications | Certificates with issuer, validity and status; eligibility is judged from the data (`Eligible` / `NotJudged`), never assumed |
+| Projects | Membership, the `production.*` permission catalogue, org-scoped access |
+| WPS | WPS documents, revisions and files |
+| Weld maps | Drawing and joint register (`weld_map_drawing_no` + `joint_no`), stage import |
+| Joint pipeline | Seven append-only stages: Cutting → Dimension (before) → Fit-up → Welding → Visual → NDT → Dimension (after) |
+| Two-party flow | Construction submits (`production.submit`), QC judges (`production.judge`); an accept moves the joint forward, a reject returns it to a named rework target |
+| QC Data Control | 19 endpoints of append-only evidence keyed by project, drawing number and joint number; holds, repairs, inspections and maker-checker approval |
+| NDT | Requests and results tied to the joint |
+| Materials & drawings | Heat-number material register, allocations and issues, drawing revisions |
+| ITP | ITP documents, lines and sign-offs |
+| HSE | HSE events, permits, toolbox talks |
+| Commercial | Milestones, punch items, suppliers |
+| Reports | Three Vietnamese report layouts with the seven stage columns; XLSX import and export |
+| Dashboard | Per-project read model derived on every request |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    D["wms-desktop<br/>Dioxus · SQLite cache · outbox"]
+    M["wms-manager<br/>admin panel"]
+    S["wms-server<br/>Axum · auth · idempotency · audit"]
+    P[("PostgreSQL 17")]
+    F["wms-file<br/>XLSX · PDF · DOCX"]
+    C["wms-core<br/>pure rules"]
+
+    D -- "HTTPS + Idempotency-Key" --> S
+    M -- "admin_* store" --> P
+    S --> P
+    S --> F
+    S -. shared rules .- C
 ```
-rust/                 11-crate workspace
-  wms-contract/       JSON DTO/enums dùng chung
-  wms-core/           luật thuần (không IO/framework)
-  wms-api/            HTTP client + typed errors
-  wms-sync/           cache keys, outbox, change feed, resource keys
-  wms-storage/        SQLite cache/outbox + local token store
-  wms-ui/             design token + component Dioxus dùng chung (desktop + manager)
-  wms-file/           codec XLSX/PDF/DOCX
-  wms-desktop/        client Dioxus Desktop; grid.rs là engine bảng tính dùng chung Data Control/QC
-  wms-server/         API Axum/SQLx: write modules sau flag, idempotency, audit, change feed
-  wms-manager/        quản lý server/admin (SQLite hoặc PostgreSQL admin_* store); pages/ chứa các màn hình
-  wms-smoke/          parity/write/QC/idempotency gate qua HTTP thật
-db/
-  migrations/         migration server, ledger `schema_migration`, tới 0025 (59 bảng, gồm ledger)
-  migrations-admin/   ledger riêng `admin_schema_migration` (admin_* + manager backup_history)
-docs/                 API contract, kế hoạch, ma trận cutover, bằng chứng P5
-scripts/              tiện ích verify/seed (Python/PowerShell), không build .NET
-```
 
-## Build and test
+### Workspace
 
-Giới hạn RAM 4–6 GB: `-j 2` / `CARGO_BUILD_JOBS=2`; dùng `CARGO_TARGET_DIR` ngoài repo và xoá sau gate.
+Eleven crates, one direction of dependency: the rules crate knows nothing about
+HTTP or SQL, and both the server and the manager read the same logic.
+
+| Crate | Responsibility |
+|---|---|
+| `wms-contract` | Shared DTOs and enums |
+| `wms-core` | Pure business rules and file parsers |
+| `wms-api` | Typed HTTP client and errors |
+| `wms-sync` | Cache keys, resource keys, change feed, outbox |
+| `wms-storage` | SQLite cache/outbox and local token store |
+| `wms-ui` | Design tokens and shared Dioxus components |
+| `wms-file` | XLSX / PDF / DOCX codecs |
+| `wms-desktop` | Dioxus desktop client; `grid.rs` is the shared grid engine |
+| `wms-server` | Axum API: auth, idempotency, audit, change feed, write gates |
+| `wms-manager` | Admin panel and server management |
+| `wms-smoke` | HTTP gates: parity, writes, QC, idempotency |
+
+### Guarantees
+
+- **Writes are gated.** `WMS_ENABLE_WRITES=true` opens the door and
+  `WMS_WRITE_MODULES` picks the rooms; a disabled module's routes are absent
+  from the router, not merely refused at runtime.
+- **Every write is idempotent.** Each verb takes an `Idempotency-Key`; a replay
+  returns the bytes that were stored, and reusing a key with a different
+  payload is a `409`.
+- **The org fence comes first.** A different org, a missing row or a deleted
+  row is a `404`; the same org without membership or permission is a `403`.
+- **Conflicts are explicit.** Mutable rows carry a `version` column for
+  optimistic concurrency; append-only event tables do not conflict.
+- **Audit is a record, not a log line.** Before/after documents are stored as
+  a diff, with passwords removed.
+
+## Quick start
+
+Requirements: Windows 10/11, Rust 1.100.0 (installed by `rustup` from
+`rust-toolchain.toml`), PostgreSQL 17 binaries, Python 3 and PowerShell.
 
 ```powershell
-$env:CARGO_TARGET_DIR="C:/Users/NguyenHoang287/AppData/Local/Temp/opencode/wms-cargo-target"
-$env:CARGO_BUILD_JOBS="2"
-$env:WMS_TEST_CONNECTION="Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms"
+git clone https://github.com/nguyenhoang287/welding-management-system.git
+cd welding-management-system
+
+.\wms.ps1 doctor      # PostgreSQL, cargo and python are present
+.\wms.ps1 db init     # create the local PostgreSQL 17 cluster (once)
+.\wms.ps1 up          # build and start the server and the desktop app
+.\wms.ps1 seed        # sample project to click through
+.\wms.ps1 test        # fmt, check, test, clippy
+```
+
+`wms.ps1` never deletes a database or a data directory.
+
+### The first account
+
+A fresh database has no `app_user`, and every account route needs an Admin who
+is already signed in. Create that account once:
+
+```powershell
+# The password comes from the environment, never from argv.
+$env:WMS_BOOTSTRAP_PASSWORD = "<password>"
+dist\rust\server\wms-server.exe --bootstrap-admin admin
+Remove-Item Env:\WMS_BOOTSTRAP_PASSWORD
+```
+
+The command refuses to run when `org` or `app_user` already has rows, so it
+cannot overwrite a live install. The manager panel keeps a separate account
+table (`admin_user`), created with `wms-manager setup --username admin`.
+
+## Run the pieces by hand
+
+```powershell
+# API with writes enabled
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 `
+  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms" -EnableWrites
+
+# Desktop client
+cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
+```
+
+## Configuration
+
+| Variable | Purpose |
+|---|---|
+| `WMS_DATABASE_URL` | PostgreSQL connection string; required outside Development |
+| `WMS_BIND` | Listen address, default `127.0.0.1:5233` |
+| `WMS_MIGRATIONS_DIR` | Migration folder, default `db/migrations` |
+| `WMS_ENABLE_WRITES` | Master write switch; only `true`, `1` or `yes` enable it |
+| `WMS_WRITE_MODULES` | CSV of `materials`, `production`, `registers`, `workforce`, `projects`, `accounts`, `tasks`, `notifications`, `attachments`, `qc`; empty means all |
+| `WMS_ENABLE_EXPORT_LOGGING` | Record exports in `export_log` |
+| `WMS_SHUTDOWN_FILE` | File the manager writes to request a graceful drain |
+| `WMS_DB_STATEMENT_TIMEOUT_MS` | Statement timeout, default `60000`; `0` disables it |
+
+Statements are also guarded by a lock timeout (5 s) and an idle-in-transaction
+timeout (60 s). Responses carry `X-Request-Id`; `/healthz` and `/readyz` stay
+out of the access log.
+
+## Quality gates
+
+```powershell
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo deny --manifest-path rust/Cargo.toml --config deny.toml check
 cargo test --manifest-path rust/Cargo.toml --workspace -j 2
-powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/verify-rust.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-release.ps1 -Configuration Release
+python scripts/check-baseline.py
 ```
 
-`verify-rust.ps1` chạy gate Rust + smoke, đóng gói chỉ `dist/rust/`. `rust-toolchain.toml` pin
-Rust 1.100.0 cho cả máy dev và CI; `scripts/check-baseline.py` chặn docs lệch migration/bảng/test.
-CI có thêm job `dependency-policy` chạy `cargo-deny` (advisory/license/source). Mọi script launch
-server/desktop/test đều ẩn cửa sổ. Smoke có xác thực cần `WMS_PASSWORD` qua env; không lưu
-mật khẩu trong source/package. Không cần .NET SDK.
-## Bắt đầu từ đầu (một entry point)
+On a 4–6 GB machine keep `-j 2` / `CARGO_BUILD_JOBS=2` and point
+`CARGO_TARGET_DIR` outside the repository, then delete it after the gate.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 doctor   # kiểm tra: PG, cargo, python
-powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 db init  # tạo cluster PostgreSQL 17 lần đầu
-powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 up       # build + chạy server + desktop
-powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 seed    # dự án mẫu để bấm thử
-powershell -NoProfile -ExecutionPolicy Bypass -File wms.ps1 test    # gate: fmt, check, test, clippy
-```
+CI is Rust-only: it starts a real PostgreSQL 17, runs the workspace tests with
+`--nocapture`, fails when a database probe skips, checks that every mounted
+route answers, and packages `dist/rust/` as a Windows artifact. A separate job
+runs `cargo-deny` for advisories, licences and sources.
 
-`wms.ps1` gom các bước setup vốn nằm rải rác ở README, `AGENTS.md`, `rust/scripts/*.ps1`
-và CI. Nó không bao giờ xoá database hay thư mục dữ liệu.
+## Documentation
 
-**Tài khoản app đầu tiên:** một database trống không có `app_user`, mà mọi route tạo
-tài khoản đều cần một Admin đã đăng nhập. Vậy nên tạo bằng tay, một lần:
-
-```powershell
-# Mật khẩu qua biến môi trường, KHÔNG nằm trên argv (đọc được từ process list).
-$env:WMS_BOOTSTRAP_PASSWORD = "<mat-khau>"; # xoá biến sau khi dùng
-dist\rust\server\wms-server.exe --bootstrap-admin admin
-```
-
-Lệnh này từ chối chạy khi `org` hoặc `app_user` đã có dòng, nên nó không bao giờ
-ghi đè tài khoản đang chạy. Tài khoản quản trị của panel (`admin_user`) là của
-`wms-manager`, tạo riêng bằng `wms-manager setup --username admin`.
-
-## Chạy server
-## Chạy server
-
-## Chạy server
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms" -EnableWrites
-```
-
-`WMS_ENABLE_WRITES` bật ghi; `WMS_WRITE_MODULES` chọn module (để trống = tất cả).
-`WMS_MIGRATIONS_DIR` mặc định `db/migrations`. Cổng 5232/.NET không còn tồn tại.
-
-## Tài liệu
-
-| Cần tìm | Ở đâu |
+| Topic | File |
 |---|---|
-| API contract (bảng tổng hợp endpoint) | `docs/api-contract.md` |
-| Phân quyền / panel | `docs/admin-panel.md` |
-| Sync/outbox/change feed | `docs/desktop-sync-plan.md` |
-| Ma trận cutover | `docs/rust-cutover-matrix.md` |
-| Bằng chứng P5 | `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
-| Lịch sử xoá C# | `docs/dotnet-removed.md` |
+| API contract and endpoint table | `docs/api-contract.md` |
+| Roles, permissions and the admin panel | `docs/admin-panel.md` |
+| Desktop sync, cache and change feed | `docs/desktop-sync-plan.md` |
+| Cutover matrix and P5 evidence | `docs/rust-cutover-matrix.md`, `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
+| The removed .NET history | `docs/dotnet-removed.md` |
 
-Các file `docs/*plan*.md` cũ mô tả giai đoạn migration; chỉ đọc để hiểu lịch sử.
+Files named `docs/*plan*.md` describe earlier migration phases; read them as
+history.
+
+## Status
+
+The repository became Rust-only on 1 December 2026, after the P5 cutover. The
+C#/.NET source, tests, archive and build scripts are gone; local git history
+holds the final .NET tree. Rust is the production write owner behind
+`WMS_ENABLE_WRITES`.
+
+## License
+
+No licence has been granted yet. The repository is private; add a `LICENSE`
+file before distributing or open-sourcing it.
