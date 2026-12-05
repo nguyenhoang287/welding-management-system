@@ -49,6 +49,10 @@ fn read_routes(api: Router<AppState>) -> Router<AppState> {
             "/api/v1/projects/{code}/data-control",
             get(get_data_control),
         )
+        .route(
+            "/api/v1/projects/{code}/data-control:export",
+            get(export_data_control),
+        )
         .route("/api/v1/projects/{code}/qc-grid/{kind}", get(get_qc_grid))
         .route(
             "/api/v1/projects/{code}/ndt-requests",
@@ -179,6 +183,14 @@ fn read_routes(api: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/v1/projects/{code}/qc/jobs/{tail}",
             get(crate::qc::get_qc_job_or_report),
+        )
+        .route(
+            "/api/v1/projects/{code}/qc/amendments/list",
+            get(crate::qc::list_qc_amendments),
+        )
+        .route(
+            "/api/v1/projects/{code}/qc/orphan-joints",
+            get(crate::qc::list_qc_orphan_joints),
         )
         .route(
             "/api/v1/projects/{code}/qc/inspections:export",
@@ -375,6 +387,14 @@ fn write_routes(
                     patch(update_data_control),
                 )
                 .route(
+                    "/api/v1/projects/{code}/data-control:import",
+                    post(import_data_control_file),
+                )
+                .route(
+                    "/api/v1/projects/{code}/data-control/rows:batch",
+                    patch(update_data_control_batch),
+                )
+                .route(
                     "/api/v1/projects/{code}/ndt-requests",
                     post(create_ndt_request),
                 )
@@ -428,6 +448,14 @@ fn write_routes(
                 .route(
                     "/api/v1/projects/{code}/qc/jobs/{tail}",
                     post(crate::qc::approve_qc_job),
+                )
+                .route(
+                    "/api/v1/projects/{code}/qc/amendments",
+                    post(crate::qc::propose_qc_amendment),
+                )
+                .route(
+                    "/api/v1/projects/{code}/qc/amendments/{tail}",
+                    post(crate::qc::apply_qc_amendment),
                 );
         } // end qc
     }
@@ -451,6 +479,19 @@ fn finish_routes(api: Router<AppState>, state: AppState) -> Router {
     // middleware and fallbacks stay outside it.
     Router::new()
         .merge(api)
+        // Any write can change the QC read model; drop every cached project
+        // after the response so the next page rebuilds from committed facts.
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let method = request.method().clone();
+                let write = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
+                let response = next.run(request).await;
+                if write {
+                    crate::qc_data::invalidate_all();
+                }
+                response
+            },
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,

@@ -81,7 +81,9 @@ pub(crate) async fn find_row(pool: &PgPool, id: i64, org_id: i64) -> ApiResult<O
 }
 
 pub(crate) fn to_dto(row: &TaskRow) -> TaskDto {
-    let today = chrono::Local::now().date_naive();
+    // Tasks are company-wide (no project_id); UTC keeps the bucket stable
+    // across server timezones until an org timezone exists.
+    let today = chrono::Utc::now().date_naive();
     let due_bucket = TaskDueRules::bucket(row.due_date, today);
     TaskDto {
         id: row.id,

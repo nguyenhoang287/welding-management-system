@@ -32,6 +32,10 @@ ignore = [
     # date type. Replacing it is a separate migration; track the advisory rather
     # than hide it.
     { id = "RUSTSEC-2026-0543", reason = "chrono is a hard sqlx/domain dependency; replacement tracked separately" },
+    # chrono-tz is unmaintained (no known vulnerability). It is the only
+    # maintained-enough crate that parses arbitrary IANA names offline; the
+    # replacement migration is tracked in the mapping plan, not hidden.
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained only, no vulnerability; IANA parsing needed" },
 ]
 
 [bans]

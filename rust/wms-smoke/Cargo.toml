@@ -13,6 +13,7 @@ wms-contract.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+rust_decimal.workspace = true
 uuid.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 wms-storage.workspace = true
@@ -53,3 +54,7 @@ path = "src/cross_auth.rs"
 [[bin]]
 name = "wms-qc-import-smoke"
 path = "src/qc_import.rs"
+
+[[bin]]
+name = "wms-data-control-import-smoke"
+path = "src/data_control_import.rs"

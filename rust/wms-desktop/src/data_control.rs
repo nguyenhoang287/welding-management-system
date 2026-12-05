@@ -71,15 +71,6 @@ fn editable(key: &str) -> bool {
             | "pieceDescription1"
             | "pieceNo2"
             | "pieceDescription2"
-            | "fitUpRequestNo"
-            | "fitUpRequestDate"
-            | "fitUpRemark"
-            | "visualRequestNo"
-            | "visualRequestDate"
-            | "visualRemark"
-            | "ndtRequestNo"
-            | "ndtRequestDate"
-            | "ndtRemark"
             | "traceabilityReportNo"
             | "summaryReportNo"
             | "summaryReportDate"
@@ -1171,7 +1162,9 @@ mod tests {
     fn only_source_metadata_is_editable() {
         assert!(editable("weldPosition"));
         assert!(editable("summaryReportNo"));
-        assert!(editable("fitUpRequestNo"));
+        assert!(!editable("fitUpRequestNo"));
+        assert!(!editable("visualRequestDate"));
+        assert!(!editable("ndtRequestNo"));
         assert!(!editable("utResult"));
         assert!(!editable("status"));
         assert!(!editable("defectType"));
@@ -1338,7 +1331,6 @@ mod tests {
             joint_no: "J-1".into(),
             version: 2,
             values: BTreeMap::from([("weldPosition".to_string(), Some("5G".to_string()))]),
-            reason: None,
         };
         let write = PendingDataControlWrite::new("P-1".into(), patch).expect("serialise");
         let entry = write.to_entry();

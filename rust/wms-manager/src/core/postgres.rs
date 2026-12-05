@@ -667,12 +667,15 @@ impl PgAdminStore {
                 "items",
                 "SELECT count(*) FROM item WHERE deleted_at IS NULL",
             ),
-            ("welds", "SELECT count(*) FROM weld_event"),
+            (
+                "welds",
+                "SELECT count(*) FROM joint_stage_event WHERE stage = 'Welding' AND status = 'Passed'",
+            ),
             (
                 "drawings",
                 "SELECT count(*) FROM drawing WHERE deleted_at IS NULL",
             ),
-            ("ndt", "SELECT count(*) FROM ndt_result"),
+            ("ndt", "SELECT count(*) FROM qc_inspection_result"),
             (
                 "open_punch",
                 "SELECT count(*) FROM punch_item WHERE deleted_at IS NULL AND status NOT IN ('Closed','Void')",
@@ -703,7 +706,7 @@ impl PgAdminStore {
             }
             let series: [(&str, &str); 3] = [
                 ("audit", "SELECT (created_at AT TIME ZONE 'UTC')::date::text AS day, count(*)::bigint AS n FROM audit_log GROUP BY 1"),
-                ("weld", "SELECT welded_date::text AS day, count(*)::bigint AS n FROM weld_event GROUP BY 1"),
+                ("weld", "SELECT event_date::text AS day, count(*)::bigint AS n FROM joint_stage_event WHERE stage = 'Welding' AND status = 'Passed' GROUP BY 1"),
                 ("sign_in", "SELECT (issued_at AT TIME ZONE 'UTC')::date::text AS day, count(*)::bigint AS n FROM auth_session GROUP BY 1"),
             ];
             for (field, sql) in series {
@@ -734,7 +737,7 @@ impl PgAdminStore {
             }
             let rows = sqlx_core::query::query(
                 "SELECT p.code::text AS code, p.name, count(w.id)::bigint AS welds
-                 FROM project p LEFT JOIN weld_event w ON w.project_id = p.id
+                 FROM project p LEFT JOIN joint_stage_event w ON w.project_id = p.id AND w.stage = 'Welding' AND w.status = 'Passed'
                  WHERE p.deleted_at IS NULL GROUP BY p.id ORDER BY 3 DESC, p.code LIMIT $1",
             )
             .bind(limit as i64)

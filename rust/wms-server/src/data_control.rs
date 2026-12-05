@@ -14,7 +14,10 @@ use wms_contract::ConflictBody;
 use wms_contract::JointStage;
 use wms_contract::columns::DATA_CONTROL_COLUMNS;
 use wms_contract::data_control::{DataControlPatch, DataControlRowDto};
-use wms_core::quality::{DataControlStatus, EditStamp, error_summary, last_edit, ndt_technician};
+use wms_core::quality::{
+    CompletionInput, EditStamp, MethodVerdict, completion_and_issues, error_summary, last_edit,
+    ndt_technician, required_methods as core_required_methods,
+};
 
 use crate::auth::CurrentUser;
 use crate::db::{PgPool, Row};
@@ -35,6 +38,10 @@ pub struct DataControlQuery {
     pub page: Option<i32>,
     #[serde(rename = "pageSize", default)]
     pub page_size: Option<i32>,
+    #[serde(default)]
+    pub template: Option<bool>,
+    #[serde(rename = "dryRun", default)]
+    pub dry_run: Option<bool>,
 }
 
 impl DataControlQuery {
@@ -124,7 +131,7 @@ async fn collect(
         }) {
             continue;
         }
-        let row = row(joint);
+        let row = row(joint, project.timezone);
         if status_filter.as_ref().is_some_and(|value| {
             row.values
                 .get("status")
@@ -138,7 +145,7 @@ async fn collect(
 }
 
 /// Build one row. Every catalogue key is present; a blank fact is "".
-pub fn row(facts: &JointFacts) -> DataControlRowDto {
+pub fn row(facts: &JointFacts, tz: chrono_tz::Tz) -> DataControlRowDto {
     let mut values: BTreeMap<String, String> = DATA_CONTROL_COLUMNS
         .iter()
         .map(|column| (column.key.to_string(), String::new()))
@@ -146,9 +153,48 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
 
     let fit_up = latest(facts, "FitUp");
     let visual = latest(facts, "VT");
-    let required = required_methods(facts);
-    let status = completion(facts, &required);
-    let issues = data_issues(facts, &required, fit_up, visual);
+    let required = core_required_methods(&facts.requirements);
+    let verdict = |inspection: Option<&crate::qc_data::Inspection>| {
+        inspection.map(|item| MethodVerdict {
+            method: item.method.clone(),
+            accepted: item.result.as_deref() == Some("Accept"),
+            pending: item
+                .result
+                .as_deref()
+                .is_none_or(|value| value == "Pending"),
+            has_report: item
+                .report_no
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()),
+            date: item.inspection_date,
+        })
+    };
+    let verdicts: Vec<MethodVerdict> = ["UT", "PAUT", "RT", "MT", "PT", "MTAG", "PWHT", "LAM"]
+        .iter()
+        .filter_map(|method| verdict(latest(facts, method)))
+        .collect();
+    let input = CompletionInput {
+        required: required.clone(),
+        verdicts,
+        fit_up: verdict(fit_up),
+        visual: verdict(visual),
+        open_holds: facts.open_holds,
+        missing_wps: facts
+            .wps_no
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty()),
+        wps_unlinked: facts.wps_needs_review,
+        missing_position: facts
+            .weld_position
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty()),
+        missing_location: facts
+            .weld_location
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty()),
+        open_repair: facts.open_repair,
+    };
+    let (status, issues) = completion_and_issues(&input);
     let (error_info, error_status) = error_summary(&issues);
     let stamps = edit_stamps(facts);
     let modified = last_edit(&stamps);
@@ -207,7 +253,9 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
     set_opt(&mut values, "mtPercent", facts.mt_percent.clone());
     set_opt(&mut values, "ptPercent", facts.pt_percent.clone());
     set_opt(&mut values, "pwhtPercent", facts.pwht_percent.clone());
-    // NDTByLength is not a stored fact yet; leave the cell blank.
+    set_opt(&mut values, "ndtByLength", facts.length_ndt.clone());
+    // NDTByLength is the recorded NDT length; Lamination request/result cells
+    // stay blank until that module exists (documented in the plan).
 
     // Geometry & material.
     set_opt(&mut values, "size", facts.size.clone());
@@ -232,7 +280,7 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
         set_opt(&mut values, "defectLengthSize", decimal_text(defect.size));
         set_opt(&mut values, "defectLength", decimal_text(defect.length));
         set(&mut values, "defectType", &defect.defect_type);
-        set_opt(&mut values, "defectTypeLength", None);
+        set_opt(&mut values, "defectTypeLength", decimal_text(defect.length));
         set(&mut values, "defectLocation", &defect.location);
     }
 
@@ -284,20 +332,20 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
         irn.and_then(|document| document.report_date)
             .map(date_value),
     );
-    set(&mut values, "qcTime", &time_text(qc_at));
+    set(&mut values, "qcTime", &time_text(qc_at, tz));
     set(
         &mut values,
         "qcDate",
-        &date_text(qc_at.map(|at| at.with_timezone(&chrono::Local).date_naive())),
+        &date_text(qc_at.map(|at| at.with_timezone(&tz).date_naive())),
     );
 
     // Requirement flags.
-    set(&mut values, "lamFlag", flag(facts.utlam_percent.as_ref()));
-    set(&mut values, "utFlag", flag(facts.ut_percent.as_ref()));
-    set(&mut values, "pautFlag", flag(facts.paut_percent.as_ref()));
-    set(&mut values, "rtFlag", flag(facts.rt_percent.as_ref()));
-    set(&mut values, "mtFlag", flag(facts.mt_percent.as_ref()));
-    set(&mut values, "ptFlag", flag(facts.pt_percent.as_ref()));
+    set(&mut values, "lamFlag", flag(requirement(facts, "LAM")));
+    set(&mut values, "utFlag", flag(requirement(facts, "UT")));
+    set(&mut values, "pautFlag", flag(requirement(facts, "PAUT")));
+    set(&mut values, "rtFlag", flag(requirement(facts, "RT")));
+    set(&mut values, "mtFlag", flag(requirement(facts, "MT")));
+    set(&mut values, "ptFlag", flag(requirement(facts, "PT")));
     set(
         &mut values,
         "mtagFlag",
@@ -345,7 +393,7 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
         "utEntryDate",
         latest(facts, "UT")
             .and_then(|inspection| inspection.result_created_at)
-            .map(|at| date_value(at.with_timezone(&chrono::Local).date_naive())),
+            .map(|at| date_value(at.with_timezone(&tz).date_naive())),
     );
     fill_method(&mut values, facts, "PAUT", "paut");
     fill_method(&mut values, facts, "RT", "rt");
@@ -402,7 +450,7 @@ pub fn row(facts: &JointFacts) -> DataControlRowDto {
     set_opt(
         &mut values,
         "modifiedDate",
-        modified.map(|stamp| datetime_value(stamp.at)),
+        modified.map(|stamp| datetime_value(stamp.at, tz)),
     );
     set_opt(
         &mut values,
@@ -437,16 +485,17 @@ fn date_text(value: Option<NaiveDate>) -> String {
     value.map(date_value).unwrap_or_default()
 }
 
-fn datetime_value(value: DateTime<Utc>) -> String {
+fn datetime_value(value: DateTime<Utc>, tz: chrono_tz::Tz) -> String {
+    // The project's timezone decides the displayed wall clock; storage is UTC.
     value
-        .with_timezone(&chrono::Local)
+        .with_timezone(&tz)
         .format("%d/%m/%Y %H:%M")
         .to_string()
 }
 
-fn time_text(value: Option<DateTime<Utc>>) -> String {
+fn time_text(value: Option<DateTime<Utc>>, tz: chrono_tz::Tz) -> String {
     value
-        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .map(|at| at.with_timezone(&tz).format("%H:%M").to_string())
         .unwrap_or_default()
 }
 
@@ -465,57 +514,37 @@ fn result_code(value: Option<&str>) -> String {
     }
 }
 
-fn required(value: Option<&String>) -> bool {
-    value
-        .and_then(|text| text.trim().trim_end_matches('%').parse::<f64>().ok())
-        .is_some_and(|percent| percent > 0.0)
+/// A method is required only when its normalised numeric requirement is > 0.
+fn requirement<'a>(
+    facts: &'a crate::qc_data::JointFacts,
+    method: &str,
+) -> Option<&'a wms_core::quality::NdtRequirement> {
+    facts.requirements.iter().find(|item| item.method == method)
 }
 
-fn flag(value: Option<&String>) -> &'static str {
-    if required(value) { "x" } else { "" }
+fn flag(requirement: Option<&wms_core::quality::NdtRequirement>) -> &'static str {
+    if requirement.is_some_and(|item| {
+        !item.needs_review
+            && item
+                .percent
+                .is_some_and(|percent| percent > rust_decimal::Decimal::ZERO)
+    }) {
+        "x"
+    } else {
+        ""
+    }
 }
 
-fn latest<'a>(facts: &'a JointFacts, method: &str) -> Option<&'a Inspection> {
+fn latest<'a>(
+    facts: &'a crate::qc_data::JointFacts,
+    method: &str,
+) -> Option<&'a crate::qc_data::Inspection> {
     facts
         .inspections
         .iter()
         .filter(|inspection| inspection.method == method)
         .max_by_key(|inspection| inspection.id)
 }
-
-fn accepted(inspection: Option<&Inspection>) -> bool {
-    inspection.and_then(|inspection| inspection.result.as_deref()) == Some("Accept")
-}
-
-fn required_methods(facts: &JointFacts) -> Vec<&'static str> {
-    let mut methods = Vec::new();
-    if required(facts.utlam_percent.as_ref()) || required(facts.ut_percent.as_ref()) {
-        methods.push("UT");
-    }
-    if required(facts.mt_percent.as_ref()) {
-        methods.push("MT");
-    }
-    if required(facts.rt_percent.as_ref()) {
-        methods.push("RT");
-    }
-    if required(facts.pt_percent.as_ref()) {
-        methods.push("PT");
-    }
-    if required(facts.paut_percent.as_ref()) {
-        methods.push("PAUT");
-    }
-    methods
-}
-
-fn completion(facts: &JointFacts, required: &[&str]) -> DataControlStatus {
-    let complete = !required.is_empty()
-        && required
-            .iter()
-            .all(|method| accepted(latest(facts, method)))
-        && facts.open_holds == 0;
-    DataControlStatus::from_complete(complete)
-}
-
 fn report<'a>(facts: &'a JointFacts, kind: &str) -> Option<&'a ReportDoc> {
     facts
         .reports
@@ -651,9 +680,7 @@ fn fill_document(
     set_opt(
         values,
         &report_no,
-        inspection
-            .and_then(|inspection| inspection.report_no.clone())
-            .or_else(|| inspection.and_then(|inspection| inspection.request_no.clone())),
+        inspection.and_then(|inspection| inspection.report_no.clone()),
     );
     set_opt(
         values,
@@ -703,111 +730,11 @@ fn fill_method(
             .map(date_value),
     );
 }
-
-fn data_issues(
-    facts: &JointFacts,
-    required: &[&str],
-    fit_up: Option<&Inspection>,
-    visual: Option<&Inspection>,
-) -> Vec<String> {
-    let mut issues: Vec<String> = Vec::new();
-    let mut push = |message: String| {
-        if !issues.contains(&message) {
-            issues.push(message);
-        }
-    };
-
-    if facts
-        .wps_no
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-    {
-        push("Missing WPS".to_string());
-    }
-    if facts
-        .weld_position
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-    {
-        push("Missing weld position".to_string());
-    }
-    if facts
-        .weld_location
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-    {
-        push("Missing location".to_string());
-    }
-
-    match fit_up {
-        None => push("Missing Fit-up".to_string()),
-        Some(inspection) => match inspection.result.as_deref() {
-            Some("Accept") => {}
-            Some("Pending") | None => push("Fit-up pending".to_string()),
-            _ => push("Fit-up rejected".to_string()),
-        },
-    }
-    match visual {
-        None => push("Missing Visual".to_string()),
-        Some(inspection) => match inspection.result.as_deref() {
-            Some("Accept") => {}
-            Some("Pending") | None => push("Visual pending".to_string()),
-            _ => push("Visual rejected".to_string()),
-        },
-    }
-
-    let fit_up_date = fit_up.and_then(|inspection| inspection.inspection_date);
-    for method in required {
-        let inspection = latest(facts, method);
-        let Some(inspection) = inspection else {
-            push(format!("Missing {method}"));
-            continue;
-        };
-        match inspection.result.as_deref() {
-            Some("Accept") => {
-                if inspection
-                    .report_no
-                    .as_deref()
-                    .is_none_or(|value| value.trim().is_empty())
-                {
-                    push(format!("{method} missing report no"));
-                }
-            }
-            Some("Pending") | None => push(format!("{method} pending")),
-            _ => push(format!("{method} rejected")),
-        }
-        if let (Some(date), Some(fit_up_date)) = (inspection.inspection_date, fit_up_date)
-            && date < fit_up_date
-        {
-            push(format!("{method} date before Fit-up"));
-        }
-    }
-
-    if facts.open_holds > 0 {
-        push(format!("Open hold {}", facts.open_holds));
-    }
-    issues
-}
-
 // ---------------------------------------------------------------------------
 // Row patch
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FieldKind {
-    Text,
-    Date,
-}
-
-enum Bind {
-    Text(Option<String>),
-    Date(NaiveDate),
-}
-
-type QcChange = (&'static str, FieldKind, Option<String>, String);
-type QcChanges = BTreeMap<&'static str, Vec<QcChange>>;
-
-fn weld_column(key: &str) -> Option<&'static str> {
+pub(crate) fn weld_column(key: &str) -> Option<&'static str> {
     Some(match key {
         "facility" => "facility_code",
         "weldType" => "weld_type",
@@ -842,38 +769,38 @@ fn weld_column(key: &str) -> Option<&'static str> {
     })
 }
 
-fn qc_request_field(key: &str) -> Option<(&'static str, &'static str, FieldKind)> {
-    Some(match key {
-        "fitUpRequestNo" => ("FitUp", "request_no", FieldKind::Text),
-        "fitUpRequestDate" => ("FitUp", "request_date", FieldKind::Date),
-        "fitUpRemark" => ("FitUp", "notes", FieldKind::Text),
-        "visualRequestNo" => ("VT", "request_no", FieldKind::Text),
-        "visualRequestDate" => ("VT", "request_date", FieldKind::Date),
-        "visualRemark" => ("VT", "notes", FieldKind::Text),
-        _ => return None,
-    })
+/// Cells that used to be writable through this endpoint but are not any more.
+///
+/// <para>QC request headers are append-only evidence (the database trigger rejects
+/// any UPDATE), and an NDT request header is shared by every joint of that request —
+/// editing it from one grid row silently changed all the other rows. Both are now
+/// edited from their own screens, never from the per-joint grid.</para>
+fn frozen_field(key: &str) -> bool {
+    matches!(
+        key,
+        "fitUpRequestNo"
+            | "fitUpRequestDate"
+            | "fitUpRemark"
+            | "visualRequestNo"
+            | "visualRequestDate"
+            | "visualRemark"
+            | "ndtRequestNo"
+            | "ndtRequestDate"
+            | "ndtRemark"
+    )
 }
 
-fn ndt_request_field(key: &str) -> Option<(&'static str, FieldKind)> {
+fn report_field(key: &str) -> Option<(&'static str, &'static str)> {
     Some(match key {
-        "ndtRequestNo" => ("request_no", FieldKind::Text),
-        "ndtRequestDate" => ("request_date", FieldKind::Date),
-        "ndtRemark" => ("notes", FieldKind::Text),
-        _ => return None,
-    })
-}
-
-fn report_field(key: &str) -> Option<(&'static str, &'static str, FieldKind)> {
-    Some(match key {
-        "traceabilityReportNo" => ("Traceability", "report_no", FieldKind::Text),
-        "summaryReportNo" => ("Summary", "report_no", FieldKind::Text),
-        "summaryReportDate" => ("Summary", "report_date", FieldKind::Date),
-        "summaryRemark" => ("Summary", "notes", FieldKind::Text),
-        "irnReportNo" => ("IRN", "report_no", FieldKind::Text),
-        "irnReportDate" => ("IRN", "report_date", FieldKind::Date),
-        "hardnessReportNo" => ("Hardness", "report_no", FieldKind::Text),
-        "laminationReportNo" => ("Lamination", "report_no", FieldKind::Text),
-        "laminationReportDate" => ("Lamination", "report_date", FieldKind::Date),
+        "traceabilityReportNo" => ("Traceability", "report_no"),
+        "summaryReportNo" => ("Summary", "report_no"),
+        "summaryReportDate" => ("Summary", "report_date"),
+        "summaryRemark" => ("Summary", "notes"),
+        "irnReportNo" => ("IRN", "report_no"),
+        "irnReportDate" => ("IRN", "report_date"),
+        "hardnessReportNo" => ("Hardness", "report_no"),
+        "laminationReportNo" => ("Lamination", "report_no"),
+        "laminationReportDate" => ("Lamination", "report_date"),
         _ => return None,
     })
 }
@@ -932,7 +859,7 @@ fn evidence_field(key: &str) -> bool {
     )
 }
 
-fn parse_date(text: &str) -> Option<NaiveDate> {
+pub(crate) fn parse_date(text: &str) -> Option<NaiveDate> {
     let text = text.trim();
     NaiveDate::parse_from_str(text, "%d/%m/%Y")
         .ok()
@@ -941,10 +868,11 @@ fn parse_date(text: &str) -> Option<NaiveDate> {
 
 /// Apply a Data Control row patch.
 ///
-/// <para>Mutable registers (weld map, request headers, report documents) are
-/// updated in place with a version/audit trail. QC verdict/result cells are
-/// append-only and therefore REFUSED here: the grid opens the QC result dialog,
-/// which records a new attempt through the normal QC endpoint.</para>
+/// <para>Only weld-map metadata and report-document numbers/dates/remarks are
+/// updated in place, with a version/audit trail. QC request headers are frozen,
+/// NDT request headers are edited from the Request NDT screen, and QC
+/// verdict/result cells are append-only: the grid opens the QC dialog, which
+/// records evidence through the normal QC endpoint.</para>
 pub async fn update(
     pool: &PgPool,
     project: &ProjectRef,
@@ -952,35 +880,82 @@ pub async fn update(
     map: &PermissionMap,
     patch: &DataControlPatch,
 ) -> ApiResult<DataControlRowDto> {
+    let mut tx = pool.begin().await?;
+    apply(&mut tx, project, user, map, patch).await?;
+    tx.commit().await?;
+    // The handler reloads the read model for its response; drop the cache
+    // BEFORE that load, because the request middleware only invalidates after
+    // the response has been produced.
+    crate::qc_data::invalidate_all();
+
+    let facts = crate::qc_data::load(pool, project.id).await?;
+    let joint = facts
+        .get(&(patch.drawing_no.clone(), patch.joint_no.clone()))
+        .ok_or_else(|| ApiError::not_found("Joint disappeared after the update."))?;
+    Ok(row(joint, project.timezone))
+}
+
+/// Apply many row patches in ONE transaction and rebuild the read model ONCE.
+/// This is the path the desktop paste uses; a 200-row paste must not trigger
+/// 200 full-project loads.
+pub async fn update_batch(
+    pool: &PgPool,
+    project: &ProjectRef,
+    user: &CurrentUser,
+    map: &PermissionMap,
+    patches: &[DataControlPatch],
+) -> ApiResult<Vec<DataControlRowDto>> {
+    if patches.is_empty() {
+        return Err(ApiError::invalid("rows", "No rows to update."));
+    }
+    let mut tx = pool.begin().await?;
+    for patch in patches {
+        apply(&mut tx, project, user, map, patch).await?;
+    }
+    tx.commit().await?;
+    crate::qc_data::invalidate_all();
+
+    let facts = crate::qc_data::load(pool, project.id).await?;
+    patches
+        .iter()
+        .map(|patch| {
+            facts
+                .get(&(patch.drawing_no.clone(), patch.joint_no.clone()))
+                .map(|joint| row(joint, project.timezone))
+                .ok_or_else(|| ApiError::not_found("Joint disappeared after the update."))
+        })
+        .collect()
+}
+
+async fn apply(
+    tx: &mut crate::db::PgConnection,
+    project: &ProjectRef,
+    user: &CurrentUser,
+    map: &PermissionMap,
+    patch: &DataControlPatch,
+) -> ApiResult<()> {
     if patch.values.is_empty() {
         return Err(ApiError::invalid("values", "No changed cells."));
     }
-    let mut weld: BTreeMap<&'static str, Option<String>> = BTreeMap::new();
-    let mut qc: QcChanges = BTreeMap::new();
-    let mut ndt: Vec<(&'static str, FieldKind, Option<String>, String)> = Vec::new();
-    let mut reports: BTreeMap<&'static str, BTreeMap<&'static str, Option<String>>> =
-        BTreeMap::new();
+    let mut weld: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut reports: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
 
     for (key, value) in &patch.values {
         if let Some(column) = weld_column(key) {
-            weld.insert(column, value.clone());
+            weld.insert(column.to_string(), value.clone());
             continue;
         }
-        if let Some((method, column, kind)) = qc_request_field(key) {
-            qc.entry(method)
-                .or_default()
-                .push((column, kind, value.clone(), key.clone()));
-            continue;
+        if frozen_field(key) {
+            return Err(ApiError::invalid(
+                key,
+                "This cell is read-only. Edit it from the QC request or the NDT request screen.",
+            ));
         }
-        if let Some((column, kind)) = ndt_request_field(key) {
-            ndt.push((column, kind, value.clone(), key.clone()));
-            continue;
-        }
-        if let Some((kind, field, _)) = report_field(key) {
+        if let Some((kind, field)) = report_field(key) {
             reports
-                .entry(kind)
+                .entry(kind.to_string())
                 .or_default()
-                .insert(field, value.clone());
+                .insert(field.to_string(), value.clone());
             continue;
         }
         if evidence_field(key) {
@@ -996,7 +971,7 @@ pub async fn update(
     }
 
     let needs_weld = !weld.is_empty();
-    let needs_quality = !qc.is_empty() || !ndt.is_empty() || !reports.is_empty();
+    let needs_quality = !reports.is_empty();
     if !needs_weld && !needs_quality {
         return Err(ApiError::invalid("values", "No editable cells."));
     }
@@ -1016,7 +991,7 @@ pub async fn update(
     .bind(project.id)
     .bind(&patch.drawing_no)
     .bind(&patch.joint_no)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some(weld_row) = weld_row else {
         return Err(ApiError::not_found("Joint not found in the weld map."));
@@ -1033,23 +1008,24 @@ pub async fn update(
                 current_version,
                 changed_by: None,
                 changed_at: None,
-                changed_fields: weld.keys().map(|key| (*key).to_string()).collect(),
+                changed_fields: weld.keys().cloned().collect(),
                 current: None,
             },
         ));
     }
 
-    let mut tx = pool.begin().await?;
+    let before_doc: Option<serde_json::Value> = if needs_weld {
+        crate::db::query("SELECT to_jsonb(m) AS doc FROM weld_map_row m WHERE id = $1")
+            .bind(weld_map_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| row.get::<serde_json::Value, _>("doc"))
+    } else {
+        None
+    };
     if needs_weld {
-        let updated = update_weld_map(
-            &mut tx,
-            project.id,
-            weld_map_id,
-            current_version,
-            &weld,
-            user,
-        )
-        .await?;
+        let updated =
+            update_weld_map(tx, project.id, weld_map_id, current_version, &weld, user).await?;
         if !updated {
             return Err(ApiError::conflict(
                 "This row was changed by somebody else while you were editing it.",
@@ -1060,24 +1036,15 @@ pub async fn update(
                     current_version,
                     changed_by: None,
                     changed_at: None,
-                    changed_fields: weld.keys().map(|key| (*key).to_string()).collect(),
+                    changed_fields: weld.keys().cloned().collect(),
                     current: None,
                 },
             ));
         }
     }
-    update_qc_requests(&mut tx, project.id, &patch.drawing_no, &patch.joint_no, &qc).await?;
-    update_ndt_request(
-        &mut tx,
-        project.id,
-        &patch.drawing_no,
-        &patch.joint_no,
-        &ndt,
-    )
-    .await?;
     for (kind, fields) in &reports {
         upsert_report(
-            &mut tx,
+            tx,
             project.id,
             &patch.drawing_no,
             &patch.joint_no,
@@ -1094,37 +1061,33 @@ pub async fn update(
         "values": patch.values,
     });
     let entity_id = format!("{}/{}", patch.drawing_no, patch.joint_no);
+    // One operation id ties the before/after document to the replay-safe batch
+    // the desktop sent, so two audit rows from one paste can be grouped.
+    let operation_id = crate::materials::new_operation_id();
     crate::audit::record(
-        &mut tx,
+        tx,
         crate::audit::AuditRecord {
             org_id: user.org_id,
             project_id: Some(project.id),
-            operation_id: None,
+            operation_id: Some(&operation_id),
             entity: "data_control",
             entity_id: Some(&entity_id),
             action: "Update",
-            before: None,
+            before: before_doc.clone(),
             after: Some(after.clone()),
-            diff: after,
+            diff: serde_json::json!({ "before": before_doc, "after": after }),
             actor_id: Some(user.id),
         },
     )
     .await?;
-    tx.commit().await?;
-
-    let facts = crate::qc_data::load(pool, project.id).await?;
-    let joint = facts
-        .get(&(patch.drawing_no.clone(), patch.joint_no.clone()))
-        .ok_or_else(|| ApiError::not_found("Joint disappeared after the update."))?;
-    Ok(row(joint))
+    Ok(())
 }
-
 async fn update_weld_map(
     tx: &mut crate::db::PgConnection,
     project_id: i64,
     id: i64,
     version: i32,
-    fields: &BTreeMap<&'static str, Option<String>>,
+    fields: &BTreeMap<String, Option<String>>,
     user: &CurrentUser,
 ) -> ApiResult<bool> {
     let mut assignments = Vec::new();
@@ -1159,177 +1122,83 @@ async fn update_weld_map(
     Ok(updated.is_some())
 }
 
-async fn update_qc_requests(
-    tx: &mut crate::db::PgConnection,
-    project_id: i64,
-    drawing: &str,
-    joint: &str,
-    fields: &QcChanges,
-) -> ApiResult<()> {
-    for (method, changes) in fields {
-        let id: Option<i64> = crate::db::query(
-            "SELECT id FROM qc_inspection
-             WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
-               AND method = $4
-             ORDER BY id DESC LIMIT 1",
-        )
-        .bind(project_id)
-        .bind(drawing)
-        .bind(joint)
-        .bind(*method)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|row| row.get("id"));
-        let Some(id) = id else {
-            return Err(ApiError::invalid(
-                "values",
-                format!("No {method} inspection to edit on this joint."),
-            ));
-        };
-
-        let mut sql = String::from("UPDATE qc_inspection SET ");
-        let mut binds: Vec<Bind> = Vec::new();
-        for (column, kind, value, key) in changes {
-            if !binds.is_empty() {
-                sql.push_str(", ");
-            }
-            sql.push_str(&format!("{column} = ${}", binds.len() + 1));
-            match kind {
-                FieldKind::Text => binds.push(Bind::Text(value.clone())),
-                FieldKind::Date => {
-                    let text = value.as_deref().unwrap_or_default();
-                    let date = parse_date(text)
-                        .ok_or_else(|| ApiError::invalid(key, "Use a valid date (dd/MM/yyyy)."))?;
-                    binds.push(Bind::Date(date));
-                }
-            }
-        }
-        sql.push_str(&format!(" WHERE id = ${}", binds.len() + 1));
-        let mut query = crate::db::query(&sql);
-        for bind in binds {
-            query = match bind {
-                Bind::Text(value) => query.bind(value),
-                Bind::Date(value) => query.bind(value),
-            };
-        }
-        query.bind(id).execute(&mut *tx).await?;
-    }
-    Ok(())
-}
-
-async fn update_ndt_request(
-    tx: &mut crate::db::PgConnection,
-    project_id: i64,
-    drawing: &str,
-    joint: &str,
-    fields: &[(&'static str, FieldKind, Option<String>, String)],
-) -> ApiResult<()> {
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let id: Option<i64> = crate::db::query(
-        "SELECT q.id
-         FROM qc_ndt_request q
-         JOIN qc_inspection i ON i.ndt_request_id = q.id
-         WHERE i.project_id = $1 AND i.weld_map_drawing_no = $2::citext
-           AND i.joint_no = $3::citext
-         ORDER BY q.id DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(drawing)
-    .bind(joint)
-    .fetch_optional(&mut *tx)
-    .await?
-    .map(|row| row.get("id"));
-    let Some(id) = id else {
-        return Err(ApiError::invalid(
-            "values",
-            "No NDT request exists on this joint to edit.",
-        ));
-    };
-
-    let mut sql = String::from("UPDATE qc_ndt_request SET ");
-    let mut binds: Vec<Bind> = Vec::new();
-    for (column, kind, value, key) in fields {
-        if !binds.is_empty() {
-            sql.push_str(", ");
-        }
-        sql.push_str(&format!("{column} = ${}", binds.len() + 1));
-        match kind {
-            FieldKind::Text => {
-                if *column == "request_no"
-                    && value.as_deref().is_none_or(|text| text.trim().is_empty())
-                {
-                    return Err(ApiError::invalid(key, "Request number is required."));
-                }
-                binds.push(Bind::Text(value.clone()));
-            }
-            FieldKind::Date => {
-                let text = value.as_deref().unwrap_or_default();
-                let date = parse_date(text)
-                    .ok_or_else(|| ApiError::invalid(key, "Use a valid date (dd/MM/yyyy)."))?;
-                binds.push(Bind::Date(date));
-            }
-        }
-    }
-    sql.push_str(&format!(" WHERE id = ${}", binds.len() + 1));
-    let mut query = crate::db::query(&sql);
-    for bind in binds {
-        query = match bind {
-            Bind::Text(value) => query.bind(value),
-            Bind::Date(value) => query.bind(value),
-        };
-    }
-    query.bind(id).execute(&mut *tx).await?;
-    Ok(())
-}
-
-async fn upsert_report(
+pub(crate) async fn upsert_report(
     tx: &mut crate::db::PgConnection,
     project_id: i64,
     drawing: &str,
     joint: &str,
     kind: &str,
-    fields: &BTreeMap<&'static str, Option<String>>,
+    fields: &BTreeMap<String, Option<String>>,
     user: &CurrentUser,
 ) -> ApiResult<()> {
-    crate::db::query(
-        "DELETE FROM report_document_joint l
-         USING report_document d
-         WHERE l.report_id = d.id AND l.project_id = $1
-           AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
-           AND d.kind = $4",
+    // Read the current link BEFORE touching it. A patch carrying only a date or a
+    // remark must not silently drop the report document this joint is linked to.
+    let current = crate::db::query(
+        "SELECT d.id, d.report_no, d.report_date, d.notes
+         FROM report_document_joint l
+         JOIN report_document d ON d.id = l.report_id
+         WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
+           AND l.joint_no = $3::citext AND d.kind = $4
+         ORDER BY d.id DESC LIMIT 1",
     )
     .bind(project_id)
     .bind(drawing)
     .bind(joint)
     .bind(kind)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
 
-    let report_no = fields
-        .get("report_no")
-        .cloned()
-        .flatten()
-        .filter(|text| !text.trim().is_empty());
+    let carried_no = fields.get("report_no");
+    let report_no = match carried_no {
+        Some(Some(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Some(_) => None, // an explicit blank clears the cell
+        None => current
+            .as_ref()
+            .map(|row| row.get::<String, _>("report_no")),
+    };
     let Some(report_no) = report_no else {
+        if carried_no.is_some() {
+            crate::db::query(
+                "DELETE FROM report_document_joint l
+                 USING report_document d
+                 WHERE l.report_id = d.id AND l.project_id = $1
+                   AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
+                   AND d.kind = $4",
+            )
+            .bind(project_id)
+            .bind(drawing)
+            .bind(joint)
+            .bind(kind)
+            .execute(&mut *tx)
+            .await?;
+        }
         return Ok(());
     };
+
     let report_date = match fields.get("report_date") {
-        None | Some(None) => None,
+        None => current
+            .as_ref()
+            .and_then(|row| row.get::<Option<NaiveDate>, _>("report_date")),
         Some(Some(text)) if text.trim().is_empty() => None,
         Some(Some(text)) => Some(parse_date(text).ok_or_else(|| {
             ApiError::invalid(report_key(kind, "report_date"), "Use dd/MM/yyyy.")
         })?),
+        Some(None) => None,
     };
-    let notes = fields.get("notes").cloned().flatten();
+    let notes = match fields.get("notes") {
+        None => current
+            .as_ref()
+            .and_then(|row| row.get::<Option<String>, _>("notes")),
+        Some(value) => value.clone(),
+    };
+
     let id: i64 = crate::db::query(
         "INSERT INTO report_document
              (project_id, kind, report_no, report_date, notes, created_by, updated_by)
          VALUES ($1, $2, $3, $4, $5, $6, $6)
          ON CONFLICT (project_id, kind, report_no)
-         DO UPDATE SET report_date = COALESCE(EXCLUDED.report_date, report_document.report_date),
-                       notes = COALESCE(EXCLUDED.notes, report_document.notes),
+         DO UPDATE SET report_date = EXCLUDED.report_date,
+                       notes = EXCLUDED.notes,
                        updated_at = now(), updated_by = EXCLUDED.updated_by,
                        version = report_document.version + 1
          RETURNING id",
@@ -1341,7 +1210,8 @@ async fn upsert_report(
     .bind(notes)
     .bind(user.id)
     .fetch_one(&mut *tx)
-    .await?
+    .await
+    .map_err(|error| crate::qc::map_qc_write_error_shared(error, Some(&report_no)))?
     .get("id");
     crate::db::query(
         "INSERT INTO report_document_joint
@@ -1354,6 +1224,22 @@ async fn upsert_report(
     .bind(drawing)
     .bind(joint)
     .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Only now remove the superseded links: the joint always keeps at least one.
+    crate::db::query(
+        "DELETE FROM report_document_joint l
+         USING report_document d
+         WHERE l.report_id = d.id AND l.project_id = $1
+           AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
+           AND d.kind = $4 AND l.report_id <> $5",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .bind(kind)
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -1373,19 +1259,21 @@ mod tests {
     }
 
     #[test]
-    fn dates_use_dd_mm_yyyy() {
-        let date = NaiveDate::from_ymd_opt(2026, 12, 2).expect("calendar date");
-        assert_eq!(date_value(date), "02/12/2026");
+    fn the_project_timezone_decides_the_displayed_date() {
+        let instant = chrono::DateTime::parse_from_rfc3339("2026-12-04T20:30:00Z")
+            .expect("instant")
+            .with_timezone(&chrono::Utc);
+        let vietnam = datetime_value(instant, chrono_tz::Asia::Ho_Chi_Minh);
+        let utc = datetime_value(instant, chrono_tz::UTC);
+        assert_eq!(vietnam, "05/12/2026 03:30");
+        assert_eq!(utc, "04/12/2026 20:30");
+        assert_ne!(vietnam, utc, "the same instant must render per project tz");
     }
 
     #[test]
-    fn a_blank_or_zero_percentage_is_not_required() {
-        assert!(!required(None));
-        assert!(!required(Some(&String::new())));
-        assert!(!required(Some(&"0".to_string())));
-        assert!(!required(Some(&"0%".to_string())));
-        assert!(required(Some(&"1".to_string())));
-        assert!(required(Some(&"100%".to_string())));
+    fn dates_use_dd_mm_yyyy() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).expect("calendar date");
+        assert_eq!(date_value(date), "02/12/2026");
     }
 
     #[test]
@@ -1400,17 +1288,19 @@ mod tests {
     fn the_patch_accepts_mutable_registers_and_refuses_evidence() {
         assert_eq!(weld_column("weldPosition"), Some("weld_position"));
         assert_eq!(weld_column("status"), None);
-        assert_eq!(
-            qc_request_field("fitUpRequestNo"),
-            Some(("FitUp", "request_no", FieldKind::Text))
-        );
-        assert_eq!(
-            ndt_request_field("ndtRequestDate"),
-            Some(("request_date", FieldKind::Date))
-        );
+        assert!(frozen_field("fitUpRequestNo"));
+        assert!(frozen_field("fitUpRequestDate"));
+        assert!(frozen_field("fitUpRemark"));
+        assert!(frozen_field("visualRequestNo"));
+        assert!(frozen_field("visualRequestDate"));
+        assert!(frozen_field("visualRemark"));
+        assert!(frozen_field("ndtRequestNo"));
+        assert!(frozen_field("ndtRequestDate"));
+        assert!(frozen_field("ndtRemark"));
+        assert!(!frozen_field("weldPosition"));
         assert_eq!(
             report_field("summaryReportNo"),
-            Some(("Summary", "report_no", FieldKind::Text))
+            Some(("Summary", "report_no"))
         );
         assert!(evidence_field("utResult"));
         assert!(evidence_field("defectType"));

@@ -73,6 +73,17 @@ async fn derived_states(
         .collect())
 }
 
+/// One validated stage row waiting for the chunked insert.
+type PendingStageRow = (
+    String,
+    String,
+    String,
+    String,
+    chrono::NaiveDate,
+    Option<i64>,
+    Option<String>,
+);
+
 pub async fn import_stages(
     pool: &PgPool,
     project: &crate::materials::ProjectRef,
@@ -102,6 +113,7 @@ pub async fn import_stages(
     let operation_id = crate::materials::new_operation_id();
     let _ = &operation_id;
     let mut inserted = 0i32;
+    let mut pending: Vec<PendingStageRow> = Vec::new();
     let mut simulated: std::collections::BTreeMap<(String, String), Vec<JointStageStateDto>> =
         std::collections::BTreeMap::new();
 
@@ -119,7 +131,7 @@ pub async fn import_stages(
         }
         let event_date = row
             .event_date
-            .unwrap_or_else(|| chrono::Local::now().date_naive());
+            .unwrap_or_else(|| chrono::Utc::now().date_naive());
         let key = (drawing.to_ascii_lowercase(), joint.to_ascii_lowercase());
         let states = match simulated.get(&key) {
             Some(states) => states.clone(),
@@ -193,27 +205,19 @@ pub async fn import_stages(
                 Some(matches[0])
             }
         };
-        crate::db::query(
-            "INSERT INTO joint_stage_event
-                (project_id, weld_map_drawing_no, joint_no, stage, status,
-                 event_date, welder_id, notes, created_by)
-             VALUES ($1,$2::citext,$3::citext,$4,$5,$6,$7,$8,$9)",
-        )
-        .bind(project.id)
-        .bind(drawing)
-        .bind(joint)
-        .bind(row.stage.label())
-        .bind(if row.status == wms_contract::JointStageStatus::Passed {
-            "Passed"
-        } else {
-            "Failed"
-        })
-        .bind(event_date)
-        .bind(welder_id)
-        .bind(row.notes.as_deref())
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
+        pending.push((
+            drawing.to_string(),
+            joint.to_string(),
+            row.stage.label().to_string(),
+            if row.status == wms_contract::JointStageStatus::Passed {
+                "Passed".to_string()
+            } else {
+                "Failed".to_string()
+            },
+            event_date,
+            welder_id,
+            row.notes.clone(),
+        ));
         inserted += 1;
         let mut states = states;
         states.push(JointStageStateDto {
@@ -229,6 +233,45 @@ pub async fn import_stages(
         simulated.insert(key, states);
     }
 
+    // Multi-row VALUES, 200 rows per statement, still one transaction.
+    for chunk in pending.chunks(200) {
+        let mut sql = String::from(
+            "INSERT INTO joint_stage_event
+                (project_id, weld_map_drawing_no, joint_no, stage, status,
+                 event_date, welder_id, notes, created_by) VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = index * 9 + 1;
+            sql.push_str(&format!(
+                "(${base}, ${}::citext, ${}::citext, ${}, ${}, ${}, ${}, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8
+            ));
+        }
+        let mut query = crate::db::query(&sql);
+        for (drawing, joint, stage, status, event_date, welder_id, notes) in chunk {
+            query = query
+                .bind(project.id)
+                .bind(drawing)
+                .bind(joint)
+                .bind(stage)
+                .bind(status)
+                .bind(*event_date)
+                .bind(*welder_id)
+                .bind(notes.as_deref())
+                .bind(user.id);
+        }
+        query.execute(&mut *tx).await?;
+    }
     crate::audit::record(
         &mut tx,
         crate::audit::AuditRecord {

@@ -198,7 +198,7 @@ const COMPANY_TABLES: [(&str, &str); 7] = [
 /// `updated_at` that moves — api-contract §1.2's model A. They are never
 /// edited and never deleted, so a feed row for them can only mean "inserted";
 /// asking for a column that does not exist would fail the whole query.</para>
-const PROJECT_TABLES: [(&str, &str, &str, bool); 11] = [
+const PROJECT_TABLES: [(&str, &str, &str, bool); 19] = [
     ("drawing", "drawing", permissions::DRAWING_VIEW, false),
     (
         "material_item",
@@ -255,12 +255,58 @@ const PROJECT_TABLES: [(&str, &str, &str, bool); 11] = [
         permissions::QUALITY_VIEW,
         true,
     ),
+    (
+        "qc_inspection_result_amendment",
+        "qc_inspection_result_amendment",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
+    (
+        "qc_ndt_request",
+        "qc_ndt_request",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
+    (
+        "report_document",
+        "report_document",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
+    (
+        "report_document_joint",
+        "report_document_joint",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
+    ("joint", "joint", permissions::QUALITY_VIEW, true),
+    ("spool", "spool", permissions::QUALITY_VIEW, true),
+    (
+        "joint_ndt_requirement",
+        "joint_ndt_requirement",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
+    (
+        "qc_import_batch",
+        "qc_import_batch",
+        permissions::QUALITY_VIEW,
+        true,
+    ),
 ];
 
 /// Tables whose permitted UPDATE does not touch the natural stamp. Linked QC
 /// rows change only their derived result/reexam pointer, so migration 0016
 /// keeps `updated_at` current for exactly that.
-const LINKED_TABLES: [&str; 3] = ["qc_inspection", "qc_repair", "qc_job_approval"];
+const LINKED_TABLES: [&str; 7] = [
+    "qc_inspection",
+    "qc_repair",
+    "qc_job_approval",
+    "report_document",
+    "joint",
+    "spool",
+    "joint_ndt_requirement",
+];
 
 /// The timestamp expression the feed reports for ONE table, always written
 /// with the alias `t` so both query shapes can paste it whole — the port of
@@ -282,6 +328,9 @@ const LINKED_TABLES: [&str; 3] = ["qc_inspection", "qc_repair", "qc_job_approval
 pub fn stamp_expression(table: &str, append_only: bool) -> &'static str {
     if table == "qc_job_approval" {
         return "GREATEST(COALESCE(t.approved_at, t.created_at), t.created_at)";
+    }
+    if table == "qc_inspection_result_amendment" {
+        return "GREATEST(COALESCE(t.decided_at, t.created_at), t.created_at)";
     }
     if !append_only {
         return "t.updated_at";
@@ -1931,12 +1980,47 @@ mod scratch_tests {
                 .map_err(|error| format!("{error:?}"))
         })
         .await?;
-        let expected = vec![
+        // The weld-map seed also projects its canonical joint and the seven
+        // numeric requirements (migration 0039). Those rows are stamped by the
+        // trigger's transaction clock, so they arrive after the four seeded
+        // entities — in catalogue order (joint 16, joint_ndt_requirement 18).
+        let project_id: i64 = crate::db::query_scalar("SELECT id FROM project WHERE code = $1")
+            .bind(code)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let joint_id: i64 = crate::db::query_scalar(
+            "SELECT id FROM joint WHERE project_id = $1
+               AND weld_map_drawing_no = 'WM-1' AND joint_no = 'J1'",
+        )
+        .bind(project_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        let requirement_ids: Vec<i64> = crate::db::query(
+            "SELECT id FROM joint_ndt_requirement
+             WHERE project_id = $1 AND joint_id = $2 ORDER BY id",
+        )
+        .bind(project_id)
+        .bind(joint_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .iter()
+        .map(|row| row.get("id"))
+        .collect();
+        let mut expected = vec![
             ("drawing".to_string(), seed.d1, false),
             ("material_item".to_string(), seed.mi, false),
             ("qac_import_batch".to_string(), seed.batch, false),
             ("weld_map_row".to_string(), seed.m1, false),
+            ("joint".to_string(), joint_id, false),
         ];
+        expected.extend(
+            requirement_ids
+                .into_iter()
+                .map(|id| ("joint_ndt_requirement".to_string(), id, false)),
+        );
         if seen != expected {
             return Err(format!(
                 "the full-permission drain visited {seen:?}, expected {expected:?}"

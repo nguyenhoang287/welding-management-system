@@ -170,6 +170,13 @@ pub(crate) fn AuditPage(
                         option { value: "welder", "welder" }
                         option { value: "certificate", "certificate" }
                         option { value: "weld_map_row", "weld_map_row" }
+            option { value: "qc_inspection", "qc_inspection" }
+            option { value: "qc_inspection_result", "qc_inspection_result" }
+            option { value: "qc_inspection_result_amendment", "qc_inspection_result_amendment" }
+            option { value: "qc_repair", "qc_repair" }
+            option { value: "qc_hold_event", "qc_hold_event" }
+            option { value: "qc_job_approval", "qc_job_approval" }
+            option { value: "data_control", "data_control" }
                     }
                     TextInput {
                         value: ws_query_value(),

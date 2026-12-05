@@ -21,7 +21,7 @@ Baseline 01/12/2026: commit local, **không push** trừ khi được yêu cầu
 ```
 rust/               11 crate: contract · core · file · api · sync · storage · ui ·
                     desktop · server · manager · smoke
-db/migrations       SQL server, ledger `schema_migration`, tới 0025 (58 bảng nghiệp vụ + ledger = 59)
+db/migrations       SQL server, ledger `schema_migration`, tới 0039 (65 bảng nghiệp vụ + ledger = 66)
 db/migrations-admin ledger RIÊNG `admin_schema_migration`: 0001 admin_*, 0002 manager backup_history
 docs/               api-contract · admin-panel · desktop-sync-plan · rust-cutover-matrix ·
                     p5-cutover · p5-manager-parity · dotnet-removed (các plan cũ = lịch sử)
@@ -46,6 +46,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/verify-rust.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/build-rust-release.ps1 -Configuration Release
 python scripts/verify-api.py http://127.0.0.1:5233                                    # mọi operation trong openapi
 python scripts/check-baseline.py                                                      # docs khớp migration/bảng/test
+python scripts/verify-qc-data-control.py                                              # cần WMS_PASSWORD: export/import 104 cột + orphan queue
+python scripts/seed-data-control-sample.py SAMPLE-20261130                            # GHI dữ liệu mẫu Data Control (idempotent)
 #   (server Rust phục vụ GET /openapi/v1.json — catalogue CHỈ gồm route instance đang mount,
 #    nên nó thu hẹp theo WMS_WRITE_MODULES. Metadata lấy từ golden .NET, danh sách route
 #    parse từ routes.rs lúc build ⇒ catalogue không bao giờ lệch router.)
@@ -55,6 +57,7 @@ cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-cross-auth-smok
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-idempotency-smoke
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-qc-smoke              # GHI QC
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-qc-import-smoke       # multipart, không ghi
+cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-data-control-import-smoke  # export/import 104 cột, dry-run, không ghi
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-register-smoke        # GHI welder qua outbox
 cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-register-write-smoke  # GHI register + 409
 ```
@@ -64,9 +67,11 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (04/12/2026): workspace **644 PASS / 0 fail** (wms-server 196, wms-core 168,
-wms-desktop 103, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
-wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy/deny PASS. Cập nhật SỐ LIỆU test ở cả
+Gate gần nhất (05/12/2026): workspace **654 PASS / 0 fail** (wms-server 199, wms-core 176,
+wms-desktop 102, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
+wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
+`wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
+(98 path / 132 operation) PASS ngày 05/12/2026. Cập nhật SỐ LIỆU test ở cả
 README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -113,10 +118,13 @@ README và AGENTS.md khi thay đổi.
 - **Org fence**: lookup `code + org_id + deleted_at IS NULL` trước permission gate. Khác org /
   missing / deleted → **404**; cùng org nhưng thiếu membership/quyền → **403**. `project_member`
   lệch org phải bỏ (`pm.org_id = p.org_id`); change feed cũng cần `p.org_id = caller.OrgId`.
-- **QC Data Control**: 19 endpoint `/api/v1/projects/{code}/qc/*` là evidence append-only, natural
+- **QC Data Control**: các endpoint `/api/v1/projects/{code}/qc/*` là evidence append-only, natural
   key `(project_id, weld_map_drawing_no, joint_no)`. Write là fact, idempotent user-scope; trùng
   `reportNo`/repair hoặc vi phạm luật → **422**, KHÔNG 409. Maker-checker chặn self-release hold.
   Job approval snapshot bất biến; qualification thiếu dữ liệu → `NotJudged`, không suy ra `Eligible`.
+  Yêu cầu %NDT là bảng số `joint_ndt_requirement` (trigger `0039` chiếu từ `weld_map_row`; `1`=100%);
+  mọi rule đọc qua `wms_core::quality::required_methods`. `GET /qc/orphan-joints` chỉ đọc, không tạo
+  joint giả.
 - **Pipeline hàn**: 7 bước `Cutting→Dimension (Dim Before Welding)→FitUp→Welding→Visual→NDT→
   DimensionAfterWelding (Dim After Welding)` append-only trong `joint_stage_event`, neo weld-map
   (`weld_map_drawing_no` + `joint_no`). **Bàn giao hai phe**: `Submitted` = Construction gửi

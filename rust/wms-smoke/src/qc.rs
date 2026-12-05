@@ -51,7 +51,7 @@ async fn main() {
                 request_date: chrono::Utc::now().date_naive(),
                 request_no: None,
                 inspector: Some("Rust smoke".into()),
-                coverage_percent: Some(100.0),
+                coverage_percent: Some(rust_decimal::Decimal::new(100, 0)),
                 reexam_repair_id: None,
                 notes: Some("QC smoke evidence".into()),
             },

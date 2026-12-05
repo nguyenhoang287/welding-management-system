@@ -222,7 +222,7 @@ async fn me(
 }
 
 const PROJECT_LIST_QUERY: &str = "SELECT p.id, p.code, p.name, p.client, p.location, p.site,
-                p.id_prefix, p.id_width, p.cert_no_prefix, p.cert_no_width, p.version
+                p.id_prefix, p.id_width, p.cert_no_prefix, p.cert_no_width, p.timezone, p.version
          FROM project p
          WHERE p.org_id = $3
            AND p.deleted_at IS NULL
@@ -233,7 +233,7 @@ const PROJECT_LIST_QUERY: &str = "SELECT p.id, p.code, p.name, p.client, p.locat
          ORDER BY p.code, p.id";
 
 const PROJECT_GET_QUERY: &str = "SELECT id, code, name, client, location, site,
-                id_prefix, id_width, cert_no_prefix, cert_no_width, version
+                id_prefix, id_width, cert_no_prefix, cert_no_width, timezone, version
          FROM project WHERE code = $1 AND org_id = $2 AND deleted_at IS NULL";
 
 #[derive(Debug, Serialize)]
@@ -270,6 +270,7 @@ async fn list_projects(
             client: row.get("client"),
             location: row.get("location"),
             site: row.get("site"),
+            timezone: row.get("timezone"),
             id_prefix: row.get("id_prefix"),
             id_width: row.get("id_width"),
             cert_no_prefix: row.get("cert_no_prefix"),
@@ -306,6 +307,7 @@ async fn get_project(
         client: row.get("client"),
         location: row.get("location"),
         site: row.get("site"),
+        timezone: row.get("timezone"),
         id_prefix: row.get("id_prefix"),
         id_width: row.get("id_width"),
         cert_no_prefix: row.get("cert_no_prefix"),
@@ -415,7 +417,9 @@ async fn dashboard(
         }
     }
 
-    let today = chrono::Local::now().date_naive();
+    let today = chrono::Utc::now()
+        .with_timezone(&project.timezone)
+        .date_naive();
     let joint_states: Vec<DashboardJointState> = joints
         .into_iter()
         .map(|((drawing_no, joint_no), joint)| {
@@ -794,6 +798,104 @@ async fn get_weld_summary(
 }
 
 /// The QC Data Control grid: one read model, 104 catalogue values per row.
+async fn export_data_control(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<crate::data_control::DataControlQuery>,
+) -> ApiResult<axum::response::Response> {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    use axum::response::IntoResponse;
+
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    let columns = wms_contract::columns::DATA_CONTROL_COLUMNS;
+    let mut grid_rows: Vec<wms_core::imports::GridRow> = Vec::new();
+    grid_rows.push(wms_core::imports::GridRow {
+        source_row: 1,
+        cells: columns
+            .iter()
+            .map(|column| Some(column.header.to_string()))
+            .collect(),
+    });
+    let row_count: usize;
+    if query.template.unwrap_or(false) {
+        // The example joint is deliberately absent from the weld map: uploading
+        // the pristine template must be refused, as with the QC register.
+        let mut cells = vec![String::new(); columns.len()];
+        if let Some(index) = columns.iter().position(|column| column.key == "drawingNo") {
+            cells[index] = "WM-EXAMPLE".into();
+        }
+        if let Some(index) = columns.iter().position(|column| column.key == "jointNo") {
+            cells[index] = "J-1".into();
+        }
+        grid_rows.push(wms_core::imports::GridRow {
+            source_row: 2,
+            cells: cells.into_iter().map(Some).collect(),
+        });
+        row_count = 1;
+    } else {
+        let rows = crate::data_control::report_rows(&state.pool, &project, &query).await?;
+        row_count = rows.len();
+        for (index, row) in rows.iter().enumerate() {
+            grid_rows.push(wms_core::imports::GridRow {
+                source_row: index + 2,
+                cells: columns
+                    .iter()
+                    .map(|column| Some(row.values.get(column.key).cloned().unwrap_or_default()))
+                    .collect(),
+            });
+        }
+    }
+    let grid = wms_core::imports::Grid {
+        sheet_name: "Data Control".into(),
+        rows: grid_rows,
+    };
+    let style = wms_file::GridStyle {
+        freeze_header: true,
+        autofit: Some((8.0, 55.0)),
+        ..wms_file::GridStyle::default()
+    };
+    let bytes = wms_file::write_grid_styled("Data Control", &grid, &style)
+        .map_err(|error| ApiError::invalid("export", error.to_string()))?;
+    let rev = chrono::Utc::now().format("%Y%m%d%H%M").to_string();
+    let file_name = format!("WMS-DataControl-{}-{}.xlsx", project.code, rev);
+    if state.config.enable_export_logging {
+        let mut connection = state.pool.acquire().await?;
+        crate::export_log::record(
+            &mut connection,
+            crate::export_log::ExportRecord {
+                project_id: project.id,
+                revision: &rev,
+                discipline: "DataControl",
+                file_name: &file_name,
+                row_count: row_count as i32,
+                template: Some(if query.template.unwrap_or(false) {
+                    "true"
+                } else {
+                    "xlsx"
+                }),
+            },
+            &user,
+        )
+        .await?;
+    }
+    let disposition = crate::register_export::content_disposition(&file_name);
+    Ok((
+        axum::http::StatusCode::OK,
+        [
+            (
+                CONTENT_TYPE,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+            (CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
 async fn get_data_control(
     State(state): State<AppState>,
     ApiPath(code): ApiPath<String>,
@@ -835,6 +937,53 @@ async fn get_qc_grid(
 
 /// Save the changed cells of one Data Control row. The field-ownership and
 /// append-only refusals live in `data_control::update`.
+async fn import_data_control_file(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<crate::data_control::DataControlQuery>,
+    upload: ApiUpload,
+) -> ApiResult<Json<serde_json::Value>> {
+    use sha2::Digest;
+
+    let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the Data Control workbook.", None)?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    let grid = wms_file::read_sheet(&upload.content, None)
+        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let sha256 = hex::encode(sha2::Sha256::digest(&upload.content));
+    let report = crate::data_control_import::import_workbook(
+        &state.pool,
+        &project,
+        &upload.file_name,
+        &sha256,
+        &grid,
+        query.dry_run.unwrap_or(false),
+        &user,
+        &map,
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "rowCount": report.row_count,
+        "created": report.created,
+        "updated": report.updated,
+        "warnings": report.warnings,
+    })))
+}
+async fn update_data_control_batch(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiJson(batch): ApiJson<wms_contract::data_control::DataControlBatchPatch>,
+) -> ApiResult<Json<Vec<wms_contract::data_control::DataControlRowDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    let rows =
+        crate::data_control::update_batch(&state.pool, &project, &user, &map, &batch.rows).await?;
+    Ok(Json(rows))
+}
 async fn update_data_control(
     State(state): State<AppState>,
     ApiPath(code): ApiPath<String>,
@@ -1534,10 +1683,7 @@ async fn export_welders_file(
     let user = require_user(user.map(axum::Extension))?;
     crate::registers_write::ensure_export_sensitive(&user)?;
     let bytes = crate::register_export::export_welders(&state.pool, user.org_id).await?;
-    let name = format!(
-        "WMS-Welders-{}.xlsx",
-        chrono::Local::now().format("%Y-%m-%d")
-    );
+    let name = format!("WMS-Welders-{}.xlsx", chrono::Utc::now().format("%Y-%m-%d"));
     Ok(crate::register_export::file_response(
         bytes,
         &name,
@@ -1653,23 +1799,11 @@ async fn import_qc_file(
     upload.require_nonempty("Attach the QC workbook.", None)?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_EDIT)?;
-    let grid =
-        wms_file::read_sheet_or_default(&upload.content, wms_core::imports::qc_import::SHEET, true)
-            .map_err(|error| ApiError::invalid("file", error.to_string()))?
-            .ok_or_else(|| ApiError::invalid("file", "The Inspections sheet is required."))?;
-    let defects = wms_file::read_sheet_or_default(
-        &upload.content,
-        wms_core::imports::qc_import::DEFECT_SHEET,
-        false,
-    )
-    .map_err(|error| ApiError::invalid("file", error.to_string()))?;
     let source = crate::qc::ImportSource {
         file_name: &upload.file_name,
         content: &upload.content,
     };
     let report = crate::qc::import_inspections(&state.pool, &project, &source, &user, &map).await?;
-    let _ = grid;
-    let _ = defects;
     Ok(Json(
         serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
     ))
@@ -2125,7 +2259,9 @@ async fn list_certificates(
     .fetch_one(&state.pool)
     .await?;
 
-    let today = chrono::Local::now().date_naive();
+    // Certificates are company-wide; the org has no timezone column yet, so
+    // the due bucket uses UTC rather than the server's local clock.
+    let today = chrono::Utc::now().date_naive();
     let soon = 30;
     let rows = crate::db::query(
         "SELECT id, welder_id, discipline, process, position, code, base_metal, od_range,

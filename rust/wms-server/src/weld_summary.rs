@@ -75,12 +75,7 @@ struct Joint {
     length_weld: Option<String>,
     thickness_weld: Option<String>,
     inspection_level: Option<String>,
-    utlam: Option<String>,
-    ut: Option<String>,
-    mt: Option<String>,
-    rt: Option<String>,
-    pt: Option<String>,
-    paut: Option<String>,
+    requirements: Vec<wms_core::quality::NdtRequirement>,
     events: Vec<StageEvent>,
     inspections: Vec<InspectionRow>,
     open_holds: i32,
@@ -94,31 +89,12 @@ fn status(value: &str) -> JointStageStatus {
     }
 }
 
-fn required(value: Option<&String>) -> bool {
-    value
-        .and_then(|text| text.trim().trim_end_matches('%').parse::<f64>().ok())
-        .is_some_and(|percent| percent > 0.0)
-}
-
-fn required_methods(joint: &Joint) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if required(joint.utlam.as_ref()) || required(joint.ut.as_ref()) {
-        out.push("UT");
-    }
-    if required(joint.mt.as_ref()) {
-        out.push("MT");
-    }
-    if required(joint.rt.as_ref()) {
-        out.push("RT");
-    }
-    if required(joint.pt.as_ref()) {
-        out.push("PT");
-    }
-    // PAUT stays a displayed percentage until the NDT method catalogue carries
-    // it; the QC summary drops unknown methods, so adding it here alone would
-    // make every PAUT joint look permanently incomplete.
-    let _ = &joint.paut;
-    out
+/// Required methods come from the numeric projection through the SAME pure rule
+/// as Data Control and the QC summary. It returns inspection methods (LAM
+/// closes on UT), so a PAUT requirement now counts as evidence instead of being
+/// dropped as an unknown method.
+fn required_methods(joint: &Joint) -> Vec<String> {
+    wms_core::quality::required_methods(&joint.requirements)
 }
 
 async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, String), Joint>> {
@@ -127,9 +103,7 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
     let rows = crate::db::query(
         "SELECT DISTINCT ON (m.weld_map_drawing_no, m.joint_no)
                 m.weld_map_drawing_no, m.joint_no, m.piece_mark_no, m.weld_type, m.wps_no,
-                m.length_weld, m.thickness_weld, m.inspection_level,
-                m.utlam_percent, m.ut_percent, m.mt_percent, m.rt_percent, m.pt_percent,
-                m.paut_percent
+                m.length_weld, m.thickness_weld, m.inspection_level
          FROM weld_map_row m
          WHERE m.project_id = $1 AND m.weld_map_drawing_no IS NOT NULL AND m.joint_no IS NOT NULL
          ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC",
@@ -151,17 +125,35 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
                 length_weld: row.get("length_weld"),
                 thickness_weld: row.get("thickness_weld"),
                 inspection_level: row.get("inspection_level"),
-                utlam: row.get("utlam_percent"),
-                ut: row.get("ut_percent"),
-                mt: row.get("mt_percent"),
-                rt: row.get("rt_percent"),
-                pt: row.get("pt_percent"),
-                paut: row.get("paut_percent"),
+                requirements: Vec::new(),
                 events: Vec::new(),
                 inspections: Vec::new(),
                 open_holds: 0,
             },
         );
+    }
+
+    let rows = crate::db::query(
+        "SELECT r.method, r.percent, r.needs_review,
+                j.weld_map_drawing_no, j.joint_no
+         FROM joint_ndt_requirement r
+         JOIN joint j ON j.id = r.joint_id
+         WHERE r.project_id = $1
+         ORDER BY j.weld_map_drawing_no, j.joint_no, r.method",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.requirements.push(wms_core::quality::NdtRequirement {
+                method: row.get("method"),
+                percent: row.get("percent"),
+                needs_review: row.get("needs_review"),
+            });
+        }
     }
 
     let rows = crate::db::query(
@@ -237,12 +229,12 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
 
 fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
     let required = required_methods(joint);
-    let mut methods: BTreeMap<&str, WeldSummaryMethodDto> = BTreeMap::new();
-    for method in required.iter().copied() {
+    let mut methods: BTreeMap<String, WeldSummaryMethodDto> = BTreeMap::new();
+    for method in &required {
         methods.insert(
-            method,
+            method.clone(),
             WeldSummaryMethodDto {
-                method: method.to_string(),
+                method: method.clone(),
                 required: true,
                 complete: false,
                 pending: false,
@@ -251,15 +243,16 @@ fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
         );
     }
     for inspection in &joint.inspections {
-        let entry = methods
-            .entry(inspection.method.as_str())
-            .or_insert_with(|| WeldSummaryMethodDto {
-                method: inspection.method.clone(),
-                required: false,
-                complete: false,
-                pending: false,
-                report_no: None,
-            });
+        let entry =
+            methods
+                .entry(inspection.method.clone())
+                .or_insert_with(|| WeldSummaryMethodDto {
+                    method: inspection.method.clone(),
+                    required: false,
+                    complete: false,
+                    pending: false,
+                    report_no: None,
+                });
         match inspection.result.as_deref() {
             Some("Accept") => entry.complete = true,
             Some("Pending") | None => entry.pending = true,
@@ -274,7 +267,7 @@ fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
     let complete = !required.is_empty()
         && required.iter().all(|method| {
             methods
-                .get(*method)
+                .get(method)
                 .is_some_and(|entry| entry.complete && !entry.pending)
         })
         && joint.open_holds == 0;

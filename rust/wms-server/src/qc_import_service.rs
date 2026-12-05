@@ -185,13 +185,34 @@ async fn insert_one(
         method,
         request_date: row.request_date,
         request_no: row.request_no.clone(),
-        inspector: row.inspector.clone(),
-        coverage_percent: row.coverage_percent.map(crate::qc::decimal_to_f64),
+        // The inspector is the importing account, never the workbook's free
+        // text column (the parser blanks it and warns); `insert_request` stores
+        // that account as `inspector_user_id`.
+        inspector: None,
+        coverage_percent: row.coverage_percent,
         reexam_repair_id: None,
         notes: row.notes.clone(),
     };
-    let request_id =
-        crate::qc::insert_request(tx, project.id, drawing, joint, &request, user.id, None).await?;
+    let ndt_request_id: Option<i64> = crate::db::query_scalar(
+        "SELECT id FROM qc_ndt_request
+         WHERE project_id = $1 AND lower(btrim(request_no)) = lower(btrim($2))
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project.id)
+    .bind(row.request_no.as_deref().unwrap_or(""))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let request_id = crate::qc::insert_request(
+        tx,
+        project.id,
+        drawing,
+        joint,
+        &request,
+        user.id,
+        None,
+        ndt_request_id,
+    )
+    .await?;
     let mut facts = 0;
     crate::qc::audit_shared(
         tx,
@@ -220,8 +241,8 @@ async fn insert_one(
     let result_row = crate::db::query(
         "INSERT INTO qc_inspection_result (inspection_id, project_id, weld_map_drawing_no,
                 joint_no, inspection_date, report_no, acceptance_standard, acceptance_clause,
-                result, inspector, notes, reexamines_repair_id, created_by)
-         VALUES ($1,$2,$3::citext,$4::citext,$5,$6,$7,$8,$9,$10,$11,NULL,$12)
+                result, inspector, inspector_user_id, notes, reexamines_repair_id, created_by)
+         VALUES ($1,$2,$3::citext,$4::citext,$5,$6,$7,$8,$9,$10,$11,$12,NULL,$13)
          RETURNING id",
     )
     .bind(request_id)
@@ -235,9 +256,10 @@ async fn insert_one(
     .bind(crate::qc::clean_shared(row.acceptance_standard.as_deref()))
     .bind(crate::qc::clean_shared(row.acceptance_clause.as_deref()))
     .bind(row.result.as_deref().unwrap_or(InspectionResults::PENDING))
-    .bind(crate::qc::clean_shared(
-        row.result_inspector.as_deref().or(row.inspector.as_deref()),
-    ))
+    // File inspector cells are ignored (parser blanks them and warns): the
+    // account importing the contractor report is the inspector of record.
+    .bind(Option::<String>::None)
+    .bind(user.id)
     .bind(crate::qc::clean_shared(row.result_notes.as_deref()))
     .bind(user.id)
     .fetch_one(&mut *tx)
@@ -256,7 +278,7 @@ async fn insert_one(
     for defect in &row.defects {
         crate::db::query(
             "INSERT INTO qc_inspection_defect
-                (inspection_id, project_id, defect_type, location, size, length, unit, notes, created_by)
+                (result_id, project_id, defect_type, location, size, length, unit, notes, created_by)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(result_id)
@@ -289,6 +311,7 @@ pub async fn import_workbook(
     pool: &PgPool,
     project: &crate::materials::ProjectRef,
     source_name: &str,
+    source_sha256: &str,
     grid: &wms_file::Grid,
     defect_grid: Option<&wms_file::Grid>,
     user: &crate::auth::CurrentUser,
@@ -345,6 +368,50 @@ pub async fn import_workbook(
     }
 
     let operation_id = crate::materials::new_operation_id();
+    let batch_id: i64 = crate::db::query(
+        "INSERT INTO qc_import_batch
+             (project_id, dataset_kind, source_name, source_sha256, source_sheet,
+              row_count, mapping_revision, operation_id, created_by)
+         VALUES ($1,'QC',$2,$3,$4,$5,$6,$7,$8) RETURNING id",
+    )
+    .bind(project.id)
+    .bind(source_name)
+    .bind(source_sha256)
+    .bind(wms_core::imports::qc_import::SHEET)
+    .bind(parsed.requests.len() as i32)
+    .bind("QC-IMPORT-1")
+    .bind(&operation_id)
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?
+    .get("id");
+    // Multi-row VALUES, 200 rows per statement, still one transaction.
+    for chunk in parsed.requests.chunks(200) {
+        let mut sql = String::from(
+            "INSERT INTO qc_import_source_row (batch_id, source_row, fields_json) VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = index * 3 + 1;
+            sql.push_str(&format!("(${base}, ${}, ${})", base + 1, base + 2));
+        }
+        let mut query = crate::db::query(&sql);
+        for item in chunk {
+            query = query
+                .bind(batch_id)
+                .bind(item.source_row as i32)
+                .bind(serde_json::json!({
+                    "weldMapDrawingNo": item.weld_map_drawing_no,
+                    "jointNo": item.joint_no,
+                    "method": item.method,
+                    "requestDate": item.request_date,
+                    "reportNo": item.report_no,
+                }));
+        }
+        query.execute(&mut *tx).await?;
+    }
     let mut created_requests = 0;
     let mut created_facts = 0;
     for row in &parsed.requests {
@@ -361,6 +428,7 @@ pub async fn import_workbook(
         "qc_import_batch",
         "Imported",
         Some(json!({
+            "batchId": batch_id,
             "sourceName": source_name,
             "rows": parsed.requests.len(),
             "createdRequests": created_requests,
@@ -369,6 +437,11 @@ pub async fn import_workbook(
     )
     .await?;
     tx.commit().await?;
+    let mut warnings = parsed.warnings;
+    warnings.push(
+        "Inspector/ResultInspector cells are ignored: the inspector is the account that imports the report."
+            .into(),
+    );
     Ok(crate::qc::ImportReport {
         row_count: parsed.requests.len() as i32,
         // The contract has two counters. A QC row creates one inspection
@@ -377,6 +450,6 @@ pub async fn import_workbook(
         // now decodes instead of failing after the server committed.
         created: created_requests,
         updated: created_facts,
-        warnings: parsed.warnings,
+        warnings,
     })
 }

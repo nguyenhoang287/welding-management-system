@@ -643,7 +643,13 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
 | GET | `/api/v1/projects/{code}/weld-summary` | `drawingNo=`, `holder=construction\|qc`, `stage=`, `q=`, `page`, `pageSize` | sổ tổng hợp chỉ đọc: identity + 7 bước + holder + QC evidence roll-up | `403` thiếu `production.view` |
 | GET | `/api/v1/projects/{code}/weld-summary:report` | `format=xlsx\|pdf\|docx`, `drawingNo=`, `holder=` | báo cáo Weld Summary tiếng Việt, MỌI dòng khớp | `422` sai `format` |
 | GET | `/api/v1/projects/{code}/data-control` | `drawingNo=`, `q=`, `status=Completed\|Not Complete`, `page`, `pageSize` | sổ Data Control: 104 giá trị keyed theo `DATA_CONTROL_COLUMNS` | `403` thiếu `quality.view` |
-| PATCH | `/api/v1/projects/{code}/data-control/rows` | `{drawingNo, jointNo, version, values, reason?}` | row sau khi sửa; weld map/request/report cập nhật, QC result append-only | `403` thiếu `weldmap.edit`/`quality.edit`; `409` version; `422` cột derived/evidence |
+| PATCH | `/api/v1/projects/{code}/data-control/rows` | `{drawingNo, jointNo, version, values}` | row sau khi sửa; **chỉ** metadata weld map + report document (`report_no/date/notes`) được ghi; request Fit-up/Visual và header NDT bị đóng băng; QC result append-only | `403` thiếu `weldmap.edit`/`quality.edit`; `409` version; `422` cột derived/evidence/frozen (`fieldErrors`) |
+| GET | `/api/v1/projects/{code}/data-control:export` | `template=true` | workbook .xlsx 104 cột đúng header khách; ghi `export_log` | `quality.view` |
+| POST | `/api/v1/projects/{code}/data-control:import` | multipart `file`, `dryRun=true` | metadata-only (weld map + report document), `rowErrors` theo dòng Excel; cột evidence/frozen bị từ chối | `weldmap.edit` + `quality.edit` |
+| PATCH | `/api/v1/projects/{code}/data-control/rows:batch` | `{rows:[{drawingNo, jointNo, version, values}]}` | nhiều dòng / 1 transaction / 1 lần load; `409` version | `weldmap.edit` + `quality.edit` |
+| POST | `/api/v1/projects/{code}/qc/amendments` | `{inspectionId, reason, …fields}` | `201` amendment `Prepared`; bản gốc không đổi | `quality.edit`; tự duyệt bị chặn |
+| POST | `/api/v1/projects/{code}/qc/amendments/{tail}` | `{note}` | `201` amendment `Applied`; giá trị hiệu lực do `qc_data` suy dẫn | `quality.approve`; khác người đề xuất |
+| GET | `/api/v1/projects/{code}/qc/amendments/list` | `inspectionId=` | lịch sử amend của joint | `quality.view` |
 | POST | `/api/v1/projects/{code}/ndt-requests` | `{joints:[{weldMapDrawingNo,jointNo}], requestDate?, requestNo?, issuedTo?, notes?}` | `201` + request (header + dòng Pending) | `403` thiếu `quality.edit`; dòng không ở NDT vào `skipped` |
 | GET | `/api/v1/projects/{code}/ndt-requests` | — | list request, mới nhất trước | `quality.view` |
 | GET | `/api/v1/projects/{code}/ndt-requests/{id}` | — | request + lines | `404` |
@@ -729,6 +735,7 @@ Bảng: `qc_inspection` `qc_inspection_result` `qc_inspection_defect` `qc_repair
 | POST | `/api/v1/projects/{code}/qc/holds` | `SetQcHoldRequest` | `201` + `QcHoldDto` (`action = "Set"`) | `quality.edit`; reason bắt buộc |
 | POST | `/api/v1/projects/{code}/qc/holds/{id}:release` | `ReleaseQcHoldRequest` | `201` + release event (`action = "Release"`, trỏ `holdId`) | `quality.approve`; maker-checker |
 | GET | `/api/v1/projects/{code}/qc/holds` | `drawingNo=`, `jointNo=`, `spoolCode=`, `page`, `pageSize` | list hold/release event, mới nhất trước | `quality.view` |
+| GET | `/api/v1/projects/{code}/qc/orphan-joints` | `page`, `pageSize` | `QcPaged<OrphanJointDto>`: `{weldMapDrawingNo, jointNo, sources[], recordCount}` — hồ sơ QC không có dòng cha trong danh mục `joint` | `quality.view`; queue đọc-only, **không** tự tạo joint giả; trigger `0026` đã chặn orphan mới nên danh sách chỉ giảm |
 | GET | `/api/v1/projects/{code}/qc/joints/{drawingNo}/{jointNo}/summary` | — | `JointQcSummaryDto` suy dẫn | `quality.view` |
 | POST | `/api/v1/projects/{code}/qc/inspections:import` | multipart `file` = .xlsx (sheet `Inspections` + tùy chọn `Defects`) | `ImportReport` (`rowCount`, `created`, `updated`, `warnings`) | `quality.edit`; all-or-nothing, `422 import_failed` + `rowErrors` theo số dòng Excel |
 | GET | `/api/v1/projects/{code}/qc/inspections:export` | `template=true` = 1 dòng ví dụ | workbook .xlsx đúng shape import | `quality.view`; ghi `export_log` khi `template=false` |
@@ -1634,16 +1641,23 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 199 | GET | `/api/v1/projects/{code}/ndt-requests/{id}/export` | Xuất workbook cho nhà thầu điền | Nhóm 3b | `qc_inspection` |
 | 200 | POST | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | Ghi verdict NDT vào pipeline | Nhóm 3b | `joint_stage_event` |
 | 201 | GET | `/api/v1/projects/{code}/data-control` | Sổ QC Data Control 104 cột (read-only) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
-| 202 | PATCH | `/api/v1/projects/{code}/data-control/rows` | Sửa ô metadata; evidence append-only qua dialog | Nhóm 3b | `weld_map_row` + `qc_inspection` + `report_document` |
+| 202 | PATCH | `/api/v1/projects/{code}/data-control/rows` | Sửa metadata weld map + report document; **không** ghi `qc_inspection`/`qc_ndt_request` | Nhóm 3b | `weld_map_row` + `report_document` |
 | 203 | GET | `/api/v1/projects/{code}/qc-grid/{kind}` | Sổ workbook QC: `fit-up` (21), `visual` (31), `ndt` (23), `weld-summary` (36) cột; chỉ đọc | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
 | 204 | POST | `/api/v1/projects/{code}/qc/inspections:record` | Ghi báo cáo NDT cho một joint: tái dùng/mở attempt, result + defects | Nhóm 3b | `qc_inspection` + `qc_inspection_result` + `qc_inspection_defect` |
+| 205 | GET | `/api/v1/projects/{code}/data-control:export` | Xuất workbook 104 cột (template/register) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
+| 206 | POST | `/api/v1/projects/{code}/data-control:import` | Nhập metadata 104 cột, all-or-nothing, dry-run | Nhóm 3b | `weld_map_row` + `report_document` + `qc_import_batch` |
+| 207 | PATCH | `/api/v1/projects/{code}/data-control/rows:batch` | Sửa nhiều dòng / 1 transaction | Nhóm 3b | `weld_map_row` + `report_document` |
+| 208 | POST | `/api/v1/projects/{code}/qc/amendments` | Đề xuất sửa kết quả QC (Prepared) | Nhóm 3b | `qc_inspection_result_amendment` |
+| 209 | POST | `/api/v1/projects/{code}/qc/amendments/{tail}` | Duyệt amend, maker-checker | Nhóm 3b | `qc_inspection_result_amendment` + `qc_report_number` |
+| 210 | GET | `/api/v1/projects/{code}/qc/amendments/list` | Lịch sử amend | Nhóm 3b | `qc_inspection_result_amendment` |
+| 211 | GET | `/api/v1/projects/{code}/qc/orphan-joints` | Queue joint mồ côi (QC evidence thiếu dòng cha) | Nhóm 3b | `joint` + sáu bảng QC |
 
-**Tổng: 204 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng `scripts/verify-api.py` trên server Rust
-03/12/2026, SAU wave Data Control, wave workbook grids và NDT Report): **91 path / 125 operation
-được mount và đều trả lời**. Trong đó **121 operation thuộc hợp đồng** (baseline 117
+**Tổng: 211 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng `scripts/verify-api.py` trên server Rust
+05/12/2026, sau wave chuẩn hoá mapping + Excel bulk entry + orphan queue): **98 path / 132 operation
+được mount và đều trả lời**. Trong đó **128 operation thuộc hợp đồng** (baseline 117
 + `GET /data-control` + `PATCH /data-control/rows` + `GET /qc-grid/{kind}` +
-`POST /qc/inspections:record`) và 4 operation hạ tầng (`healthz`, `readyz`, `openapi`,
-catalogue); **83 endpoint còn lại là contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
+`POST /qc/inspections:record` + export/import/batch + 3 amend + `GET /qc/orphan-joints`) và 4 operation hạ tầng
+(`healthz`, `readyz`, `openapi`, catalogue); **83 endpoint còn lại là contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
 đang chạy — catalogue thu hẹp theo `WMS_WRITE_MODULES`, không ước lượng.
 
 | Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
@@ -1653,7 +1667,7 @@ catalogue); **83 endpoint còn lại là contract-only, chưa có route**. Số 
 | Nhóm 2 | 0 | 11 | `item`, `item_activity`, `weld_event` |
 | Nhóm 2b | 9 | 0 | — |
 | Nhóm 3 | 0 | 11 | `ndt_result`, `quality_event`, `punch_item` |
-| Nhóm 3b | 24 | 0 | — |
+| Nhóm 3b | 25 | 0 | — |
 | Nhóm 4 | 12 | 4 | `item_drawing` |
 | Nhóm 5 | 7 | 4 | `material_allocation` |
 | Nhóm 6 | 0 | 12 | `itp_document`, `itp_line`, `itp_signoff` |
@@ -1726,10 +1740,12 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D24** | Bàn giao hai phe (02/12/2026): `joint_stage_event.status` thêm `Submitted`; `:record` chọn quyền theo status; pipeline 7 bước (thêm `DimensionAfterWelding`); REJ về bước trước, riêng Visual giữ Visual; `:submit-batch` cho lô | Một người ghi không còn là "QC nghiệm thu": Construction gửi, QC chấm, mỗi nửa một quyền. Bước hiện tại vẫn suy dẫn, không lưu. `Dimension` giữ mã lưu để không phá 18 dòng cũ và file import; nhãn hiển thị mới là "Dim Before Welding". `production.edit` thành reserved, thay bằng `production.submit` + `production.judge` |
 | **D25** | Sổ tổng hợp chỉ đọc (02/12/2026): `GET …/weld-summary` suy dẫn từ CÙNG ledger pipeline + bảng QC (4 query cho toàn dự án, không query theo dòng); desktop có 3 mục nav Weld Map / Weld Production Control / Weld Summary, màn QC chi tiết mở từ board | Không lưu trạng thái thứ hai. Mọi ghi pipeline/QC phải invalidate prefix `weld-summary` — nếu sót, sổ tổng hợp phục vụ dữ liệu cũ vô thời hạn |
 | **D26** | Request NDT (02/12/2026): `qc_ndt_request` là header + các `qc_inspection` Pending; xuất workbook đúng shape import QC để nhà thầu điền rồi import lại; `:apply` mới ghi verdict NDT. Thêm method PAUT (weld map có PAUTPercent) vào catalogue + CHECK DB | Không lưu kết quả trên header — một sự thật là `qc_inspection_result`. Một file đi hai chiều (xuất/nhập) nên không có định dạng thứ hai. REJ ở NDT vẫn xử lý qua QC repair, không tạo bước pipeline mới |
-| **D27** | QC Data Control (02/12/2026): `GET /data-control` trả 104 cột theo catalogue code; `PATCH /data-control/rows` sửa weld map/request/report metadata, QC result append-only qua dialog; thêm `MTAG`, `report_document` + link, cột weld map cho Location/Weld Position/... | Column catalogue là hợp đồng với file khách, test đòi đủ 104/36 header. Không lưu bảng summary; Status/Error/Modified/Technician suy dẫn. Data Control dùng chung read model với Weld Summary |
-| **D28** | Ba sổ workbook QC (03/12/2026): `GET /qc-grid/{kind}` trả 21/31/23/36 cột đúng tên file Excel; bốn cột nhận dạng (có `Joint No.`) đóng băng; chỉ metadata request được PATCH, evidence vẫn append-only; Weld Summary có thêm chế độ grid cạnh board | Không tạo bảng/report mới cho ba workbook — mọi giá trị đều chiếu từ read model chung của Data Control. Mỗi grid mới phải có nhánh invalidate riêng trong `wms_sync::cache_keys`, nếu không desktop sẽ hiện dữ liệu cũ sau một PATCH.
+| **D27** | QC Data Control (02/12/2026, chỉnh 05/12/2026): `GET /data-control` trả 104 cột theo catalogue code; `PATCH /data-control/rows` **chỉ** sửa metadata weld map + report document (`report_no/date/notes`); 6 cột request Fit-up/Visual và 3 cột header NDT bị đóng băng; QC result append-only qua dialog; thêm `MTAG`, `report_document` + link, cột weld map cho Location/Weld Position/... | Column catalogue là hợp đồng với file khách, test đòi đủ 104/36 header. Không lưu bảng summary; Status/Error/Modified/Technician suy dẫn. Data Control dùng chung read model với Weld Summary |
+| **D28** | Ba sổ workbook QC (03/12/2026, chỉnh 05/12/2026): `GET /qc-grid/{kind}` trả 21/31/23/36 cột đúng tên file Excel; bốn cột nhận dạng (có `Joint No.`) đóng băng; **toàn bộ bốn sổ chỉ đọc** — không còn cột nào được PATCH từ lưới; Weld Summary có thêm chế độ grid cạnh board | Không tạo bảng/report mới cho ba workbook — mọi giá trị đều chiếu từ read model chung của Data Control. Mỗi grid mới phải có nhánh invalidate riêng trong `wms_sync::cache_keys`, nếu không desktop sẽ hiện dữ liệu cũ. |
 
 | **D29** | NDT Report (03/12/2026): tab **NDT Report** là sổ 23 cột per-joint; double-click mở dialog 6 method (UT/PAUT/RT/MT/PT/MTAG); nhập report no/date/result/technician/standard/clause/defects; workflow queue/export/apply/import chuyển vào drawer **NDT Requests**; một report ghi qua `POST /qc/inspections:record` | Tách "điều phối request" khỏi "nhập báo cáo" — hai công việc khác nhau. Không thêm bảng NDT: dùng `qc_inspection`/`qc_inspection_result`; mỗi method một report, không gộp 6 method vào một số báo cáo. Report trùng số cùng joint/method là replay, khác joint/method là 422. |
+| **D30** | Đóng băng cột request/header (05/12/2026): 6 ô `fitUpRequestNo/Date/Remark`, `visualRequestNo/Date/Remark` và 3 ô `ndtRequestNo/Date/Remark` bị từ chối với `422 validation_failed` (fieldErrors); `PATCH /data-control/rows` không còn ghi `qc_inspection` hay `qc_ndt_request`; desktop không đánh dấu các ô này editable | `qc_inspection` là evidence append-only (trigger DB chặn mọi UPDATE), còn header NDT là tài nguyên dùng chung cho mọi joint trong request — sửa từ một dòng lưới phải đổi tất cả; sửa request qua màn Request NDT, sửa request QC qua endpoint amend mới |
+| **D31** | Chuẩn hoá joint/requirement (05/12/2026): `joint` + `spool` canonical (0026/0039), `joint_ndt_requirement` numeric là **nguồn số duy nhất** với trigger `0039` đồng bộ mọi writer (`'1'` = 100%, ô mơ hồ `needs_review`), `inspector_user_id` FK theo tài khoản thao tác (0028 + ghi), amend 2 bước maker-checker (0029/0038), `qc_inspection.attempt_no` (0034), `GET /qc/orphan-joints` | Không còn parser phần trăm thứ hai trong service: Data Control, QC summary, NDT request và Weld Summary đều đọc cùng phép chiếu số qua `wms_core::quality::required_methods` (LAM closes on UT). Trigger thay vì service sync vì fixture SQL/import đều phải giữ bất biến. Inspector free-text của file nhà thầu bị bỏ qua + warning: người nhập là inspector của hồ sơ. Orphan chỉ đọc để người quyết, không tạo joint giả |
 
 ### 7.2 Những chỗ **không chắc**, cần người khác xác nhận
 

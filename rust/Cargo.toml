@@ -29,6 +29,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 # QC qualification ranges compare measured values against certificate bounds
 # (.NET decimal parity, e.g. 12.1 vs 12 must not drift). Keep it in ONE place
 # here; crates reference rust_decimal.workspace = true.

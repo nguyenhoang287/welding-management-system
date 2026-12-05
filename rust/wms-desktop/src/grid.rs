@@ -162,7 +162,6 @@ pub(crate) fn fill_plan(
                 joint_no: row.joint_no.clone(),
                 version: row.version,
                 values,
-                reason: None,
             })
         })
         .collect()
@@ -373,7 +372,6 @@ pub(crate) fn cell_patch(
             key.to_string(),
             (!cleaned.is_empty()).then(|| cleaned.to_string()),
         )]),
-        reason: None,
     })
 }
 
@@ -440,7 +438,6 @@ pub(crate) fn plan_paste(
             joint_no: rows[row_index].joint_no.clone(),
             version: rows[row_index].version,
             values,
-            reason: None,
         })
         .collect();
     plan

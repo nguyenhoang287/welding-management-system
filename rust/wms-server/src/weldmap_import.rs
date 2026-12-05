@@ -105,6 +105,7 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
     let batch_id: i64 = batch_row.get("id");
 
     let mut operations: BTreeMap<String, Value> = BTreeMap::new();
+    let mut source_rows: Vec<(i32, String, String, String, Value)> = Vec::new();
     for (index, row) in parsed.rows.iter().enumerate() {
         let drawing = row
             .values
@@ -113,27 +114,17 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
             .trim();
         let joint = row.values.get("JointNo").map_or("", String::as_str).trim();
         let source_row = row.source_row as i32;
-        crate::db::query(
-            "INSERT INTO qac_source_row (
-                project_id, batch_id, source_row, piece_mark_no, weld_map_drawing_no,
-                joint_no, fields_json, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5::citext, $6::citext, $7::jsonb, $8, $8)",
-        )
-        .bind(project_id)
-        .bind(batch_id)
-        .bind(source_row)
-        .bind(
+        source_rows.push((
+            source_row,
             row.values
                 .get("PieceMarkNo")
                 .map_or("", String::as_str)
-                .trim(),
-        )
-        .bind(drawing)
-        .bind(joint)
-        .bind(weldmap_parser::fields_json(row))
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
+                .trim()
+                .to_string(),
+            drawing.to_string(),
+            joint.to_string(),
+            weldmap_parser::fields_json(row),
+        ));
 
         let mut query = crate::db::query(
             "INSERT INTO weld_map_row (
@@ -159,6 +150,9 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
             );
         let inserted_row: crate::db::PgRow = query.fetch_one(&mut *tx).await?;
         let inserted_id: i64 = inserted_row.get("id");
+        // One UPDATE per row instead of one per canonical column.
+        let mut assignments: Vec<String> = Vec::new();
+        let mut values: Vec<&String> = Vec::new();
         for (field, value) in &row.values {
             if matches!(
                 field.as_str(),
@@ -171,12 +165,20 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
             let Some(column) = wms_core::project_control::db_column(field) else {
                 continue;
             };
-            let sql = format!("UPDATE weld_map_row SET {column} = $1 WHERE id = $2");
-            crate::db::query(&sql)
-                .bind(value)
-                .bind(inserted_id)
-                .execute(&mut *tx)
-                .await?;
+            assignments.push(format!("{column} = ${}", values.len() + 1));
+            values.push(value);
+        }
+        if !assignments.is_empty() {
+            let sql = format!(
+                "UPDATE weld_map_row SET {} WHERE id = ${}",
+                assignments.join(", "),
+                values.len() + 1
+            );
+            let mut query = crate::db::query(&sql);
+            for value in values {
+                query = query.bind(value);
+            }
+            query.bind(inserted_id).execute(&mut *tx).await?;
         }
         operations.insert(
             format!("row-{}", index + 1),
@@ -184,6 +186,45 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
         );
     }
 
+    // Source rows are plain inserts: one multi-row VALUES per 200 rows.
+    for chunk in source_rows.chunks(200) {
+        let mut sql = String::from(
+            "INSERT INTO qac_source_row (
+                project_id, batch_id, source_row, piece_mark_no, weld_map_drawing_no,
+                joint_no, fields_json, created_by, updated_by) VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = index * 9 + 1;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}::citext, ${}::citext, ${}::jsonb, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8
+            ));
+        }
+        let mut query = crate::db::query(&sql);
+        for (source_row, piece_mark, drawing, joint, fields) in chunk {
+            query = query
+                .bind(project_id)
+                .bind(batch_id)
+                .bind(*source_row)
+                .bind(piece_mark.as_str())
+                .bind(drawing.as_str())
+                .bind(joint.as_str())
+                .bind(fields.clone())
+                .bind(user.id)
+                .bind(user.id);
+        }
+        query.execute(&mut *tx).await?;
+    }
     crate::audit::record(
         &mut tx,
         crate::audit::AuditRecord {

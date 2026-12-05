@@ -28,49 +28,34 @@ pub struct RequestQuery {
     pub format: Option<String>,
 }
 
-fn decimal_of(value: &str) -> Option<Decimal> {
-    value.trim().trim_end_matches('%').parse::<Decimal>().ok()
-}
-
-/// The method+coverage list a weld map asks for. Kept in sync with the QC
-/// slice's `joint_required_methods`: both read the newest row's percentages.
+/// The method+coverage list a joint's weld map asks for, read from the numeric
+/// projection that every other reader uses. The legacy LAM column closes on a
+/// UT examination, so it contributes the UT coverage — the same rule as
+/// `wms_core::quality::inspection_method`. An ambiguous cell is skipped instead
+/// of being guessed.
 async fn required(
     tx: &mut PgConnection,
     project_id: i64,
     drawing: &str,
     joint: &str,
 ) -> ApiResult<Vec<(InspectionMethod, Option<Decimal>)>> {
-    let row = crate::db::query(
-        "SELECT DISTINCT ON (weld_map_drawing_no, joint_no)
-                utlam_percent, ut_percent, mt_percent, rt_percent, pt_percent, paut_percent
-         FROM weld_map_row
-         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
-         ORDER BY weld_map_drawing_no, joint_no, id DESC",
-    )
-    .bind(project_id)
-    .bind(drawing)
-    .bind(joint)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
-        return Ok(Vec::new());
-    };
-    let need = |a: Option<String>, b: Option<String>| -> Option<Decimal> {
-        [a, b]
-            .into_iter()
-            .filter_map(|value| value.and_then(|text| decimal_of(&text)))
-            .find(|value| *value > Decimal::ZERO)
+    let requirements = crate::qc_requirements::load(&mut *tx, project_id, drawing, joint).await?;
+    let coverage = |method: &str| -> Option<Decimal> {
+        requirements
+            .iter()
+            .filter(|requirement| requirement.method == method && !requirement.needs_review)
+            .filter_map(|requirement| requirement.percent)
+            .find(|percent| *percent > Decimal::ZERO)
     };
     let mut out = Vec::new();
+    // The customer workbook asks for UT at the LAM rate when it carries both.
+    let ut = coverage("LAM").or_else(|| coverage("UT"));
     for (method, percent) in [
-        (
-            InspectionMethod::UT,
-            need(row.get("utlam_percent"), row.get("ut_percent")),
-        ),
-        (InspectionMethod::MT, need(row.get("mt_percent"), None)),
-        (InspectionMethod::RT, need(row.get("rt_percent"), None)),
-        (InspectionMethod::PT, need(row.get("pt_percent"), None)),
-        (InspectionMethod::PAUT, need(row.get("paut_percent"), None)),
+        (InspectionMethod::UT, ut),
+        (InspectionMethod::MT, coverage("MT")),
+        (InspectionMethod::RT, coverage("RT")),
+        (InspectionMethod::PT, coverage("PT")),
+        (InspectionMethod::PAUT, coverage("PAUT")),
     ] {
         if percent.is_some() {
             out.push((method, percent));
@@ -203,7 +188,7 @@ pub async fn create(
     }
     let request_date = request
         .request_date
-        .unwrap_or_else(|| chrono::Local::now().date_naive());
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
 
     let mut tx = pool.begin().await?;
     let request_no = match request.request_no.as_deref().map(str::trim) {
@@ -241,8 +226,9 @@ pub async fn create(
     }
 
     let header_id: i64 = crate::db::query(
-        "INSERT INTO qc_ndt_request(project_id, request_no, request_date, issued_to, notes, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6) RETURNING id",
+        "INSERT INTO qc_ndt_request(project_id, request_no, request_date, issued_to, notes, created_by,
+                                   issued_to_user_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$6) RETURNING id",
     )
     .bind(project.id)
     .bind(&request_no)
@@ -283,8 +269,15 @@ pub async fn create(
             crate::db::query(
                 "INSERT INTO qc_inspection
                     (request_id, project_id, weld_map_drawing_no, joint_no, method,
-                     request_date, request_no, coverage_percent, ndt_request_id, created_by)
-                 VALUES ($1,$2,$3::citext,$4::citext,$5,$6,$7,$8,$9,$10)",
+                     request_date, request_no, coverage_percent, ndt_request_id,
+                     attempt_no, created_by)
+                 VALUES ($1,$2,$3::citext,$4::citext,$5,$6,$7,$8,$9,
+                         COALESCE((SELECT max(attempt_no) FROM qc_inspection
+                                   WHERE project_id = $2
+                                     AND weld_map_drawing_no = $3::citext
+                                     AND joint_no = $4::citext
+                                     AND method = $5), 0) + 1,
+                         $10)",
             )
             .bind(request_id)
             .bind(project.id)
@@ -454,7 +447,7 @@ pub async fn apply(
                 joint_no: &joint,
                 stage: JointStage::NDT,
                 status: verdict,
-                event_date: chrono::Local::now().date_naive(),
+                event_date: chrono::Utc::now().date_naive(),
                 welder_id: None,
                 notes: Some(&format!("Applied from {}", dto.request_no)),
                 user,

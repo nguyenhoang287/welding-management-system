@@ -209,6 +209,33 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
     let mut seen_reports: BTreeMap<String, usize> = BTreeMap::new();
     let mut started = false;
 
+    // The inspector is the account that imports the file (the NDT contractor),
+    // stored as a user reference; the workbook's free-text inspector columns
+    // would otherwise overwrite that truth. Say so instead of dropping cells
+    // silently, and name unknown columns the same way.
+    let mut warnings = Vec::new();
+    for (field, header) in COLUMNS {
+        if matches!(field, "inspector" | "resultInspector") && index.contains_key(field) {
+            warnings.push(format!(
+                "Column '{header}' is ignored: the inspector is the account that imports the file."
+            ));
+        }
+    }
+    let known_headers: Vec<String> = COLUMNS
+        .iter()
+        .map(|(_, header)| ImportCells::header_key(Some(header)).1)
+        .collect();
+    for cell in &grid.rows[header_row].cells {
+        let text = ImportCells::text(cell.as_ref());
+        if text.trim().is_empty() {
+            continue;
+        }
+        let joined = ImportCells::header_key(Some(&text)).1;
+        if !known_headers.contains(&joined) {
+            warnings.push(format!("Unknown column '{text}' is ignored."));
+        }
+    }
+
     for row in grid.rows.iter().skip(header_row + 1) {
         let source_row = row.source_row;
         if row
@@ -258,7 +285,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
                 method: Some(method.clone()),
                 request_date,
                 request_no: ImportCells::blank(read(&row.cells, &index, "requestNo")),
-                inspector: ImportCells::blank(read(&row.cells, &index, "inspector")),
+                inspector: None,
                 coverage_percent: coverage,
                 notes: ImportCells::blank(read(&row.cells, &index, "notes")),
             }))
@@ -276,7 +303,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
                     result: result
                         .clone()
                         .or(Some(InspectionResults::PENDING.to_string())),
-                    inspector: ImportCells::blank(read(&row.cells, &index, "resultInspector")),
+                    inspector: None,
                     notes: ImportCells::blank(read(&row.cells, &index, "resultNotes")),
                 }))
             {
@@ -331,7 +358,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
             method,
             request_date: request_date.unwrap_or_else(|| NaiveDate::from_ymd_opt(1, 1, 1).unwrap()),
             request_no: ImportCells::blank(read(&row.cells, &index, "requestNo")),
-            inspector: ImportCells::blank(read(&row.cells, &index, "inspector")),
+            inspector: None,
             coverage_percent: coverage,
             notes: ImportCells::blank(read(&row.cells, &index, "notes")),
             carry_result,
@@ -340,7 +367,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
             acceptance_standard: standard,
             acceptance_clause: clause,
             result,
-            result_inspector: ImportCells::blank(read(&row.cells, &index, "resultInspector")),
+            result_inspector: None,
             result_notes: ImportCells::blank(read(&row.cells, &index, "resultNotes")),
             defects: Vec::new(),
         });
@@ -462,7 +489,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
         requests,
         orphan_defects,
         issues,
-        warnings: Vec::new(),
+        warnings,
         error: None,
     }
 }

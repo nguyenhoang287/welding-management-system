@@ -628,6 +628,7 @@ pub struct ProjectRow {
     pub client: String,
     pub location: String,
     pub site: String,
+    pub timezone: String,
     pub id_prefix: String,
     pub id_width: i32,
     pub cert_no_prefix: String,
@@ -637,7 +638,7 @@ pub struct ProjectRow {
     pub version: i32,
 }
 
-const PROJECT_COLUMNS: &str = "id, org_id, code, name, client, location, site, \
+const PROJECT_COLUMNS: &str = "id, org_id, code, name, client, location, site, timezone, \
      id_prefix, id_width, cert_no_prefix, cert_no_width, updated_at, updated_by, version";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -984,6 +985,7 @@ mod tests {
     #[test]
     fn the_project_row_maps_the_summary_shape_the_client_reads() {
         let row = ProjectRow {
+            timezone: "Asia/Ho_Chi_Minh".into(),
             id: 9,
             org_id: 1,
             code: "W2M".into(),

@@ -158,6 +158,13 @@ async fn the_published_catalogue_describes_only_routes_the_router_answers() {
                 .replace("{uploadId}", "u1")
                 .replace("{sha256}", "a")
                 .replace("{alertKey}", "k");
+            // The amendment apply route is a whole-segment tail (id:apply);
+            // the generic {tail} probe needs the verb to reach the handler.
+            let concrete = if path.contains("/qc/amendments/{tail}") {
+                concrete.replace("/amendments/1", "/amendments/1:apply")
+            } else {
+                concrete
+            };
             let method = match verb.as_str() {
                 "get" => Method::GET,
                 "post" => Method::POST,

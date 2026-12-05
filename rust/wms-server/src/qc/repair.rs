@@ -267,7 +267,7 @@ pub async fn create_repair(
     );
 
     let inserted = crate::db::query(
-        "INSERT INTO qc_repair (inspection_id, project_id, weld_map_drawing_no, joint_no,
+        "INSERT INTO qc_repair (result_id, project_id, weld_map_drawing_no, joint_no,
                 repair_date, welder_id, wps_revision_id, certificate_id,
                 required_reexam_method, notes, created_by)
          VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11)

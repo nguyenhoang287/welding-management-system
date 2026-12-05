@@ -20,7 +20,7 @@ pub(crate) async fn append_report_defects(
     for defect in defects {
         let exists: i64 = crate::db::query_scalar(
             "SELECT count(*) FROM qc_inspection_defect
-             WHERE inspection_id = $1 AND defect_type = $2 AND location = $3
+             WHERE result_id = $1 AND defect_type = $2 AND location = $3
                AND size IS NOT DISTINCT FROM $4
                AND length IS NOT DISTINCT FROM $5
                AND unit IS NOT DISTINCT FROM $6
@@ -71,11 +71,11 @@ pub async fn list_defects(
     let mut conn = pool.acquire().await?;
     let inspection = read_inspection(&mut conn, project.id, inspection_id).await?;
     let rows = crate::db::query(
-        "SELECT d.id, d.inspection_id, d.defect_type, d.location, d.size, d.length,
+        "SELECT d.id, d.result_id AS inspection_id, d.defect_type, d.location, d.size, d.length,
                 d.unit, d.notes, d.created_at, d.created_by, u.display_name AS created_by_name
          FROM qc_inspection_defect d
          LEFT JOIN app_user u ON u.id = d.created_by
-         WHERE d.project_id = $1 AND d.inspection_id = $2
+         WHERE d.project_id = $1 AND d.result_id = $2
          ORDER BY d.id",
     )
     .bind(project.id)
@@ -122,7 +122,7 @@ pub async fn add_defect(
         ));
     };
     let inserted = crate::db::query(
-        "INSERT INTO qc_inspection_defect (inspection_id, project_id, defect_type, location,
+        "INSERT INTO qc_inspection_defect (result_id, project_id, defect_type, location,
                 size, length, unit, notes, created_by)
          SELECT $2, r.project_id, $3, $4, $5, $6, $7, $8, $9
          FROM qc_inspection_result r WHERE r.id = $2
@@ -142,7 +142,7 @@ pub async fn add_defect(
     let id: i64 = inserted.get("id");
 
     let after = crate::db::query(
-        "SELECT d.id, d.inspection_id, d.defect_type, d.location, d.size, d.length,
+        "SELECT d.id, d.result_id AS inspection_id, d.defect_type, d.location, d.size, d.length,
                 d.unit, d.notes, d.created_at, d.created_by, u.display_name AS created_by_name
          FROM qc_inspection_defect d
          LEFT JOIN app_user u ON u.id = d.created_by

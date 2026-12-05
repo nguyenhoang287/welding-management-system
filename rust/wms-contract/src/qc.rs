@@ -1,4 +1,4 @@
-use crate::time::{serialize as wire_time, serialize_opt as opt_wire_time};
+use crate::time::serialize as wire_time;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,7 @@ pub struct CreateInspectionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inspector: Option<String>,
     #[serde(rename = "coveragePercent", skip_serializing_if = "Option::is_none")]
-    pub coverage_percent: Option<f64>,
+    pub coverage_percent: Option<Decimal>,
     #[serde(rename = "reexamRepairId", skip_serializing_if = "Option::is_none")]
     pub reexam_repair_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,7 +123,7 @@ pub struct RecordInspectionReportRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(rename = "coveragePercent", skip_serializing_if = "Option::is_none")]
-    pub coverage_percent: Option<f64>,
+    pub coverage_percent: Option<Decimal>,
     #[serde(default)]
     pub defects: Vec<NewInspectionDefect>,
 }
@@ -250,7 +250,7 @@ pub struct InspectionDto {
     #[serde(rename = "createdByName")]
     pub created_by_name: Option<String>,
     #[serde(rename = "createdAt")]
-    #[serde(serialize_with = "wire_time")]
+    #[serde(serialize_with = "crate::time::serialize")]
     pub created_at: DateTime<Utc>,
 }
 
@@ -458,7 +458,7 @@ pub struct JobApprovalDto {
     #[serde(rename = "approvedByName")]
     pub approved_by_name: Option<String>,
     #[serde(rename = "approvedAt")]
-    #[serde(serialize_with = "opt_wire_time")]
+    #[serde(serialize_with = "crate::time::serialize_opt")]
     pub approved_at: Option<DateTime<Utc>>,
     #[serde(rename = "decisionNote", skip_serializing_if = "Option::is_none")]
     pub decision_note: Option<String>,
@@ -578,6 +578,62 @@ pub fn approval_blockers(
     blockers
 }
 
+/// Propose a correction to an existing result. The old fact stays untouched;
+/// a checker must apply the amendment in a second, separate step.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateAmendmentRequest {
+    #[serde(rename = "inspectionId")]
+    pub inspection_id: i64,
+    pub reason: String,
+    #[serde(rename = "reportNo", default)]
+    pub report_no: Option<String>,
+    #[serde(rename = "inspectionDate", default)]
+    pub inspection_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(rename = "acceptanceStandard", default)]
+    pub acceptance_standard: Option<String>,
+    #[serde(rename = "acceptanceClause", default)]
+    pub acceptance_clause: Option<String>,
+    #[serde(rename = "inspectorUserId", default)]
+    pub inspector_user_id: Option<i64>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(rename = "coveragePercent", default)]
+    pub coverage_percent: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DecideAmendmentRequest {
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AmendmentDto {
+    pub id: i64,
+    #[serde(rename = "inspectionId")]
+    pub inspection_id: i64,
+    #[serde(rename = "resultId")]
+    pub result_id: i64,
+    pub status: String,
+    pub reason: String,
+    #[serde(rename = "proposedBy")]
+    pub proposed_by: i64,
+    #[serde(rename = "proposedAt", serialize_with = "wire_time")]
+    pub proposed_at: DateTime<Utc>,
+    #[serde(rename = "decidedBy", skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<i64>,
+    #[serde(
+        rename = "decidedAt",
+        serialize_with = "crate::time::serialize_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(rename = "decisionNote", skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    pub before: serde_json::Value,
+    pub after: serde_json::Value,
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,4 +774,20 @@ pub struct ApplyNdtRequestResult {
     pub failed: i32,
     #[serde(rename = "notReady")]
     pub not_ready: Vec<String>,
+}
+
+/// One joint that still carries QC evidence without a row in the canonical
+/// `joint` catalogue. The QC tables are append-only and predate the parent
+/// table (`0026`); the parent trigger now refuses new orphans, so this queue
+/// is a review list that only shrinks — never something a write creates.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OrphanJointDto {
+    #[serde(rename = "weldMapDrawingNo")]
+    pub weld_map_drawing_no: String,
+    #[serde(rename = "jointNo")]
+    pub joint_no: String,
+    /// The QC tables that still hold rows for this natural key, sorted.
+    pub sources: Vec<String>,
+    #[serde(rename = "recordCount")]
+    pub record_count: i64,
 }

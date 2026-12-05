@@ -76,15 +76,15 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::Serialize;
 use wms_contract::qc::{
-    AddDefectRequest, ApproveJobRequest, CheckQualificationRequest, CreateInspectionRequest,
-    CreateJobApprovalRequest, CreateRepairRequest, DefectDto, HoldDto, InspectionDto,
-    InspectionMethod, InspectionResult, JobApprovalDto, JobApprovalEvidenceDto,
-    JobApprovalSnapshotJointDto, JointQcSummaryDto, MethodSummaryDto, NewInspectionDefect,
-    QualificationDto, RecordInspectionReportRequest, RecordInspectionResultRequest,
-    ReleaseHoldRequest, RepairDto, SetHoldRequest,
+    AddDefectRequest, AmendmentDto, ApproveJobRequest, CheckQualificationRequest,
+    CreateAmendmentRequest, CreateInspectionRequest, CreateJobApprovalRequest, CreateRepairRequest,
+    DecideAmendmentRequest, DefectDto, HoldDto, InspectionDto, InspectionMethod, InspectionResult,
+    JobApprovalDto, JobApprovalEvidenceDto, JobApprovalSnapshotJointDto, JointQcSummaryDto,
+    MethodSummaryDto, NewInspectionDefect, QualificationDto, RecordInspectionReportRequest,
+    RecordInspectionResultRequest, ReleaseHoldRequest, RepairDto, SetHoldRequest,
 };
 use wms_core::quality::{
-    InspectionDefectInput, InspectionEvidenceInput, InspectionLifecycleRules, InspectionMethods,
+    InspectionDefectInput, InspectionEvidenceInput, InspectionLifecycleRules,
     InspectionRequestInput, InspectionResultInput, InspectionResults, JobApprovalInput,
     JobApprovalRules, JointQcEvidence, QcHoldInput, QcHoldTargets, QcRepairInput,
     QualificationDecision, QualificationJobInput, QualificationRangeInput, QualificationRangeRules,
@@ -100,10 +100,12 @@ use crate::permission_gate::PermissionMap;
 use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 
+mod amendment;
 mod approval;
 mod defect;
 mod hold;
 mod inspection;
+mod orphan;
 mod repair;
 
 #[cfg(test)]
@@ -115,6 +117,7 @@ pub(crate) use hold::joint_open_holds;
 pub use hold::{joint_summary, list_holds, release_hold, set_hold};
 pub(crate) use inspection::insert_request;
 pub use inspection::{create_request, list_inspections, record_report, record_result};
+pub use orphan::{OrphanListQuery, list_orphan_joints};
 pub use repair::{check_qualification, create_repair};
 
 // ---------------------------------------------------------------- envelopes
@@ -547,7 +550,7 @@ fn to_inspection_dto(row: &InspectionRow) -> ApiResult<InspectionDto> {
     })
 }
 
-const REPAIR_SELECT: &str = "rp.id, rp.inspection_id, rp.project_id, rp.weld_map_drawing_no, \
+const REPAIR_SELECT: &str = "rp.id, rp.result_id AS inspection_id, rp.project_id, rp.weld_map_drawing_no, \
      rp.joint_no, rp.repair_date, rp.welder_id, w.name AS welder_name, rp.wps_revision_id, \
      d.wps_no, rev.revision AS wps_revision, rp.certificate_id, c.code AS certificate_code, \
      rp.required_reexam_method, rp.reexam_inspection_id, rp.notes, rp.created_at, \
@@ -906,18 +909,18 @@ async fn joint_evidence(
     let rows = crate::db::query(
         "SELECT i.method, COALESCE(r.result, 'Pending') AS result,
                 (SELECT count(*)::int FROM qc_repair rp
-                 WHERE rp.inspection_id = r.id
+                 WHERE rp.result_id = r.id
                    AND NOT EXISTS (SELECT 1 FROM qc_inspection ri WHERE ri.id = rp.reexam_inspection_id)
                 ) AS open_repairs,
                 (SELECT count(*)::int FROM qc_repair rp
-                 WHERE rp.inspection_id = r.id
+                 WHERE rp.result_id = r.id
                    AND EXISTS (SELECT 1 FROM qc_inspection ri
                                LEFT JOIN qc_inspection_result rr ON rr.inspection_id = ri.id
                                WHERE ri.id = rp.reexam_inspection_id
                                  AND COALESCE(rr.result, 'Pending') <> 'Accept')
                 ) AS pending_reexams,
                 (SELECT count(*)::int FROM qc_repair rp
-                 WHERE rp.inspection_id = r.id
+                 WHERE rp.result_id = r.id
                    AND EXISTS (SELECT 1 FROM qc_inspection ri
                                JOIN qc_inspection_result rr ON rr.inspection_id = ri.id
                                WHERE ri.id = rp.reexam_inspection_id AND rr.result = 'Accept')
@@ -957,56 +960,21 @@ async fn joint_evidence(
     })
 }
 
-/// The required NDT methods of one joint, read from the newest weld-map row's
-/// percentage columns — `ListJointMethods`. A blank or unparsable percentage
-/// is "not required", never "required with an unknown extent"; the summary
-/// treats an empty required list as NOT complete (an empty checklist is not
-/// evidence that nothing was required).
+/// The required NDT methods of one joint, read from the numeric projection
+/// (`joint_ndt_requirement`) through the one pure rule in `wms-core` — the
+/// same rule the Data Control grid and the Weld Summary use. An ambiguous
+/// legacy cell is "to review", never "required with an unknown extent"; the
+/// summary treats an empty required list as NOT complete (an empty checklist
+/// is not evidence that nothing was required).
 async fn joint_required_methods(
     executor: &mut PgConnection,
     project_id: i64,
     drawing_no: &str,
     joint_no: &str,
 ) -> ApiResult<Vec<String>> {
-    let row = crate::db::query(
-        "SELECT DISTINCT ON (m.weld_map_drawing_no, m.joint_no)
-                m.utlam_percent, m.ut_percent, m.mt_percent, m.rt_percent,
-                m.pt_percent, m.paut_percent, m.id
-         FROM weld_map_row m
-         WHERE m.project_id = $1 AND m.weld_map_drawing_no = $2::citext
-           AND m.joint_no = $3::citext
-         ORDER BY m.weld_map_drawing_no, m.joint_no, m.id DESC",
-    )
-    .bind(project_id)
-    .bind(drawing_no)
-    .bind(joint_no)
-    .fetch_optional(&mut *executor)
-    .await?;
-    let Some(row) = row else {
-        return Ok(Vec::new());
-    };
-    let required = |column: &str| -> bool {
-        let text = row.get::<Option<String>, _>(column);
-        parse_invariant_decimal(text.as_deref().map(|text| text.trim_end_matches('%')))
-            .is_some_and(|percent| percent > Decimal::ZERO)
-    };
-    let mut methods = Vec::new();
-    if required("utlam_percent") || required("ut_percent") {
-        methods.push(InspectionMethods::UT.to_string());
-    }
-    if required("mt_percent") {
-        methods.push(InspectionMethods::MT.to_string());
-    }
-    if required("rt_percent") {
-        methods.push(InspectionMethods::RT.to_string());
-    }
-    if required("pt_percent") {
-        methods.push(InspectionMethods::PT.to_string());
-    }
-    if required("paut_percent") {
-        methods.push(InspectionMethods::PAUT.to_string());
-    }
-    Ok(methods)
+    let requirements =
+        crate::qc_requirements::load(&mut *executor, project_id, drawing_no, joint_no).await?;
+    Ok(wms_core::quality::required_methods(&requirements))
 }
 
 fn summary_dto(
@@ -1226,6 +1194,15 @@ pub(crate) fn map_qc_write_error(error: crate::db::Error, report_no: Option<&str
         && database_error.is_unique_violation()
     {
         let constraint = database_error.constraint().unwrap_or("");
+        if database_error
+            .message()
+            .contains("Report number already belongs to a")
+        {
+            return ApiError::unique_violation(
+                Some("reportNo"),
+                "This report number already belongs to a different kind of QC record.",
+            );
+        }
         match constraint {
             "uq_qc_inspection_result_report_key"
             | "idx_qc_inspection_result_report"
@@ -1239,6 +1216,11 @@ pub(crate) fn map_qc_write_error(error: crate::db::Error, report_no: Option<&str
                         }
                         None => "This inspection already has a result.".to_string(),
                     },
+                );
+            }
+            "uq_qc_inspection_attempt" => {
+                return ApiError::rejected_by_rule(
+                    "This inspection attempt was created concurrently; retry the write.",
                 );
             }
             "qc_repair_inspection_id_key" => {
@@ -1566,10 +1548,13 @@ pub async fn import_inspections(
         false,
     )
     .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    use sha2::Digest;
+    let source_sha256 = hex::encode(sha2::Sha256::digest(source.content));
     crate::qc_import_service::import_workbook(
         pool,
         project,
         source.file_name,
+        &source_sha256,
         &grid,
         defects.as_ref(),
         user,
@@ -1664,6 +1649,7 @@ pub async fn export_register(
             });
         }
     }
+    let data_rows = rows.len().saturating_sub(1) as i32;
     let grid = wms_core::imports::Grid {
         sheet_name: wms_core::imports::qc_import::SHEET.to_string(),
         rows,
@@ -1735,7 +1721,12 @@ pub async fn export_register(
     } else {
         format!("qc-inspections-{}.xlsx", project.code)
     };
-    Ok(QcFileExport::register(content, file_name))
+    let mut export = QcFileExport::register(content, file_name);
+    export.row_count = data_rows;
+    export.revision = chrono::Utc::now().format("%Y%m%d%H%M").to_string();
+    export.discipline = "QC".to_string();
+    export.template = Some(if template { "true" } else { "xlsx" }.to_string());
+    Ok(export)
 }
 
 /// The filters of the QC register report, grouped so the handler signature
@@ -1920,10 +1911,6 @@ pub(crate) fn clean_shared(value: Option<&str>) -> Option<String> {
     clean(value)
 }
 
-pub(crate) fn decimal_to_f64(value: rust_decimal::Decimal) -> f64 {
-    value.to_f64().unwrap_or_default()
-}
-
 pub(crate) fn map_qc_write_error_shared(
     error: crate::db::Error,
     report_no: Option<&str>,
@@ -2097,6 +2084,7 @@ qc_action_tail!(QcResultTail, "result");
 qc_action_tail!(QcReleaseTail, "release");
 qc_action_tail!(QcQualificationTail, "qualification");
 qc_action_tail!(QcApproveTail, "approve");
+qc_action_tail!(QcAmendmentApplyTail, "apply");
 
 /// The plain `{id}` tail — the defect and repair sub-routes, whose last
 /// PARAMETER is the row id even when the last URL SEGMENT is the literal
@@ -2177,6 +2165,71 @@ pub async fn list_qc_inspections(
         .map(axum::Json)
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct AmendmentListQuery {
+    #[serde(rename = "inspectionId", default)]
+    pub inspection_id: Option<i64>,
+}
+
+pub async fn propose_qc_amendment(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    QcCode(code): QcCode,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<PermissionMap>,
+    ApiJson(request): ApiJson<CreateAmendmentRequest>,
+) -> ApiResult<(
+    axum::http::StatusCode,
+    axum::Json<crate::materials::MutationBody<AmendmentDto>>,
+)> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = project_of(&state.pool, &code, &user).await?;
+    let data = amendment::propose(&state.pool, &project, &request, &user, &map).await?;
+    Ok((
+        axum::http::StatusCode::CREATED,
+        axum::Json(crate::materials::MutationBody::committed(
+            crate::materials::new_operation_id(),
+            data,
+        )),
+    ))
+}
+
+pub async fn apply_qc_amendment(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    QcCode(code): QcCode,
+    QcAmendmentApplyTail(id): QcAmendmentApplyTail,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<PermissionMap>,
+    ApiJson(request): ApiJson<DecideAmendmentRequest>,
+) -> ApiResult<(
+    axum::http::StatusCode,
+    axum::Json<crate::materials::MutationBody<AmendmentDto>>,
+)> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = project_of(&state.pool, &code, &user).await?;
+    let data = amendment::apply(&state.pool, &project, id, &request, &user, &map).await?;
+    Ok((
+        axum::http::StatusCode::CREATED,
+        axum::Json(crate::materials::MutationBody::committed(
+            crate::materials::new_operation_id(),
+            data,
+        )),
+    ))
+}
+
+pub async fn list_qc_amendments(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    QcCode(code): QcCode,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<PermissionMap>,
+    ApiQuery(query): ApiQuery<AmendmentListQuery>,
+) -> ApiResult<axum::Json<Vec<AmendmentDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = project_of(&state.pool, &code, &user).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::QUALITY_VIEW)?;
+    Ok(axum::Json(
+        amendment::list(&state.pool, &project, query.inspection_id).await?,
+    ))
+}
 pub async fn create_qc_inspection(
     axum::extract::State(state): axum::extract::State<AppState>,
     QcCode(code): QcCode,
@@ -2387,6 +2440,21 @@ pub async fn list_qc_holds(
         .map(axum::Json)
 }
 
+/// `GET /qc/orphan-joints` — evidence rows whose joint is not in the catalogue.
+pub async fn list_qc_orphan_joints(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    QcCode(code): QcCode,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<PermissionMap>,
+    ApiQuery(query): ApiQuery<OrphanListQuery>,
+) -> ApiResult<axum::Json<QcPaged<wms_contract::qc::OrphanJointDto>>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = project_of(&state.pool, &code, &user).await?;
+    list_orphan_joints(&state.pool, &project, &query, &user, &map)
+        .await
+        .map(axum::Json)
+}
+
 pub async fn get_joint_qc_summary(
     axum::extract::State(state): axum::extract::State<AppState>,
     QcCode(code): QcCode,
@@ -2558,6 +2626,9 @@ pub async fn export_qc_inspections(
     let user = require_user(user.map(axum::Extension))?;
     let project = project_of(&state.pool, &code, &user).await?;
     let export = export_register(&state.pool, &project, query.template, &user, &map).await?;
+    if !query.template && state.config.enable_export_logging {
+        record_export(&state.pool, &project, &export, &user).await?;
+    }
     Ok(file_response(export))
 }
 

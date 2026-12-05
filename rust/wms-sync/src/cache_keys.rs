@@ -104,7 +104,7 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                 // The QC writes live under the shared qc prefix, so the joint
                 // summary is a cached read of that prefix. The workbook grids
                 // are a sibling route, not a child of /qc/.
-                "qc" => {
+                "qc" | "amendments" => {
                     prefixes.push(format!("/api/v1/projects/{code}/qc-grid"));
                     // A QC result feeds the 104-column Data Control and the
                     // Weld Summary roll-up too, not only the evidence screen.
@@ -114,7 +114,8 @@ pub fn invalidate_for(method: &str, path: &str, project_code: Option<&str>) -> V
                 // A Data Control patch can touch the weld map, a request
                 // header or a report document. Every view built over those
                 // facts is stale, not only the 104-column grid.
-                "data-control" => {
+                "data-control" | "data-control:import" | "rows:batch" => {
+                    prefixes.push(format!("/api/v1/projects/{code}/data-control"));
                     prefixes.push(format!("/api/v1/projects/{code}/weld-summary"));
                     prefixes.push(format!("/api/v1/projects/{code}/weld-map-rows"));
                     prefixes.push(format!("/api/v1/projects/{code}/joint-production"));
@@ -219,10 +220,20 @@ pub fn invalidate_for_entity(entity: &str, project_code: Option<&str>) -> Vec<St
         | "qc_inspection_defect"
         | "qc_repair"
         | "qc_hold_event"
-        | "qc_job_approval" => match project {
+        | "qc_job_approval"
+        | "qc_inspection_result_amendment"
+        | "qc_ndt_request"
+        | "report_document"
+        | "report_document_joint"
+        | "joint"
+        | "spool"
+        | "joint_ndt_requirement"
+        | "qc_import_batch" => match project {
             None => Vec::new(),
             Some(code) => vec![
                 format!("/api/v1/projects/{code}/qc"),
+                format!("/api/v1/projects/{code}/qc-grid"),
+                format!("/api/v1/projects/{code}/data-control"),
                 format!("/api/v1/projects/{code}/weld-summary"),
             ],
         },

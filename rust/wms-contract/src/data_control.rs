@@ -40,8 +40,11 @@ pub struct DataControlPatch {
     /// The version the editor read. A mismatch is a 409, not a silent merge.
     pub version: i32,
     pub values: BTreeMap<String, Option<String>>,
-    /// Required for append-only evidence edits (QC result/defect) so the new
-    /// attempt has a why; optional for ordinary metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+}
+
+/// Many row patches in one request. The server applies them in one transaction
+/// and rebuilds the read model once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataControlBatchPatch {
+    pub rows: Vec<DataControlPatch>,
 }

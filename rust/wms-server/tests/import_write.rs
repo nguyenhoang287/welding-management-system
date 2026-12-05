@@ -9,7 +9,6 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request as HttpRequest, StatusCode};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tower::util::ServiceExt;
 use wms_server::config::Config;
 use wms_server::db::{self, PgPool};
@@ -31,13 +30,12 @@ impl ScratchDatabase {
     }
 
     async fn prepare(&mut self, base_url: &str) -> String {
+        // Parallel tests in one binary share the pid, so the clock alone can
+        // collide on a fast machine; the UUID makes the name unique.
         self.name = format!(
             "wms_import_test_{}_{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_millis()
+            uuid::Uuid::new_v4().simple()
         );
         db::query(&format!("CREATE DATABASE {}", self.name))
             .execute(&self.admin)
@@ -536,5 +534,406 @@ async fn verify(pool: &PgPool, database_url: &str) -> Result<(), String> {
     .expect("count imported QC rows");
     assert_eq!(imported, 1, "the real-joint QC row must be stored");
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn register_import_chunks_keep_present_columns_and_counts() {
+    let Some((url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let migrations = scratch_migrations();
+    let result = std::panic::AssertUnwindSafe(async {
+        wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("apply real migrations");
+        chunk_contract(&pool, &url).await
+    })
+    .catch_unwind()
+    .await;
+    drop(pool);
+    database.cleanup().await;
+    let _ = result.expect("chunked register import contract");
+}
+
+fn workbook(headers: &[&str], rows: &[&[&str]]) -> Vec<u8> {
+    let mut grid_rows = vec![wms_core::imports::GridRow {
+        source_row: 1,
+        cells: headers.iter().map(|h| Some((*h).to_string())).collect(),
+    }];
+    for (index, row) in rows.iter().enumerate() {
+        grid_rows.push(wms_core::imports::GridRow {
+            source_row: index + 2,
+            cells: row.iter().map(|v| Some((*v).to_string())).collect(),
+        });
+    }
+    wms_file::write_grid(
+        "Sheet1",
+        &wms_core::imports::Grid {
+            sheet_name: "Sheet1".into(),
+            rows: grid_rows,
+        },
+    )
+    .expect("workbook")
+}
+
+async fn chunk_contract(pool: &PgPool, database_url: &str) -> Result<(), String> {
+    let org_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO org(code, name) VALUES ('CHK', 'Chunk test') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("org");
+    let admin_id = insert_admin(pool, org_id).await;
+    let project_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO project(org_id, code, name, field_sets)
+         VALUES ($1, 'CHK', 'Chunks', '{}'::jsonb) RETURNING id",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .expect("project");
+    db::query(
+        "INSERT INTO welder (org_id, name, status, created_at, updated_at, version)
+         VALUES ($1, 'Nguyen Van A', 'Active', now(), now(), 1)",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await
+    .expect("welder");
+    let _ = admin_id;
+    let tokens = wms_server::auth::Sessions::new(pool)
+        .sign_in("admin", TEST_PASSWORD, None)
+        .await
+        .expect("sign in");
+    let app = routes::router(wms_server::AppState::new(
+        pool.clone(),
+        Config {
+            database_url: database_url.into(),
+            bind: "127.0.0.1:0".into(),
+            migrations_dir: "db/migrations".into(),
+            enable_writes: true,
+            enable_export_logging: false,
+        },
+    ));
+    let token = &tokens.access_token;
+
+    // Materials: create two heats, then update one with only heat+qty present.
+    let materials = workbook(
+        &["Heat no", "MTC no", "Description", "Qty", "Unit"],
+        &[
+            &["H-1", "MTC-1", "Plate 10mm", "5", "pcs"],
+            &["H-2", "MTC-2", "Plate 12mm", "6", "pcs"],
+        ],
+    );
+    let (content_type, body) = multipart(&materials);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/CHK/materials:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let answer: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(answer["created"], json!(2), "{answer}");
+    assert_eq!(answer["updated"], json!(0), "{answer}");
+
+    let partial = workbook(&["Heat no", "Qty", "Unit"], &[&["H-1", "9", "pcs"]]);
+    let (content_type, body) = multipart(&partial);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/CHK/materials:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let answer: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(answer["created"], json!(0), "{answer}");
+    assert_eq!(answer["updated"], json!(1), "{answer}");
+    let (qty, description, version): (String, String, i32) = db::query_as(
+        "SELECT qty::text, description, version FROM material_item
+         WHERE project_id = $1 AND heat_no = 'H-1'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .expect("material row");
+    assert_eq!(qty, "9", "the file carried qty");
+    assert_eq!(
+        description, "Plate 10mm",
+        "the absent description must survive"
+    );
+    assert_eq!(version, 2, "one update");
+
+    // Drawings: create, then update the title only.
+    let drawings = workbook(
+        &["Number", "Revision", "Title", "Discipline"],
+        &[&["D-1", "A", "Original title", "Piping"]],
+    );
+    let (content_type, body) = multipart(&drawings);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/CHK/drawings:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let partial = workbook(
+        &["Number", "Revision", "Title"],
+        &[&["D-1", "A", "New title"]],
+    );
+    let (content_type, body) = multipart(&partial);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/CHK/drawings:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let answer: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(answer["updated"], json!(1), "{answer}");
+    let (title, discipline): (String, String) = db::query_as(
+        "SELECT title, discipline FROM drawing
+         WHERE project_id = $1 AND number = 'D-1' AND revision = 'A'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .expect("drawing row");
+    assert_eq!(title, "New title");
+    assert_eq!(discipline, "Piping", "the absent discipline must survive");
+
+    // Certificates: two new rows in one chunked insert.
+    let certificates = workbook(
+        &[
+            "Welder",
+            "Code",
+            "Discipline",
+            "Process",
+            "Position",
+            "Date of test",
+            "Valid until",
+        ],
+        &[
+            &[
+                "Nguyen Van A",
+                "C-1",
+                "Structural",
+                "SMAW",
+                "3G",
+                "2026-01-01",
+                "2026-06-30",
+            ],
+            &[
+                "Nguyen Van A",
+                "C-2",
+                "Structural",
+                "SMAW",
+                "4G",
+                "2026-01-01",
+                "2026-06-30",
+            ],
+        ],
+    );
+    let (content_type, body) = multipart(&certificates);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/certificates:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let answer: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(answer["created"], json!(2), "{answer}");
+    let stored: i64 = db::query_scalar("SELECT count(*) FROM certificate WHERE org_id = $1")
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .expect("certificate count");
+    assert_eq!(stored, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn data_control_export_edit_import_round_trip() {
+    let Some((url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let migrations = scratch_migrations();
+    let result = std::panic::AssertUnwindSafe(async {
+        wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect("apply real migrations");
+        data_control_round_trip(&pool, &url).await
+    })
+    .catch_unwind()
+    .await;
+    drop(pool);
+    database.cleanup().await;
+    let _ = result.expect("data control round trip");
+}
+
+async fn data_control_round_trip(pool: &PgPool, database_url: &str) -> Result<(), String> {
+    let org_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO org(code, name) VALUES ('DC', 'Data control') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("org");
+    let admin_id = insert_admin(pool, org_id).await;
+    let project_id: i64 = db::query_scalar::<_, i64>(
+        "INSERT INTO project(org_id, code, name, field_sets)
+         VALUES ($1, 'DC', 'Data control', '{}'::jsonb) RETURNING id",
+    )
+    .bind(org_id)
+    .fetch_one(pool)
+    .await
+    .expect("project");
+    let batch_id: i64 = db::query_scalar(
+        "INSERT INTO qac_import_batch (project_id, dataset_kind, source_name, source_sha256,
+         source_sheet, project_code, row_count, mapping_revision, created_by, updated_by)
+         VALUES ($1, 'WeldMap', 'seed', 'seed', 'Sheet1', 'DC', 1, 'map-test', $2, $2)
+         RETURNING id",
+    )
+    .bind(project_id)
+    .bind(admin_id)
+    .fetch_one(pool)
+    .await
+    .expect("batch");
+    db::query(
+        "INSERT INTO weld_map_row (project_id, weld_map_drawing_no, joint_no, piece_mark_no,
+         facility_code, batch_id, created_at, updated_at, version)
+         VALUES ($1, 'D-1', 'J-1', 'P-1', 'YARD', $2, now(), now(), 1)",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("weld map row");
+
+    let tokens = wms_server::auth::Sessions::new(pool)
+        .sign_in("admin", TEST_PASSWORD, None)
+        .await
+        .expect("sign in");
+    let app = routes::router(wms_server::AppState::new(
+        pool.clone(),
+        Config {
+            database_url: database_url.into(),
+            bind: "127.0.0.1:0".into(),
+            migrations_dir: "db/migrations".into(),
+            enable_writes: true,
+            enable_export_logging: true,
+        },
+    ));
+    let token = &tokens.access_token;
+
+    // 1. Export the 104-column workbook.
+    let (status, bytes) = request(
+        &app,
+        token,
+        "GET",
+        "/api/v1/projects/DC/data-control:export",
+        "application/json",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let mut grid = wms_file::read_sheet(&bytes, None).expect("exported workbook");
+    let header = &grid.rows[0].cells;
+    let facility_column = header
+        .iter()
+        .position(|cell| cell.as_deref() == Some("Facility"))
+        .expect("Facility column");
+    let position_column = header
+        .iter()
+        .position(|cell| cell.as_deref() == Some("Weld Position"))
+        .expect("Weld Position column");
+    assert_eq!(grid.rows.len(), 2, "one header + one joint");
+    assert_eq!(grid.rows[1].cells[facility_column].as_deref(), Some("YARD"));
+    grid.rows[1].cells[facility_column] = Some("YARD-EDIT".into());
+    grid.rows[1].cells[position_column] = Some("5G".into());
+    let edited = wms_file::write_grid(&grid.sheet_name, &grid).expect("edited workbook");
+
+    // 2. Import the edited bytes; metadata only, one row.
+    let (content_type, body) = multipart(&edited);
+    let (status, bytes) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/DC/data-control:import",
+        &content_type,
+        body,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let answer: Value = serde_json::from_slice(&bytes).expect("import answer");
+    assert_eq!(answer["rowCount"], json!(1), "{answer}");
+
+    // 3. Read the grid back: the edited cells survived the round trip.
+    let (status, body) = get_json(
+        &app,
+        token,
+        "/api/v1/projects/DC/data-control?page=1&pageSize=10",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body["items"]
+        .as_array()
+        .and_then(|items| items.first())
+        .expect("data control row");
+    assert_eq!(row["values"]["facility"], json!("YARD-EDIT"));
+    assert_eq!(row["values"]["weldPosition"], json!("5G"));
     Ok(())
 }

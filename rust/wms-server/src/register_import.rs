@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::db::{PgPool, Row, Transaction};
 use crate::error::{ApiError, ApiResult};
-use wms_core::imports::{MaterialImportRow, ParseResult};
+use wms_core::imports::ParseResult;
 use wms_core::materials::QtySign;
 
 fn import_report(created: i32, updated: i32, warnings: Vec<String>) -> Value {
@@ -86,14 +86,12 @@ async fn audit_import(
 pub async fn import_materials(
     pool: &PgPool,
     project_id: i64,
-    result: ParseResult<MaterialImportRow>,
+    result: wms_core::imports::ParseResult<wms_core::imports::MaterialImportRow>,
     user: &crate::auth::CurrentUser,
 ) -> ApiResult<Value> {
     import_failed(&result)?;
-    let mut tx = pool.begin().await?;
-    let mut created = 0i32;
-    let mut updated = 0i32;
-
+    // Validate the whole file before the first write, exactly like the row
+    // loop did: a later invalid row must not leave earlier chunks committed.
     for row in &result.rows {
         let qty = row.qty.map(|value| {
             if value.is_sign_negative() {
@@ -114,82 +112,182 @@ pub async fn import_materials(
             location: row.location.as_deref(),
         });
         if !errors.is_empty() {
-            tx.rollback().await.ok();
             return Err(ApiError::validation(errors));
         }
+    }
 
-        let written = crate::db::query(
+    let mut tx = pool.begin().await?;
+    let present = |name: &str| result.present_fields.iter().any(|field| field == name);
+    let flags = [
+        present("mtcNo"),
+        present("description"),
+        present("grade"),
+        present("spec"),
+        present("size"),
+        present("qty"),
+        present("unit"),
+        present("receivedDate"),
+        present("location"),
+    ];
+    let mut created = 0i32;
+    let mut updated = 0i32;
+
+    for chunk in result.rows.chunks(200) {
+        // 1. UPDATE existing heats, touching only columns the file carried.
+        let mut sql = String::from(
+            "UPDATE material_item m SET
+                mtc_no = CASE WHEN $3 THEN u.mtc_no ELSE m.mtc_no END,
+                description = CASE WHEN $4 THEN u.description ELSE m.description END,
+                grade = CASE WHEN $5 THEN u.grade ELSE m.grade END,
+                spec = CASE WHEN $6 THEN u.spec ELSE m.spec END,
+                size = CASE WHEN $7 THEN u.size ELSE m.size END,
+                qty = CASE WHEN $8 THEN u.qty ELSE m.qty END,
+                unit = CASE WHEN $9 THEN u.unit ELSE m.unit END,
+                received_date = CASE WHEN $10 THEN u.received_date ELSE m.received_date END,
+                location = CASE WHEN $11 THEN u.location ELSE m.location END,
+                extra_json = m.extra_json || u.extra_json,
+                updated_at = now(), updated_by = $1, version = m.version + 1
+             FROM (VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = 12 + index * 11;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}, ${}, ${}::numeric, ${}, ${}::date, ${}, ${}::jsonb)",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10
+            ));
+        }
+        sql.push_str(
+            ") AS u(heat_no, mtc_no, description, grade, spec, size, qty, unit, received_date,
+                   location, extra_json)
+             WHERE m.project_id = $2 AND m.heat_no = u.heat_no::citext AND m.deleted_at IS NULL
+             RETURNING to_jsonb(m)::text AS doc",
+        );
+        let mut query = crate::db::query(&sql).bind(user.id).bind(project_id);
+        for flag in flags {
+            query = query.bind(flag);
+        }
+        for row in chunk {
+            query = query
+                .bind(&row.heat_no)
+                .bind(row.mtc_no.as_deref())
+                .bind(row.description.as_deref())
+                .bind(row.grade.as_deref())
+                .bind(row.spec.as_deref())
+                .bind(row.size.as_deref())
+                .bind(row.qty)
+                .bind(row.unit.as_deref())
+                .bind(row.received_date)
+                .bind(row.location.as_deref())
+                .bind(json!(row.extra));
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        for row in rows {
+            let doc: Value = {
+                let text: String = row.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written heat could not be read for audit.")
+                })?
+            };
+            let id = doc.get("id").and_then(Value::as_i64).unwrap_or_default();
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "material",
+                &id.to_string(),
+                "update",
+                &doc,
+                user.id,
+            )
+            .await?;
+            updated += 1;
+        }
+
+        // 2. INSERT heats that did not exist; existing rows were already updated.
+        let mut sql = String::from(
             "INSERT INTO material_item (
                 project_id, heat_no, mtc_no, description, grade, spec, size, qty, unit,
                 received_date, location, extra_json, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $13)
-             ON CONFLICT (project_id, heat_no) WHERE deleted_at IS NULL
-             DO UPDATE SET
-                mtc_no = CASE WHEN $14 THEN EXCLUDED.mtc_no ELSE material_item.mtc_no END,
-                description = CASE WHEN $15 THEN EXCLUDED.description ELSE material_item.description END,
-                grade = CASE WHEN $16 THEN EXCLUDED.grade ELSE material_item.grade END,
-                spec = CASE WHEN $17 THEN EXCLUDED.spec ELSE material_item.spec END,
-                size = CASE WHEN $18 THEN EXCLUDED.size ELSE material_item.size END,
-                qty = CASE WHEN $19 THEN EXCLUDED.qty ELSE material_item.qty END,
-                unit = CASE WHEN $20 THEN EXCLUDED.unit ELSE material_item.unit END,
-                received_date = CASE WHEN $21 THEN EXCLUDED.received_date ELSE material_item.received_date END,
-                location = CASE WHEN $22 THEN EXCLUDED.location ELSE material_item.location END,
-                extra_json = material_item.extra_json || EXCLUDED.extra_json,
-                updated_at = now(), updated_by = $13, version = material_item.version + 1
-             RETURNING id, (xmax = 0) AS inserted, to_jsonb(material_item)::text AS doc",
-        )
-        .bind(project_id)
-        .bind(&row.heat_no)
-        .bind(row.mtc_no.as_deref())
-        .bind(row.description.as_deref())
-        .bind(row.grade.as_deref())
-        .bind(row.spec.as_deref())
-        .bind(row.size.as_deref())
-        .bind(row.qty)
-        .bind(row.unit.as_deref())
-        .bind(row.received_date)
-        .bind(row.location.as_deref())
-        .bind(json!(row.extra))
-        .bind(user.id)
-        .bind(result.present_fields.iter().any(|field| field == "mtcNo"))
-        .bind(result.present_fields.iter().any(|field| field == "description"))
-        .bind(result.present_fields.iter().any(|field| field == "grade"))
-        .bind(result.present_fields.iter().any(|field| field == "spec"))
-        .bind(result.present_fields.iter().any(|field| field == "size"))
-        .bind(result.present_fields.iter().any(|field| field == "qty"))
-        .bind(result.present_fields.iter().any(|field| field == "unit"))
-        .bind(result.present_fields.iter().any(|field| field == "receivedDate"))
-        .bind(result.present_fields.iter().any(|field| field == "location"))
-        .fetch_one(&mut *tx)
-        .await?;
-        let inserted: bool = written.get("inserted");
-        let id: i64 = written.get("id");
-        let doc: Value = {
-            let text: String = written.get("doc");
-            serde_json::from_str(&text).map_err(|_| {
-                ApiError::new_internal("The written heat could not be read for audit.")
-            })?
-        };
-        audit_import(
-            &mut tx,
-            user.org_id,
-            "material",
-            &id.to_string(),
-            if inserted { "create" } else { "update" },
-            &doc,
-            user.id,
-        )
-        .await?;
-        if inserted {
+             SELECT $1, u.heat_no::citext, u.mtc_no, u.description, u.grade, u.spec,
+                    u.size, u.qty, u.unit, u.received_date, u.location, u.extra_json, $2, $2
+             FROM (VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = 3 + index * 11;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}, ${}, ${}::numeric, ${}, ${}::date, ${}, ${}::jsonb)",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10
+            ));
+        }
+        sql.push_str(
+            ") AS u(heat_no, mtc_no, description, grade, spec, size, qty, unit, received_date,
+                   location, extra_json)
+             ON CONFLICT (project_id, heat_no) WHERE deleted_at IS NULL DO NOTHING
+             RETURNING to_jsonb(material_item)::text AS doc",
+        );
+        let mut query = crate::db::query(&sql).bind(project_id).bind(user.id);
+        for row in chunk {
+            query = query
+                .bind(&row.heat_no)
+                .bind(row.mtc_no.as_deref())
+                .bind(row.description.as_deref())
+                .bind(row.grade.as_deref())
+                .bind(row.spec.as_deref())
+                .bind(row.size.as_deref())
+                .bind(row.qty)
+                .bind(row.unit.as_deref())
+                .bind(row.received_date)
+                .bind(row.location.as_deref())
+                .bind(json!(row.extra));
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        for row in rows {
+            let doc: Value = {
+                let text: String = row.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written heat could not be read for audit.")
+                })?
+            };
+            let id = doc.get("id").and_then(Value::as_i64).unwrap_or_default();
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "material",
+                &id.to_string(),
+                "create",
+                &doc,
+                user.id,
+            )
+            .await?;
             created += 1;
-        } else {
-            updated += 1;
         }
     }
     tx.commit().await?;
     Ok(import_report(created, updated, result.warnings))
 }
-
 /// Commit a drawing register import into one project.
 pub async fn import_drawings(
     pool: &PgPool,
@@ -199,66 +297,188 @@ pub async fn import_drawings(
 ) -> ApiResult<Value> {
     import_failed(&result)?;
     let mut tx = pool.begin().await?;
+    let present = |name: &str| result.present_fields.iter().any(|field| field == name);
+    let has_title = present("title");
+    let has_discipline = present("discipline");
+    let has_issue = present("issueDate");
+    let has_received = present("receivedDate");
+    let has_notes = present("notes");
     let mut created = 0i32;
     let mut updated = 0i32;
-    let present = &result.present_fields;
 
-    for row in &result.rows {
-        let written = crate::db::query(
-            "INSERT INTO drawing (project_id, number, revision, title, discipline, status,
-                                  issue_date, received_date, notes, extra_json, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $11)
-             ON CONFLICT (project_id, number, revision) WHERE deleted_at IS NULL
-             DO UPDATE SET
-                title = CASE WHEN $12 THEN EXCLUDED.title ELSE drawing.title END,
-                discipline = CASE WHEN $13 THEN EXCLUDED.discipline ELSE drawing.discipline END,
-                status = CASE WHEN $14 THEN EXCLUDED.status ELSE drawing.status END,
-                issue_date = CASE WHEN $15 THEN EXCLUDED.issue_date ELSE drawing.issue_date END,
-                received_date = CASE WHEN $16 THEN EXCLUDED.received_date ELSE drawing.received_date END,
-                notes = CASE WHEN $17 THEN EXCLUDED.notes ELSE drawing.notes END,
-                extra_json = drawing.extra_json || EXCLUDED.extra_json,
-                updated_at = now(), updated_by = $11, version = drawing.version + 1
-             RETURNING id, (xmax = 0) AS inserted, to_jsonb(drawing)::text AS doc",
-        )
-        .bind(project_id)
-        .bind(&row.number)
-        .bind(&row.revision)
-        .bind(row.title.as_deref())
-        .bind(row.discipline.as_deref())
-        // Blank status means "not mentioned": default a create, keep an update.
-        .bind(row.status.as_deref().unwrap_or(wms_core::registers::DRAWING_STATUS_CURRENT))
-        .bind(row.issue_date)
-        .bind(row.received_date)
-        .bind(row.notes.as_deref())
-        .bind(json!(row.extra))
-        .bind(user.id)
-        .bind(present.iter().any(|field| field == "title"))
-        .bind(present.iter().any(|field| field == "discipline"))
-        .bind(row.status.is_some())
-        .bind(present.iter().any(|field| field == "issueDate"))
-        .bind(present.iter().any(|field| field == "receivedDate"))
-        .bind(present.iter().any(|field| field == "notes"))
-        .fetch_one(&mut *tx)
-        .await?;
-        let inserted: bool = written.get("inserted");
-        let id: i64 = written.get("id");
-        let doc: Value = {
-            let text: String = written.get("doc");
-            serde_json::from_str(&text).map_err(|_| {
-                ApiError::new_internal("The written drawing could not be read for audit.")
-            })?
-        };
-        audit_import(
-            &mut tx,
-            user.org_id,
-            "drawing",
-            &id.to_string(),
-            if inserted { "create" } else { "update" },
-            &doc,
-            user.id,
-        )
-        .await?;
-        if inserted { created += 1 } else { updated += 1 }
+    for chunk in result.rows.chunks(200) {
+        // 1. UPDATE existing drawings, preserving columns the file omits.
+        let mut sql = String::from(
+            "UPDATE drawing d SET
+                title = CASE WHEN u.has_title THEN u.title ELSE d.title END,
+                discipline = CASE WHEN u.has_discipline THEN u.discipline ELSE d.discipline END,
+                status = CASE WHEN u.has_status THEN u.status ELSE d.status END,
+                issue_date = CASE WHEN u.has_issue THEN u.issue_date ELSE d.issue_date END,
+                received_date = CASE WHEN u.has_received THEN u.received_date ELSE d.received_date END,
+                notes = CASE WHEN u.has_notes THEN u.notes ELSE d.notes END,
+                extra_json = d.extra_json || u.extra_json,
+                updated_at = now(), updated_by = $1, version = d.version + 1
+             FROM (VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = 3 + index * 15;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}, ${}::date, ${}::date, ${}, ${}::jsonb, ${}, ${}, ${}, ${}, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10,
+                base + 11,
+                base + 12,
+                base + 13,
+                base + 14
+            ));
+        }
+        sql.push_str(
+            ") AS u(number, revision, title, discipline, status, issue_date, received_date,
+                   notes, extra_json, has_title, has_discipline, has_status, has_issue,
+                   has_received, has_notes)
+             WHERE d.project_id = $2 AND d.number = u.number::citext
+               AND d.revision = u.revision::citext AND d.deleted_at IS NULL
+             RETURNING to_jsonb(d)::text AS doc",
+        );
+        let mut query = crate::db::query(&sql).bind(user.id).bind(project_id);
+        for row in chunk {
+            query = query
+                .bind(&row.number)
+                .bind(&row.revision)
+                .bind(row.title.as_deref())
+                .bind(row.discipline.as_deref())
+                .bind(
+                    row.status
+                        .as_deref()
+                        .unwrap_or(wms_core::registers::DRAWING_STATUS_CURRENT),
+                )
+                .bind(row.issue_date)
+                .bind(row.received_date)
+                .bind(row.notes.as_deref())
+                .bind(json!(row.extra))
+                .bind(has_title)
+                .bind(has_discipline)
+                .bind(row.status.is_some())
+                .bind(has_issue)
+                .bind(has_received)
+                .bind(has_notes);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        for row in rows {
+            let doc: Value = {
+                let text: String = row.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written drawing could not be read for audit.")
+                })?
+            };
+            let id = doc.get("id").and_then(Value::as_i64).unwrap_or_default();
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "drawing",
+                &id.to_string(),
+                "update",
+                &doc,
+                user.id,
+            )
+            .await?;
+            updated += 1;
+        }
+
+        // 2. INSERT drawings that did not exist.
+        let mut sql = String::from(
+            "INSERT INTO drawing (
+                project_id, number, revision, title, discipline, status, issue_date,
+                received_date, notes, extra_json, created_by, updated_by)
+             SELECT $1, u.number::citext, u.revision::citext, u.title, u.discipline, u.status,
+                    u.issue_date, u.received_date, u.notes, u.extra_json, $2, $2
+             FROM (VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = 3 + index * 15;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}, ${}::date, ${}::date, ${}, ${}::jsonb, ${}, ${}, ${}, ${}, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10,
+                base + 11,
+                base + 12,
+                base + 13,
+                base + 14
+            ));
+        }
+        sql.push_str(
+            ") AS u(number, revision, title, discipline, status, issue_date, received_date,
+                   notes, extra_json, has_title, has_discipline, has_status, has_issue,
+                   has_received, has_notes)
+             ON CONFLICT (project_id, number, revision) WHERE deleted_at IS NULL DO NOTHING
+             RETURNING to_jsonb(drawing)::text AS doc",
+        );
+        let mut query = crate::db::query(&sql).bind(project_id).bind(user.id);
+        for row in chunk {
+            query = query
+                .bind(&row.number)
+                .bind(&row.revision)
+                .bind(row.title.as_deref())
+                .bind(row.discipline.as_deref())
+                .bind(
+                    row.status
+                        .as_deref()
+                        .unwrap_or(wms_core::registers::DRAWING_STATUS_CURRENT),
+                )
+                .bind(row.issue_date)
+                .bind(row.received_date)
+                .bind(row.notes.as_deref())
+                .bind(json!(row.extra))
+                .bind(has_title)
+                .bind(has_discipline)
+                .bind(row.status.is_some())
+                .bind(has_issue)
+                .bind(has_received)
+                .bind(has_notes);
+        }
+        let rows = query.fetch_all(&mut *tx).await?;
+        for row in rows {
+            let doc: Value = {
+                let text: String = row.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written drawing could not be read for audit.")
+                })?
+            };
+            let id = doc.get("id").and_then(Value::as_i64).unwrap_or_default();
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "drawing",
+                &id.to_string(),
+                "create",
+                &doc,
+                user.id,
+            )
+            .await?;
+            created += 1;
+        }
     }
     tx.commit().await?;
     Ok(import_report(created, updated, result.warnings))

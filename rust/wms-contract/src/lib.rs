@@ -79,6 +79,7 @@ pub struct ProjectSummary {
     pub client: String,
     pub location: String,
     pub site: String,
+    pub timezone: String,
     #[serde(rename = "idPrefix")]
     pub id_prefix: String,
     #[serde(rename = "idWidth")]

@@ -162,16 +162,16 @@ pub(crate) async fn evidence_rows(
                 r.acceptance_standard, r.acceptance_clause,
                 COALESCE(r.inspector, i.inspector) AS inspector,
                 (SELECT count(*)::int FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_count,
+                 WHERE d.result_id = r.id) AS defect_count,
                 (SELECT sum(d.length) FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_length,
+                 WHERE d.result_id = r.id) AS defect_length,
                 (SELECT d.unit FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
+                 WHERE d.result_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
                 rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
                 rp.wps_revision_id, wd.wps_no, rp.certificate_id
          FROM qc_inspection i
          LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
-         LEFT JOIN qc_repair rp ON rp.inspection_id = r.id
+         LEFT JOIN qc_repair rp ON rp.result_id = r.id
          LEFT JOIN welder w ON w.id = rp.welder_id
          LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
          LEFT JOIN wps_document wd ON wd.id = rev.wps_document_id
@@ -219,16 +219,16 @@ async fn evidence_rows_for_targets(
                 r.acceptance_standard, r.acceptance_clause,
                 COALESCE(r.inspector, i.inspector) AS inspector,
                 (SELECT count(*)::int FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_count,
+                 WHERE d.result_id = r.id) AS defect_count,
                 (SELECT sum(d.length) FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id) AS defect_length,
+                 WHERE d.result_id = r.id) AS defect_length,
                 (SELECT d.unit FROM qc_inspection_defect d
-                 WHERE d.inspection_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
+                 WHERE d.result_id = r.id AND d.length IS NOT NULL LIMIT 1) AS defect_unit,
                 rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
                 rp.wps_revision_id, wd.wps_no, rp.certificate_id
          FROM qc_inspection i
          LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
-         LEFT JOIN qc_repair rp ON rp.inspection_id = r.id
+         LEFT JOIN qc_repair rp ON rp.result_id = r.id
          LEFT JOIN welder w ON w.id = rp.welder_id
          LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
          LEFT JOIN wps_document wd ON wd.id = rev.wps_document_id

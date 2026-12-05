@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
+use serde_json::Value;
 use wms_contract::{JointStage, JointStageStatus};
+use wms_core::quality::NdtRequirement;
 
 use crate::db::{PgPool, Row};
 use crate::error::ApiResult;
@@ -48,6 +50,9 @@ pub struct Inspection {
     pub inspection_date: Option<NaiveDate>,
     pub result_notes: Option<String>,
     pub inspector: Option<String>,
+    pub acceptance_standard: Option<String>,
+    pub acceptance_clause: Option<String>,
+    pub coverage_percent: Option<Decimal>,
     pub result_created_at: Option<DateTime<Utc>>,
     pub result_created_by_name: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -143,6 +148,11 @@ pub struct JointFacts {
     pub defects: Vec<Defect>,
     pub ndt_requests: BTreeMap<i64, NdtRequest>,
     pub reports: Vec<ReportDoc>,
+    pub requirements: Vec<NdtRequirement>,
+    pub wps_revision_id: Option<i64>,
+    pub wps_needs_review: bool,
+    pub spool_code: Option<String>,
+    pub open_repair: bool,
     pub open_holds: i32,
 }
 
@@ -154,9 +164,91 @@ fn stage_status(value: &str) -> JointStageStatus {
     }
 }
 
+/// Apply the newest applied amendment. The base fact is never edited, so the
+/// read model is the single place where the effective value is composed.
+fn apply_amendment(inspection: &mut Inspection, amendment: Option<&Value>) {
+    let Some(value) = amendment else {
+        return;
+    };
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    if let Some(result) = text("result") {
+        inspection.result = Some(result);
+    }
+    if let Some(report_no) = text("reportNo") {
+        inspection.report_no = Some(report_no);
+    }
+    if let Some(standard) = text("acceptanceStandard") {
+        inspection.acceptance_standard = Some(standard);
+    }
+    if let Some(clause) = text("acceptanceClause") {
+        inspection.acceptance_clause = Some(clause);
+    }
+    if let Some(inspector) = text("inspector") {
+        inspection.inspector = Some(inspector);
+    }
+    if let Some(notes) = text("notes") {
+        inspection.result_notes = Some(notes);
+    }
+    if let Some(date) = text("inspectionDate") {
+        inspection.inspection_date = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok();
+    }
+    if let Some(coverage) = text("coveragePercent") {
+        inspection.coverage_percent = coverage.parse::<Decimal>().ok();
+    }
+}
+
+/// Project read-model cache.
+///
+/// <para>Data Control and the four QC grids all read the same facts. Rebuilding
+/// them with seven project-wide queries on every page turn is pure waste; the
+/// cache is invalidated by the request middleware after EVERY non-GET request,
+/// so a write can never be followed by a stale read on the same instance.
+/// Entries carry the generation they were built at, so a load that raced a
+/// write is not stored.</para>
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type ProjectCache = Mutex<std::collections::HashMap<i64, (u64, Arc<JointFactsMap>)>>;
+
+static CACHE: OnceLock<ProjectCache> = OnceLock::new();
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub type JointFactsMap = BTreeMap<(String, String), JointFacts>;
+
+fn cache() -> &'static ProjectCache {
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Drop every cached project. Called after any non-GET request.
+pub fn invalidate_all() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = cache().lock() {
+        guard.clear();
+    }
+}
+
+/// The cached facts of one project, rebuilt on a miss.
+pub async fn load(pool: &PgPool, project_id: i64) -> ApiResult<Arc<JointFactsMap>> {
+    let generation = GENERATION.load(Ordering::SeqCst);
+    if let Ok(guard) = cache().lock()
+        && let Some((stored_generation, facts)) = guard.get(&project_id)
+        && *stored_generation == generation
+    {
+        return Ok(Arc::clone(facts));
+    }
+    let facts = load_uncached(pool, project_id).await?;
+    let facts = Arc::new(facts);
+    // Only publish when no write invalidated the cache while we were loading.
+    if GENERATION.load(Ordering::SeqCst) == generation
+        && let Ok(mut guard) = cache().lock()
+    {
+        guard.insert(project_id, (generation, Arc::clone(&facts)));
+    }
+    Ok(facts)
+}
 /// Load every joint of one project and attach its events, inspections,
 /// defects, report documents and open holds. All queries are project-wide.
-pub async fn load(
+async fn load_uncached(
     pool: &PgPool,
     project_id: i64,
 ) -> ApiResult<BTreeMap<(String, String), JointFacts>> {
@@ -172,7 +264,8 @@ pub async fn load(
                 m.length_weld, m.thickness_weld, m.size, m.length_ndt, m.lam_thickness_mm,
                 m.consumable_lot_no, m.is_subcontractor, m.deck, m.sub_deck,
                 m.piece_mark_no, m.piece_description, m.piece_mark_no02, m.piece_description_no02,
-                m.updated_at, u.username AS updated_by_name
+                m.updated_at, u.username AS updated_by_name,
+                COALESCE(NULLIF(m.extra_json->>'SpoolCode', ''), m.piece_mark_no::text) AS spool_code
          FROM weld_map_row m
          LEFT JOIN app_user u ON u.id = m.updated_by
          WHERE m.project_id = $1
@@ -233,9 +326,31 @@ pub async fn load(
                 defects: Vec::new(),
                 ndt_requests: BTreeMap::new(),
                 reports: Vec::new(),
+                requirements: Vec::new(),
+                wps_revision_id: None,
+                wps_needs_review: false,
+                spool_code: row.get("spool_code"),
+                open_repair: false,
                 open_holds: 0,
             },
         );
+    }
+
+    let rows = crate::db::query(
+        "SELECT j.weld_map_drawing_no, j.joint_no, j.wps_revision_id, j.wps_needs_review
+         FROM joint j
+         WHERE j.project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.wps_revision_id = row.get("wps_revision_id");
+            joint.wps_needs_review = row.get("wps_needs_review");
+        }
     }
 
     let rows = crate::db::query(
@@ -276,11 +391,21 @@ pub async fn load(
                 i.created_at, iu.username AS created_by_name,
                 r.result, r.report_no, r.inspection_date, r.notes AS result_notes,
                 r.inspector, r.created_at AS result_created_at,
-                ru.username AS result_created_by_name
+                r.acceptance_standard, r.acceptance_clause, i.coverage_percent,
+                COALESCE(riu.username, r.inspector) AS inspector,
+                ru.username AS result_created_by_name,
+                am.after_json AS amendment
          FROM qc_inspection i
          LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
          LEFT JOIN app_user iu ON iu.id = i.created_by
          LEFT JOIN app_user ru ON ru.id = r.created_by
+         LEFT JOIN app_user riu ON riu.id = r.inspector_user_id
+         LEFT JOIN LATERAL (
+             SELECT a.after_json
+             FROM qc_inspection_result_amendment a
+             WHERE a.result_id = i.result_inspection_id AND a.status = 'Applied'
+             ORDER BY a.decided_at DESC, a.id DESC LIMIT 1
+         ) am ON true
          WHERE i.project_id = $1
          ORDER BY i.id",
     )
@@ -291,7 +416,7 @@ pub async fn load(
         let drawing_no: String = row.get("weld_map_drawing_no");
         let joint_no: String = row.get("joint_no");
         if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
-            joint.inspections.push(Inspection {
+            let mut inspection = Inspection {
                 id: row.get("id"),
                 method: row.get("method"),
                 request_no: row.get("request_no"),
@@ -303,20 +428,28 @@ pub async fn load(
                 inspection_date: row.get("inspection_date"),
                 result_notes: row.get("result_notes"),
                 inspector: row.get("inspector"),
+                acceptance_standard: row.get("acceptance_standard"),
+                acceptance_clause: row.get("acceptance_clause"),
+                coverage_percent: row.get("coverage_percent"),
                 result_created_at: row.get("result_created_at"),
                 result_created_by_name: row.get("result_created_by_name"),
                 created_at: row.get("created_at"),
                 created_by_name: row.get("created_by_name"),
-            });
+            };
+            apply_amendment(
+                &mut inspection,
+                row.get::<Option<Value>, _>("amendment").as_ref(),
+            );
+            joint.inspections.push(inspection);
         }
     }
 
     let rows = crate::db::query(
-        "SELECT d.id, d.inspection_id, d.defect_type, d.location, d.size, d.length,
+        "SELECT d.id, d.result_id AS inspection_id, d.defect_type, d.location, d.size, d.length,
                 d.unit, d.notes, d.created_at, u.username AS created_by_name,
                 r.weld_map_drawing_no, r.joint_no
          FROM qc_inspection_defect d
-         JOIN qc_inspection_result r ON r.id = d.inspection_id
+         JOIN qc_inspection_result r ON r.id = d.result_id
          LEFT JOIN app_user u ON u.id = d.created_by
          WHERE d.project_id = $1
          ORDER BY d.id",
@@ -399,19 +532,81 @@ pub async fn load(
         }
     }
 
+    // Numeric requirements are the single source for "which methods are
+    // mandatory". Ambiguous legacy cells stay flagged and are never inferred.
     let rows = crate::db::query(
-        "SELECT h.weld_map_drawing_no, h.joint_no, count(*) AS n
-         FROM qc_hold_event h
-         LEFT JOIN qc_hold_event rel ON rel.hold_id = h.id AND rel.action = 'Release'
-         WHERE h.project_id = $1 AND h.action = 'Set' AND rel.id IS NULL
-           AND h.target_type = 'Joint'
-         GROUP BY h.weld_map_drawing_no, h.joint_no",
+        "SELECT r.method, r.percent, r.needs_review, j.weld_map_drawing_no, j.joint_no
+         FROM joint_ndt_requirement r
+         JOIN joint j ON j.id = r.joint_id
+         WHERE r.project_id = $1",
     )
     .bind(project_id)
     .fetch_all(pool)
     .await?;
     for row in rows {
         let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.requirements.push(NdtRequirement {
+                method: row.get("method"),
+                percent: row.get("percent"),
+                needs_review: row.get("needs_review"),
+            });
+        }
+    }
+
+    // A repair that has no passing re-exam still blocks completion.
+    let rows = crate::db::query(
+        "SELECT DISTINCT rp.weld_map_drawing_no, rp.joint_no
+         FROM qc_repair rp
+         LEFT JOIN qc_inspection ri ON ri.id = rp.reexam_inspection_id
+         LEFT JOIN qc_inspection_result rr ON rr.id = ri.result_inspection_id
+         WHERE rp.project_id = $1
+           AND (rp.reexam_inspection_id IS NULL
+                OR rr.result IS NULL OR rr.result <> 'Accept')",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.open_repair = true;
+        }
+    }
+
+    // Count both kinds of hold. A spool hold stops every joint of that spool;
+    // resolve the spool exactly like qc::hold::joint_open_holds does, otherwise
+    // Data Control would say "Completed" while the QC summary says "held".
+    let rows = crate::db::query(
+        "WITH j AS (
+             SELECT DISTINCT ON (weld_map_drawing_no, joint_no)
+                    project_id, weld_map_drawing_no, joint_no,
+                    COALESCE(NULLIF(extra_json->>'SpoolCode', ''), piece_mark_no::text) AS spool_code
+             FROM weld_map_row
+             WHERE project_id = $1
+               AND weld_map_drawing_no IS NOT NULL AND joint_no IS NOT NULL
+             ORDER BY weld_map_drawing_no, joint_no, id DESC
+         )
+         SELECT j.weld_map_drawing_no::text AS drawing_no, j.joint_no::text AS joint_no,
+                count(*) AS n
+         FROM j
+         JOIN qc_hold_event h ON h.project_id = j.project_id AND h.action = 'Set'
+         LEFT JOIN qc_hold_event rel ON rel.hold_id = h.id AND rel.action = 'Release'
+         WHERE rel.id IS NULL
+           AND ((h.target_type = 'Joint'
+                 AND h.weld_map_drawing_no = j.weld_map_drawing_no
+                 AND h.joint_no = j.joint_no)
+                OR (h.target_type = 'Spool'
+                    AND j.spool_code IS NOT NULL AND h.spool_code = j.spool_code::citext))
+         GROUP BY j.weld_map_drawing_no, j.joint_no",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("drawing_no");
         let joint_no: String = row.get("joint_no");
         if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
             let count: i64 = row.get("n");

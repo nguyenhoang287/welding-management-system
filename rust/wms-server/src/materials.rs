@@ -269,12 +269,14 @@ pub struct ProjectRef {
     pub field_sets: Option<Value>,
     /// The Weld Map column block the import matches workbook headers against.
     pub weld_map: Option<Value>,
+    /// The project's IANA timezone; display and "today" defaults follow it.
+    pub timezone: chrono_tz::Tz,
 }
 
 pub async fn find_project_by_code(pool: &PgPool, code: &str, org_id: i64) -> ApiResult<ProjectRef> {
     let trimmed = code.trim();
     crate::db::query(
-        "SELECT id, org_id, code, name, client, location, field_sets, weld_map
+        "SELECT id, org_id, code, name, client, location, field_sets, weld_map, timezone
          FROM project
          WHERE code = $1 AND org_id = $2 AND deleted_at IS NULL",
     )
@@ -295,7 +297,7 @@ pub async fn find_project_by_id(
     org_id: i64,
 ) -> ApiResult<ProjectRef> {
     crate::db::query(
-        "SELECT id, org_id, code, name, client, location, field_sets, weld_map
+        "SELECT id, org_id, code, name, client, location, field_sets, weld_map, timezone
          FROM project
          WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL",
     )
@@ -317,6 +319,13 @@ fn project_ref(row: crate::db::PgRow) -> ProjectRef {
         location: row.get("location"),
         field_sets: row.get("field_sets"),
         weld_map: row.get("weld_map"),
+        timezone: row
+            .get::<String, _>("timezone")
+            .parse()
+            .unwrap_or_else(|_| {
+                tracing::warn!("project has an unknown IANA timezone; falling back to UTC");
+                chrono_tz::UTC
+            }),
     }
 }
 

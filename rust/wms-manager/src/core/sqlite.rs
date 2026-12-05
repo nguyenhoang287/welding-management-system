@@ -1586,10 +1586,10 @@ pub(crate) fn stats(
     );
     sqlite_count(
         &guard,
-        "SELECT count(*) FROM weld_event",
+        "SELECT count(*) FROM joint_stage_event WHERE stage = 'Welding' AND status = 'Passed'",
         &mut result,
         "welds",
-        "weld_event",
+        "joint_stage_event",
     );
     sqlite_count(
         &guard,
@@ -1600,10 +1600,10 @@ pub(crate) fn stats(
     );
     sqlite_count(
         &guard,
-        "SELECT count(*) FROM ndt_result",
+        "SELECT count(*) FROM qc_inspection_result",
         &mut result,
         "ndt",
-        "ndt_result",
+        "qc_inspection_result",
     );
     sqlite_count(
         &guard,
@@ -1622,7 +1622,7 @@ pub(crate) fn stats(
     );
     sqlite_series(
         &guard,
-        "SELECT welded_date, count(*) FROM weld_event GROUP BY 1",
+        "SELECT CAST(event_date AS TEXT), count(*) FROM joint_stage_event WHERE stage = 'Welding' AND status = 'Passed' GROUP BY 1",
         &mut result,
         "weld",
         days,
@@ -1639,7 +1639,7 @@ pub(crate) fn stats(
     result.active_projects = guard
         .prepare(
             "SELECT p.code, p.name, count(w.id) FROM project p
-             LEFT JOIN weld_event w ON w.project_id = p.id
+             LEFT JOIN joint_stage_event w ON w.project_id = p.id AND w.stage = 'Welding' AND w.status = 'Passed'
              WHERE p.deleted_at IS NULL GROUP BY p.id ORDER BY 3 DESC, p.code LIMIT ?1",
         )
         .and_then(|mut statement| {

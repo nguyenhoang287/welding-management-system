@@ -73,19 +73,15 @@ impl QcGridKind {
         matches!(key, "drawingNo" | "revNo" | "sheet" | "jointNo")
     }
 
-    /// Only request headers and notes can be patched. Report numbers, ACC
-    /// verdicts, technicians and derived status are append-only QC evidence.
-    fn editable(self, key: &str) -> bool {
-        match self {
-            Self::FitUp => matches!(key, "fitUpRequestNo" | "fitUpRemark"),
-            Self::Visual => matches!(key, "visualRequestNo" | "visualRemark"),
-            Self::Ndt => matches!(key, "ndtRemark"),
-            Self::WeldSummary => false,
-        }
+    /// The workbook grids are a view of append-only QC evidence, not an entry
+    /// surface. Request headers are frozen and an NDT request header is shared
+    /// by the whole batch, so no key on any of these four grids is writable.
+    fn editable(self, _key: &str) -> bool {
+        false
     }
 
     fn read_only(self) -> bool {
-        self == Self::WeldSummary
+        true
     }
 }
 
@@ -1206,21 +1202,19 @@ mod tests {
     }
 
     #[test]
-    fn only_workbook_metadata_is_editable() {
-        assert!(editable(QcGridKind::FitUp, "fitUpRequestNo"));
-        assert!(editable(QcGridKind::FitUp, "fitUpRemark"));
-        assert!(!editable(QcGridKind::FitUp, "fitUpReportNo"));
-        assert!(editable(QcGridKind::Visual, "visualRequestNo"));
-        assert!(!editable(QcGridKind::Visual, "visualReportDate"));
-        assert!(editable(QcGridKind::Ndt, "ndtRemark"));
-        assert!(!editable(QcGridKind::Ndt, "ndtReportNo"));
-    }
-
-    #[test]
-    fn weld_summary_grid_is_read_only() {
-        assert!(QcGridKind::WeldSummary.read_only());
-        assert!(!editable(QcGridKind::WeldSummary, "drawingNo"));
-        assert!(!editable(QcGridKind::WeldSummary, "status"));
+    fn every_workbook_grid_is_read_only() {
+        for kind in [
+            QcGridKind::FitUp,
+            QcGridKind::Visual,
+            QcGridKind::Ndt,
+            QcGridKind::WeldSummary,
+        ] {
+            assert!(kind.read_only());
+            assert!(!editable(kind, "fitUpRequestNo"));
+            assert!(!editable(kind, "visualRequestNo"));
+            assert!(!editable(kind, "ndtRemark"));
+            assert!(!editable(kind, "status"));
+        }
     }
 
     #[test]

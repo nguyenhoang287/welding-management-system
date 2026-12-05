@@ -190,6 +190,22 @@ fn qc_router(state: AppState, current: CurrentUserHandle) -> axum::Router {
             get(wms_server::qc::get_qc_job_or_report).post(wms_server::qc::approve_qc_job),
         )
         .route(
+            "/api/v1/projects/{code}/qc/amendments",
+            post(wms_server::qc::propose_qc_amendment),
+        )
+        .route(
+            "/api/v1/projects/{code}/qc/amendments/{tail}",
+            post(wms_server::qc::apply_qc_amendment),
+        )
+        .route(
+            "/api/v1/projects/{code}/qc/amendments/list",
+            get(wms_server::qc::list_qc_amendments),
+        )
+        .route(
+            "/api/v1/projects/{code}/qc/orphan-joints",
+            get(wms_server::qc::list_qc_orphan_joints),
+        )
+        .route(
             "/api/v1/projects/{code}/qc/inspections:record",
             post(wms_server::qc::record_qc_inspection_report),
         )
@@ -472,6 +488,26 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .await
     .expect("insert certificate");
 
+    // P3: the project read model is cached per project and invalidated by writes.
+    let first = wms_server::qc_data::load(pool, project_id)
+        .await
+        .expect("first read-model load");
+    let second = wms_server::qc_data::load(pool, project_id)
+        .await
+        .expect("second read-model load");
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "the second read must hit the project cache"
+    );
+    wms_server::qc_data::invalidate_all();
+    let third = wms_server::qc_data::load(pool, project_id)
+        .await
+        .expect("third read-model load");
+    assert!(
+        !std::sync::Arc::ptr_eq(&first, &third),
+        "a write must drop the cached read model"
+    );
+
     let admin = person(admin_id, org_id, "Admin", &["WM"]);
     let checker = person(checker_id, org_id, "Admin", &["WM"]);
     let viewer = person(viewer_id, org_id, "Operator", &["WM"]);
@@ -564,6 +600,22 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(
         count(pool, "SELECT count(*) FROM qc_inspection_result").await,
         1
+    );
+
+    // The report-number registry is ONE namespace: a report document may not
+    // reuse a number that already belongs to an inspection result. The DB
+    // trigger raises 23505 instead of silently keeping both.
+    let cross = db::query(
+        "INSERT INTO report_document (project_id, kind, report_no, created_by, updated_by)
+         VALUES ($1, 'Summary', 'RT-1', $2, $2)",
+    )
+    .bind(project_id)
+    .bind(admin_id)
+    .execute(pool)
+    .await;
+    assert!(
+        cross.is_err(),
+        "a report document must not reuse a result report number"
     );
 
     // One result per attempt: the once-guard is a rule refusal (422), never
@@ -761,6 +813,21 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         "the weld-map requirements are frozen onto the repair: {stored_notes}"
     );
 
+    // An open repair blocks an amendment of the result that opened it.
+    let (status, body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments"),
+        json!({
+            "inspectionId": inspection_1,
+            "reason": "correct the note",
+            "notes": "amended while repair is open"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(error_code(&body), "rejected_by_rule");
+
     // The re-exam must name the repair's required method; a wrong one is a
     // rule refusal before anything is written.
     let (status, body, _) = send_json(
@@ -826,6 +893,57 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
             .await
             .expect("reexam result repair link");
     assert_eq!(linked_reexam_result, Some(repair_id));
+
+    // Amendments are maker-checker: the proposer cannot apply, a checker can;
+    // a report number owned by another result is refused as a 422.
+    let (status, proposed, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments"),
+        json!({
+            "inspectionId": inspection_1,
+            "reason": "correct the result note",
+            "notes": "amended by a checker"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{proposed:?}");
+    let amendment_id = proposed["data"]["id"].as_i64().expect("amendment id");
+    let (status, body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments/{amendment_id}:apply"),
+        json!({"note": "self approval must fail"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(error_code(&body), "rejected_by_rule");
+
+    let (status, body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments"),
+        json!({
+            "inspectionId": inspection_1,
+            "reason": "try a duplicate report number",
+            "reportNo": "RT-2"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(error_code(&body), "unique_violation");
+
+    as_user(&current, checker.clone());
+    let (status, applied, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments/{amendment_id}:apply"),
+        json!({"note": "checked and applied"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{applied:?}");
+    assert_eq!(applied["data"]["status"], "Applied");
+    as_user(&current, admin.clone());
 
     // ---------------------------------------------------------------- holds
     let (status, body) = send_get(&app, &format!("{base}/joints/WM-1/J-1/summary")).await;
@@ -1001,6 +1119,26 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(status, StatusCode::CREATED, "{body:?}");
     assert_eq!(body["data"]["status"], "Approved");
     assert_eq!(body["data"]["approvedByName"], "Checker");
+
+    // An approved job freezes the joint: its evidence cannot be amended.
+    let (amend_status, amend_body, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments"),
+        json!({
+            "inspectionId": inspection_1,
+            "reason": "amend after the job was approved",
+            "notes": "must be refused"
+        }),
+    )
+    .await;
+    assert_eq!(
+        amend_status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{amend_body:?}"
+    );
+    assert_eq!(error_code(&amend_body), "rejected_by_rule");
+
     assert_eq!(body["data"]["decisionNote"], "All evidence reviewed");
     assert_eq!(body["data"]["ruleVersion"], "QC-JOB-APPROVAL-1");
     let snapshot = body["data"]["snapshot"].as_array().expect("snapshot");
@@ -1214,6 +1352,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     // ----------------------------------------------------- file-shaped seams
     // The register export is a real XLSX in the exact import shape. The client
     // must be able to download it and import it unchanged.
+    let export_log_before_register = count(pool, "SELECT count(*) FROM export_log").await;
     let request = HttpRequest::builder()
         .method("GET")
         .uri(format!("{base}/inspections:export"))
@@ -1234,6 +1373,37 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     let grid = wms_file::read_sheet(&bytes, None).expect("valid workbook");
     assert_eq!(grid.sheet_name, "Inspections");
     assert_eq!(grid.rows[0].cells[0].as_deref(), Some("WeldMapDrawingNo"));
+    // Contract §3.3b: a register export (template=false) writes one export fact.
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM export_log").await,
+        export_log_before_register + 1,
+        "the QC register export must be logged"
+    );
+    assert_eq!(
+        db::query_scalar::<_, String>("SELECT discipline FROM export_log ORDER BY id DESC LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .expect("register export discipline"),
+        "QC"
+    );
+
+    // The template download is not a register export and must not log.
+    let request = HttpRequest::builder()
+        .method("GET")
+        .uri(format!("{base}/inspections:export?template=true"))
+        .body(Body::empty())
+        .expect("template request");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("template response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM export_log").await,
+        export_log_before_register + 1,
+        "a template download must not write an export fact"
+    );
 
     let export_log_count = count(pool, "SELECT count(*) FROM export_log").await;
     let export_audit_count = count(
@@ -1371,9 +1541,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(
         count(
             pool,
-            &format!(
-                "SELECT count(*) FROM qc_inspection_defect WHERE inspection_id = {ndt_result}"
-            ),
+            &format!("SELECT count(*) FROM qc_inspection_defect WHERE result_id = {ndt_result}"),
         )
         .await,
         1,
@@ -1397,9 +1565,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(
         count(
             pool,
-            &format!(
-                "SELECT count(*) FROM qc_inspection_defect WHERE inspection_id = {ndt_result}"
-            ),
+            &format!("SELECT count(*) FROM qc_inspection_defect WHERE result_id = {ndt_result}"),
         )
         .await,
         1,
@@ -1429,6 +1595,105 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+
+    // ------------------------------------------- inspector + requirements
+    // The inspector is the account that operated (a user FK); the free-text
+    // column stays only as a legacy display snapshot.
+    assert_eq!(
+        db::query_scalar::<_, Option<i64>>(
+            "SELECT inspector_user_id FROM qc_inspection_result WHERE id = $1"
+        )
+        .bind(ndt_result)
+        .fetch_one(pool)
+        .await
+        .expect("result inspector"),
+        Some(admin_id)
+    );
+    assert_eq!(
+        db::query_scalar::<_, Option<i64>>(
+            "SELECT inspector_user_id FROM qc_inspection WHERE id = $1"
+        )
+        .bind(ndt_inspection)
+        .fetch_one(pool)
+        .await
+        .expect("request inspector"),
+        Some(admin_id)
+    );
+
+    // The weld-map trigger projects the customer's TEXT cell into the numeric
+    // requirement: '1' means 100% (the legacy workbook convention) and an
+    // ambiguous cell is flagged for review instead of being guessed.
+    db::query(
+        "INSERT INTO weld_map_row(project_id, weld_map_drawing_no, joint_no, batch_id,
+                utlam_percent, ut_percent, mt_percent)
+         VALUES ($1, 'WM-3', 'J-3', $2, '1', '50', 'x')",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .expect("insert third joint");
+    assert_eq!(
+        db::query_scalar::<_, String>(
+            "SELECT r.percent::text FROM joint_ndt_requirement r
+             JOIN joint j ON j.id = r.joint_id
+             WHERE j.project_id = $1 AND j.weld_map_drawing_no = 'WM-3'
+               AND j.joint_no = 'J-3' AND r.method = 'LAM'"
+        )
+        .bind(project_id)
+        .fetch_one(pool)
+        .await
+        .expect("lam requirement"),
+        "100.00"
+    );
+    assert!(
+        db::query_scalar::<_, bool>(
+            "SELECT r.needs_review FROM joint_ndt_requirement r
+             JOIN joint j ON j.id = r.joint_id
+             WHERE j.project_id = $1 AND j.weld_map_drawing_no = 'WM-3'
+               AND j.joint_no = 'J-3' AND r.method = 'MT'"
+        )
+        .bind(project_id)
+        .fetch_one(pool)
+        .await
+        .expect("mt review flag"),
+        "an ambiguous percentage cell is reviewed, not guessed"
+    );
+
+    // ------------------------------------------------------------ orphan queue
+    let (status, body) = send_get(&app, &format!("{base}/orphan-joints")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(
+        body["total"], 0,
+        "every fixture row names a joint in the catalogue: {body:?}"
+    );
+    // The parent gate refuses NEW orphans; disable it once to reproduce the
+    // legacy rows the queue exists for, then restore it immediately.
+    db::query("ALTER TABLE qc_inspection DISABLE TRIGGER trg_wms_qc_require_joint")
+        .execute(pool)
+        .await
+        .expect("disable joint gate");
+    db::query(
+        "INSERT INTO qc_inspection(request_id, project_id, weld_map_drawing_no, joint_no,
+                method, request_date, attempt_no, created_by)
+         VALUES ('ORPHAN-1', $1, 'WM-ORPHAN', 'J-ORPHAN', 'RT', '2026-01-01', 1, $2)",
+    )
+    .bind(project_id)
+    .bind(admin_id)
+    .execute(pool)
+    .await
+    .expect("insert legacy orphan");
+    db::query("ALTER TABLE qc_inspection ENABLE TRIGGER trg_wms_qc_require_joint")
+        .execute(pool)
+        .await
+        .expect("enable joint gate");
+    let (status, body) = send_get(&app, &format!("{base}/orphan-joints")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(body["total"], 1, "{body:?}");
+    assert_eq!(body["items"][0]["weldMapDrawingNo"], "WM-ORPHAN");
+    assert_eq!(body["items"][0]["jointNo"], "J-ORPHAN");
+    assert_eq!(body["items"][0]["sources"], json!(["qc_inspection"]));
+    assert_eq!(body["items"][0]["recordCount"], 1);
 
     Ok(())
 }

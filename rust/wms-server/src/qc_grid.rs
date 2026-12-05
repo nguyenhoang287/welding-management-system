@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
 use wms_contract::columns::{
     ColumnSpec, FIT_UP_REPORT_COLUMNS, NDT_REQUEST_COLUMNS, VISUAL_REPORT_COLUMNS,
     WELD_SUMMARY_COLUMNS,
@@ -105,7 +106,7 @@ pub async fn list(
         }) {
             continue;
         }
-        let row = project_row(kind, joint);
+        let row = project_row(kind, joint, project.timezone);
         if status_filter.as_ref().is_some_and(|value| {
             row.values
                 .get("status")
@@ -124,8 +125,8 @@ pub async fn list(
     Ok(PagedBody::new(items, total, page as i32, size as i32))
 }
 
-fn project_row(kind: GridKind, joint: &JointFacts) -> DataControlRowDto {
-    let source = crate::data_control::row(joint);
+fn project_row(kind: GridKind, joint: &JointFacts, tz: chrono_tz::Tz) -> DataControlRowDto {
+    let source = crate::data_control::row(joint, tz);
     let mut values = BTreeMap::new();
     for column in kind.columns() {
         let mut value = source.values.get(column.key).cloned().unwrap_or_default();
@@ -176,8 +177,15 @@ fn derived(
 /// method. Pick the report with the newest report date, across all six NDT
 /// methods — not "UT first", which showed an older UT report while RT was the
 /// one just recorded. Ties keep the later method in the catalogue.
+fn parse_report_date(text: &str) -> Option<NaiveDate> {
+    let text = text.trim();
+    NaiveDate::parse_from_str(text, "%d/%m/%Y")
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok())
+}
+
 fn latest_report(source: &BTreeMap<String, String>, want_date: bool) -> String {
-    let mut best: Option<(&str, String)> = None;
+    let mut best: Option<(&str, NaiveDate, String)> = None;
     for prefix in ["ut", "paut", "rt", "mt", "pt", "mtag"] {
         let Some(number) = source
             .get(&format!("{prefix}ReportNo"))
@@ -186,17 +194,21 @@ fn latest_report(source: &BTreeMap<String, String>, want_date: bool) -> String {
         else {
             continue;
         };
-        let date = source
+        let date_text = source
             .get(&format!("{prefix}ReportDate"))
             .cloned()
             .unwrap_or_default();
-        if best.as_ref().is_none_or(|(_, best_date)| date > *best_date) {
-            best = Some((number, date));
+        let date = parse_report_date(&date_text).unwrap_or(NaiveDate::MIN);
+        if best
+            .as_ref()
+            .is_none_or(|(_, best_date, _)| date > *best_date)
+        {
+            best = Some((number, date, date_text));
         }
     }
     match best {
-        Some((_, date)) if want_date => date,
-        Some((number, _)) => number.to_string(),
+        Some((_, _, date)) if want_date => date,
+        Some((number, _, _)) => number.to_string(),
         None => String::new(),
     }
 }
@@ -292,6 +304,24 @@ mod tests {
         assert_eq!(
             derived(GridKind::Ndt, "ndtReportDate", None, None, &values),
             "2026-12-01"
+        );
+    }
+
+    #[test]
+    fn the_ndt_report_number_compares_real_dates_not_dd_mm_yyyy_strings() {
+        let values = source(&[
+            ("utReportNo", "UT-1"),
+            ("utReportDate", "31/01/2026"),
+            ("rtReportNo", "RT-9"),
+            ("rtReportDate", "01/12/2026"),
+        ]);
+        assert_eq!(
+            derived(GridKind::Ndt, "ndtReportNo", None, None, &values),
+            "RT-9"
+        );
+        assert_eq!(
+            derived(GridKind::Ndt, "ndtReportDate", None, None, &values),
+            "01/12/2026"
         );
     }
 

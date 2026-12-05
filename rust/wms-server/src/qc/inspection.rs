@@ -14,6 +14,10 @@ pub async fn list_inspections(
     let joint = clean(query.joint_no.as_deref());
     let method = clean(query.method.as_deref());
     let result = clean(query.result.as_deref());
+    // A contractor account sees its own attempts and the requests it issued;
+    // QC engineers and managers keep the full project view.
+    let scoped = is_ndt_contractor(pool, project.id, user.id).await?;
+    let scope = scoped.then_some(user.id);
 
     let total: i64 = crate::db::query_scalar(
         "SELECT count(*) FROM qc_inspection i
@@ -22,13 +26,18 @@ pub async fn list_inspections(
            AND ($2::citext IS NULL OR i.weld_map_drawing_no = $2::citext)
            AND ($3::citext IS NULL OR i.joint_no = $3::citext)
            AND ($4::text IS NULL OR i.method = $4)
-           AND ($5::text IS NULL OR COALESCE(r.result, 'Pending') = $5)",
+           AND ($5::text IS NULL OR COALESCE(r.result, 'Pending') = $5)
+           AND ($6::bigint IS NULL OR i.created_by = $6
+                OR i.ndt_request_id IN (
+                    SELECT q.id FROM qc_ndt_request q
+                    WHERE q.project_id = $1 AND q.issued_to_user_id = $6))",
     )
     .bind(project.id)
     .bind(&drawing)
     .bind(&joint)
     .bind(&method)
     .bind(&result)
+    .bind(scope)
     .fetch_one(pool)
     .await?;
 
@@ -39,6 +48,10 @@ pub async fn list_inspections(
            AND ($3::citext IS NULL OR i.joint_no = $3::citext)
            AND ($4::text IS NULL OR i.method = $4)
            AND ($5::text IS NULL OR COALESCE(r.result, 'Pending') = $5)
+           AND ($8::bigint IS NULL OR i.created_by = $8
+                OR i.ndt_request_id IN (
+                    SELECT q.id FROM qc_ndt_request q
+                    WHERE q.project_id = $1 AND q.issued_to_user_id = $8))
          ORDER BY i.id DESC LIMIT $6 OFFSET $7"
     ))
     .bind(project.id)
@@ -48,6 +61,7 @@ pub async fn list_inspections(
     .bind(&result)
     .bind(size as i64)
     .bind(query.offset())
+    .bind(scope)
     .fetch_all(pool)
     .await?;
 
@@ -80,7 +94,7 @@ pub async fn create_request(
         request_date: Some(request.request_date),
         request_no: request.request_no.clone(),
         inspector: request.inspector.clone(),
-        coverage_percent: request.coverage_percent.map(decimal_of),
+        coverage_percent: request.coverage_percent,
         notes: request.notes.clone(),
     };
     let errors = InspectionLifecycleRules::validate_request(Some(&input));
@@ -93,7 +107,7 @@ pub async fn create_request(
         None => {
             require_joint(&mut *tx, project.id, &drawing, &joint).await?;
             insert_request(
-                &mut *tx, project.id, &drawing, &joint, request, user.id, None,
+                &mut *tx, project.id, &drawing, &joint, request, user.id, None, None,
             )
             .await?
         }
@@ -152,6 +166,7 @@ pub async fn create_request(
                 request,
                 user.id,
                 Some(repair.id),
+                None,
             )
             .await?
         }
@@ -179,6 +194,9 @@ pub async fn create_request(
     to_inspection_dto(&after)
 }
 
+// The extra id is the NDT request header this attempt belongs to; callers
+// already pass the other six values individually.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_request(
     tx: &mut PgConnection,
     project_id: i64,
@@ -187,25 +205,46 @@ pub(crate) async fn insert_request(
     request: &CreateInspectionRequest,
     actor_id: i64,
     repair_id: Option<i64>,
+    ndt_request_id: Option<i64>,
 ) -> ApiResult<i64> {
+    let method = method_label(request.method);
+    // One sequence per joint x method. The unique index is the backstop for a
+    // concurrent insert; the service maps that to a 422, never a 500.
+    let attempt_no: i32 = crate::db::query_scalar(
+        "SELECT COALESCE(max(attempt_no), 0) + 1
+         FROM qc_inspection
+         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext
+           AND joint_no = $3::citext AND method = $4",
+    )
+    .bind(project_id)
+    .bind(drawing_no)
+    .bind(joint_no)
+    .bind(method)
+    .fetch_one(&mut *tx)
+    .await?;
     let row = crate::db::query(
         "INSERT INTO qc_inspection (request_id, project_id, weld_map_drawing_no, joint_no,
-                method, request_date, request_no, inspector, coverage_percent, repair_id, notes,
-                created_by)
-         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12)
+                method, request_date, request_no, inspector, inspector_user_id,
+                coverage_percent, repair_id, notes, ndt_request_id, attempt_no, created_by)
+         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          RETURNING id",
     )
     .bind(new_request_id())
     .bind(project_id)
     .bind(drawing_no)
     .bind(joint_no)
-    .bind(method_label(request.method))
+    .bind(method)
     .bind(request.request_date)
     .bind(clean(request.request_no.as_deref()))
     .bind(clean(request.inspector.as_deref()))
-    .bind(request.coverage_percent.map(decimal_of))
+    // The account that opened the attempt is the inspector of record; the text
+    // column above stays only as a legacy display snapshot.
+    .bind(actor_id)
+    .bind(request.coverage_percent)
     .bind(repair_id)
     .bind(clean(request.notes.as_deref()))
+    .bind(ndt_request_id)
+    .bind(attempt_no)
     .bind(actor_id)
     .fetch_one(&mut *tx)
     .await?;
@@ -297,8 +336,8 @@ pub async fn record_result(
     let result_row = crate::db::query(
         "INSERT INTO qc_inspection_result (inspection_id, project_id, weld_map_drawing_no,
                 joint_no, inspection_date, report_no, acceptance_standard, acceptance_clause,
-                result, inspector, notes, reexamines_repair_id, created_by)
-         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                result, inspector, inspector_user_id, notes, reexamines_repair_id, created_by)
+         VALUES ($1, $2, $3::citext, $4::citext, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id",
     )
     .bind(inspection.id)
@@ -311,6 +350,8 @@ pub async fn record_result(
     .bind(clean(request.acceptance_clause.as_deref()))
     .bind(result_label(request.result))
     .bind(clean(request.inspector.as_deref()))
+    // Same rule as the request row: the operating account is the inspector FK.
+    .bind(user.id)
     .bind(clean(request.notes.as_deref()))
     .bind(inspection.repair_id)
     .bind(user.id)
@@ -551,4 +592,20 @@ async fn read_inspection_by_report(
     };
     let mut conn = pool.acquire().await?;
     read_inspection(&mut conn, project_id, id).await.map(Some)
+}
+
+/// True when the caller holds the contractor role on this project.
+async fn is_ndt_contractor(pool: &PgPool, project_id: i64, user_id: i64) -> ApiResult<bool> {
+    let value: bool = crate::db::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM project_member pm
+             JOIN app_role r ON r.id = pm.role_id
+             WHERE pm.project_id = $1 AND pm.user_id = $2 AND r.key = 'ndt-contractor'
+         )",
+    )
+    .bind(project_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(value)
 }

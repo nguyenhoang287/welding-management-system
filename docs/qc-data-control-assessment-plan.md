@@ -8,6 +8,11 @@
 **Trạng thái:** QC-0…QC-2 **đã triển khai** — API + lifecycle server + import/export +
 qualification gate + job approval/report + màn QC Dioxus Desktop; QC-3 trở đi vẫn là kế hoạch.
 
+> **Cập nhật 05/12/2026 — chuẩn hoá mapping:** bảng `joint`/spool canonical, %NDT numeric
+> (`1` = 100%), một luật Status/Error trong `wms-core`, amend kết quả 2 bước có maker-checker,
+> inspector FK theo tài khoản, export/import workbook 104 cột (metadata-only), batch PATCH,
+> role `ndt-contractor`, change feed/cache cho entity mới. Chi tiết:
+> `qc-data-control-mapping-import-export-plan.md` (migration 0026–0039).
 > **Cập nhật 25/11/2026 — đã làm gì rồi:** **18 endpoint** `/api/v1/projects/{code}/qc/*`
 > (migration 0011–0019), luật thuần `InspectionLifecycleRules`, maker-checker cho hold và cho
 > job approval, idempotency user-scope, change feed cho entity QC, màn **QC** trong Dioxus

@@ -23,7 +23,11 @@ pub mod lifecycle;
 pub mod qualification;
 pub mod quality_rules;
 
-pub use data_control::{DataControlStatus, EditStamp, error_summary, last_edit, ndt_technician};
+pub use data_control::{
+    CompletionInput, DataControlStatus, EditStamp, MethodVerdict, NdtRequirement,
+    NormalizedRequirement, completion_and_issues, error_summary, inspection_method, last_edit,
+    ndt_technician, normalize_requirement, required_methods,
+};
 pub use job_approval::{
     JobApprovalDecision, JobApprovalInput, JobApprovalRules, JobApprovalSnapshotJoint,
     JobApprovalTargetInput,

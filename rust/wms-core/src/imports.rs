@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 pub mod certificate_parser;
+pub mod data_control_import;
 pub mod parsers;
 pub mod qc_import;
 pub mod stage_import;

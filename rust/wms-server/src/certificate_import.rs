@@ -69,6 +69,7 @@ pub async fn import_certificates(
     import_failed(&result)?;
     let mut tx = pool.begin().await?;
     let mut created = 0i32;
+    let mut pending: Vec<PendingCertificate> = Vec::new();
     let mut updated = 0i32;
     let present = &result.present_fields;
 
@@ -128,13 +129,8 @@ pub async fn import_certificates(
         .fetch_optional(&mut *tx)
         .await?;
 
-        let action = if existing.is_some() {
-            "update"
-        } else {
-            "create"
-        };
-        let written = if let Some(id) = existing {
-            crate::db::query(
+        if let Some(id) = existing {
+            let written = crate::db::query(
                 "UPDATE certificate SET
                     discipline = $1, process = $2, \"position\" = $3,
                     base_metal = CASE WHEN $4 THEN $5 ELSE base_metal END,
@@ -186,55 +182,158 @@ pub async fn import_certificates(
             .bind(id)
             .bind(user.org_id)
             .fetch_one(&mut *tx)
-            .await?
-        } else {
-            crate::db::query(
-                "INSERT INTO certificate (
-                    org_id, welder_id, discipline, process, \"position\", code, base_metal, od_range,
-                    thickness_range, backing, consumable_range, date_of_test, valid_until, expiry_date,
-                    issuer_cert_no, wqt_ref, issued_in_project, origin, qualified_position, note,
-                    created_by, updated_by)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21)
-                 RETURNING id, to_jsonb(certificate)::text AS doc",
+            .await?;
+            let doc: Value = {
+                let text: String = written.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written certificate could not be read for audit.")
+                })?
+            };
+            audit_import(
+                &mut tx,
+                user.org_id,
+                &id.to_string(),
+                "update",
+                &doc,
+                user.id,
             )
-            .bind(user.org_id)
-            .bind(welder_id)
-            .bind(&row.discipline)
-            .bind(&row.process)
-            .bind(&row.position)
-            .bind(&row.code)
-            .bind(row.base_metal.as_deref())
-            .bind(row.od_range.as_deref())
-            .bind(row.thickness_range.as_deref())
-            .bind(row.backing.as_deref())
-            .bind(row.consumable_range.as_deref())
-            .bind(row.date_of_test)
-            .bind(row.valid_until)
-            .bind(row.expiry_date)
-            .bind(row.issuer_cert_no.as_deref())
-            .bind(row.wqt_ref.as_deref())
-            .bind(row.issued_in_project.as_deref())
-            .bind(&row.origin)
-            .bind(row.qualified_position.as_deref())
-            .bind(row.note.as_deref())
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?
-        };
-        let id: i64 = written.get("id");
-        let doc: Value = {
-            let text: String = written.get("doc");
-            serde_json::from_str(&text).map_err(|_| {
-                ApiError::new_internal("The written certificate could not be read for audit.")
-            })?
-        };
-        audit_import(&mut tx, user.org_id, &id.to_string(), action, &doc, user.id).await?;
-        if action == "create" {
-            created += 1;
-        } else {
+            .await?;
             updated += 1;
+            continue;
+        }
+
+        pending.push(PendingCertificate {
+            welder_id,
+            discipline: row.discipline.clone(),
+            process: row.process.clone(),
+            position: row.position.clone(),
+            code: row.code.clone(),
+            base_metal: row.base_metal.clone(),
+            od_range: row.od_range.clone(),
+            thickness_range: row.thickness_range.clone(),
+            backing: row.backing.clone(),
+            consumable_range: row.consumable_range.clone(),
+            date_of_test: row.date_of_test,
+            valid_until: row.valid_until,
+            expiry_date: row.expiry_date,
+            issuer_cert_no: row.issuer_cert_no.clone(),
+            wqt_ref: row.wqt_ref.clone(),
+            issued_in_project: row.issued_in_project.clone(),
+            origin: row.origin.clone(),
+            qualified_position: row.qualified_position.clone(),
+            note: row.note.clone(),
+        });
+    }
+
+    // New certificates are plain inserts: one multi-row VALUES per 200 rows.
+    for chunk in pending.chunks(200) {
+        let mut sql = String::from(
+            "INSERT INTO certificate (
+                org_id, welder_id, discipline, process, \"position\", code, base_metal, od_range,
+                thickness_range, backing, consumable_range, date_of_test, valid_until, expiry_date,
+                issuer_cert_no, wqt_ref, issued_in_project, origin, qualified_position, note,
+                created_by, updated_by) VALUES ",
+        );
+        for index in 0..chunk.len() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let base = index * 22 + 1;
+            sql.push_str(&format!(
+                "(${base}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}::date, ${}::date, ${}::date, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10,
+                base + 11,
+                base + 12,
+                base + 13,
+                base + 14,
+                base + 15,
+                base + 16,
+                base + 17,
+                base + 18,
+                base + 19,
+                base + 20,
+                base + 21
+            ));
+        }
+        sql.push_str(" RETURNING id, to_jsonb(certificate)::text AS doc");
+        let mut query = crate::db::query(&sql);
+        for item in chunk {
+            query = query
+                .bind(user.org_id)
+                .bind(item.welder_id)
+                .bind(&item.discipline)
+                .bind(&item.process)
+                .bind(&item.position)
+                .bind(&item.code)
+                .bind(item.base_metal.as_deref())
+                .bind(item.od_range.as_deref())
+                .bind(item.thickness_range.as_deref())
+                .bind(item.backing.as_deref())
+                .bind(item.consumable_range.as_deref())
+                .bind(item.date_of_test)
+                .bind(item.valid_until)
+                .bind(item.expiry_date)
+                .bind(item.issuer_cert_no.as_deref())
+                .bind(item.wqt_ref.as_deref())
+                .bind(item.issued_in_project.as_deref())
+                .bind(&item.origin)
+                .bind(item.qualified_position.as_deref())
+                .bind(item.note.as_deref())
+                .bind(user.id)
+                .bind(user.id);
+        }
+        for row in query.fetch_all(&mut *tx).await? {
+            let id: i64 = row.get("id");
+            let doc: Value = {
+                let text: String = row.get("doc");
+                serde_json::from_str(&text).map_err(|_| {
+                    ApiError::new_internal("The written certificate could not be read for audit.")
+                })?
+            };
+            audit_import(
+                &mut tx,
+                user.org_id,
+                &id.to_string(),
+                "create",
+                &doc,
+                user.id,
+            )
+            .await?;
+            created += 1;
         }
     }
     tx.commit().await?;
     Ok(import_report(created, updated, result.warnings))
+}
+
+/// One new certificate waiting for the chunked insert.
+struct PendingCertificate {
+    welder_id: i64,
+    discipline: String,
+    process: String,
+    position: String,
+    code: String,
+    base_metal: Option<String>,
+    od_range: Option<String>,
+    thickness_range: Option<String>,
+    backing: Option<String>,
+    consumable_range: Option<String>,
+    date_of_test: chrono::NaiveDate,
+    valid_until: chrono::NaiveDate,
+    expiry_date: Option<chrono::NaiveDate>,
+    issuer_cert_no: Option<String>,
+    wqt_ref: Option<String>,
+    issued_in_project: Option<String>,
+    origin: String,
+    qualified_position: Option<String>,
+    note: Option<String>,
 }
