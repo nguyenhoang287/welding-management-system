@@ -646,6 +646,82 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
     .await;
     assert_eq!(after_patch["items"][0]["values"]["weldPosition"], "5G");
 
+    // LAM is a UT lamination check: the percentage makes a UT examination
+    // mandatory, and the customer's Lamination report document is the other
+    // half of the same requirement. One grid cell without the other is Not
+    // Complete, and the reason travels in Error Info.
+    let lam_patch = write_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{project_code}/data-control/rows"))
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+                .body(Body::from(
+                    serde_json::json!({
+                        "drawingNo": "WM-1",
+                        "jointNo": "J-1",
+                        "version": 2,
+                        "values": { "lamRate": "1" }
+                    })
+                    .to_string(),
+                ))
+                .expect("lam request"),
+        )
+        .await
+        .expect("lam response");
+    assert_eq!(lam_patch.status(), StatusCode::OK);
+    let lam_body = to_bytes(lam_patch.into_body(), usize::MAX)
+        .await
+        .expect("lam body");
+    let lam_row: Value = serde_json::from_slice(&lam_body).expect("lam row json");
+    assert_eq!(lam_row["values"]["lamFlag"], "x", "{lam_row:?}");
+    assert_eq!(lam_row["values"]["status"], "Not Complete");
+    assert!(
+        lam_row["values"]["errorInfo"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Missing lamination report"),
+        "a required LAM must name the missing document: {lam_row:?}"
+    );
+
+    let report_patch = write_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/projects/{project_code}/data-control/rows"))
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+                .body(Body::from(
+                    serde_json::json!({
+                        "drawingNo": "WM-1",
+                        "jointNo": "J-1",
+                        "version": 3,
+                        "values": { "laminationReportNo": "LAM-1" }
+                    })
+                    .to_string(),
+                ))
+                .expect("lamination report request"),
+        )
+        .await
+        .expect("lamination report response");
+    assert_eq!(report_patch.status(), StatusCode::OK);
+    let report_body = to_bytes(report_patch.into_body(), usize::MAX)
+        .await
+        .expect("lamination report body");
+    let report_row: Value = serde_json::from_slice(&report_body).expect("report row json");
+    assert!(
+        !report_row["values"]["errorInfo"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Missing lamination report"),
+        "linking the Lamination report clears the blocker: {report_row:?}"
+    );
+
     let settings = get_json(
         &app,
         &tokens.access_token,

@@ -2,14 +2,17 @@
 
 **Ngày:** 05/12/2026
 **Trạng thái (05/12/2026, đợt hoàn thiện cuối):** đã triển khai P0–P4 trên working tree và **qua gate**:
-`fmt --check` / `check` / `clippy -D warnings` / `cargo-deny` PASS, workspace **654 PASS / 0 fail**,
-baseline `0039 / 66 bảng / 654 test` OK, `verify-api.py` **98 path / 132 operation** đều trả lời,
+`fmt --check` / `check` / `clippy -D warnings` / `cargo-deny` PASS, workspace **656 PASS / 0 fail**,
+baseline `0039 / 66 bảng / 656 test` OK, `verify-api.py` **98 path / 132 operation** đều trả lời,
 3 smoke QC (`wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke`) +
 `scripts/verify-qc-data-control.py` PASS, `scripts/seed-data-control-sample.py` chạy 2 lần (lần hai
 idempotent: 0 mới / 32 đã có). Migration `0026`–`0039` đã chạy trên DB clone + dev. Đợt cuối đóng nốt:
 trigger `0039` đồng bộ `joint`/`joint_ndt_requirement` với mọi writer, `GET /qc/orphan-joints`,
 `inspector_user_id` ghi từ tài khoản thao tác, import QC bỏ cột Inspector + warning, audit
-`data_control` có `operation_id`, seed Data Control golden. Đã commit local theo baseline AGENTS, **chưa push**.
+`data_control` có `operation_id`, seed Data Control golden. **Bổ sung sau rà soát (05/12/2026):**
+`LAM` = UT lamination check — `%LAM > 0` đóng bằng UT `Accept` **và** báo cáo `Lamination`; thiếu
+báo cáo ⇒ `Missing lamination report` (xem §3.3 + D32), áp cho cả Data Control, QC summary/job
+approval và Weld Summary. Đã commit local theo baseline AGENTS, **chưa push**.
 **Phạm vi:** `GET/PATCH /data-control`, `GET /qc-grid/{kind}`, read model `qc_data`, 6 bảng `qc_*`,
 `report_document(_joint)`, `weld_map_row`, `joint_stage_event`, đường import/export QC, desktop grid,
 thống kê manager.
@@ -202,6 +205,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_joint_ndt_requirement
 - Một hàm thuần duy nhất trong `wms-core`: `required_methods(&[Requirement]) -> Vec<Method>`.
   Xoá 3 parser cũ.
 - Dữ liệu cũ **không bị ghi đè** khi chưa duyệt `needs_review`.
+- **`LAM` là UT lamination check (bổ sung 05/12/2026):** LAM không phải phương pháp NDT thứ 11 —
+  chứng từ là UT, nên `inspection_method("LAM") = "UT"` (LAM đóng bằng một UT `Accept`). Nhưng khách
+  còn nhận **báo cáo lamination** riêng, nên khi `%LAM > 0`: `Status` chỉ `Completed` khi có **cả**
+  UT `Accept` **và** `report_document` kind `Lamination` có `report_no`; thiếu báo cáo ⇒ `Error Info`
+  có `Missing lamination report`. Luật này nằm trong `wms_core` và dùng chung cho Data Control,
+  QC summary/job approval và Weld Summary.
+  *Chưa làm (module Lamination):* `laminationRequestNo/Date`, `laminationResult` vẫn trống; nếu khách
+  cần kết quả lamination độc lập thì phải thêm method `LAM` vào catalogue + CHECK DB + UI (slice riêng).
 
 ### 3.4 `inspector` FK (0028)
 
@@ -470,8 +481,9 @@ report mới nhất **qua 6 method** (đang so sánh chuỗi ngày — sửa ở
 | `amendment_rules::can_propose / can_apply` | chặn self-approve, job Approved, repair mở, report trùng | — |
 
 `completion` phải xét: mọi method bắt buộc `Accept`, **Fit-up và Visual `Accept`**, không còn
-repair/re-exam mở, không hold joint **và không hold spool**, `PWHT`/`MTAG` theo requirement.
-`Status` và `Error Info` dùng **cùng** tập luật ⇒ không còn mâu thuẫn.
+repair/re-exam mở, không hold joint **và không hold spool**, `PWHT`/`MTAG` theo requirement, và
+**báo cáo `Lamination` khi `%LAM` bắt buộc**. `Status` và `Error Info` dùng **cùng** tập luật
+⇒ không còn mâu thuẫn.
 
 ---
 

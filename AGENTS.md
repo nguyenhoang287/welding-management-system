@@ -67,7 +67,7 @@ Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` —
 skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
 (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (05/12/2026): workspace **654 PASS / 0 fail** (wms-server 199, wms-core 176,
+Gate gần nhất (05/12/2026): workspace **656 PASS / 0 fail** (wms-server 199, wms-core 178,
 wms-desktop 102, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
 wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
 `wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
@@ -123,8 +123,10 @@ README và AGENTS.md khi thay đổi.
   `reportNo`/repair hoặc vi phạm luật → **422**, KHÔNG 409. Maker-checker chặn self-release hold.
   Job approval snapshot bất biến; qualification thiếu dữ liệu → `NotJudged`, không suy ra `Eligible`.
   Yêu cầu %NDT là bảng số `joint_ndt_requirement` (trigger `0039` chiếu từ `weld_map_row`; `1`=100%);
-  mọi rule đọc qua `wms_core::quality::required_methods`. `GET /qc/orphan-joints` chỉ đọc, không tạo
-  joint giả.
+  mọi rule đọc qua `wms_core::quality::required_methods`. `LAM` = UT lamination check: `%LAM > 0`
+  đóng bằng UT `Accept` **và** `report_document` kind `Lamination` có `reportNo` (thiếu ⇒ Error Info
+  `Missing lamination report`); `laminationRequestNo/Date`, `laminationResult` chưa có nguồn.
+  `GET /qc/orphan-joints` chỉ đọc, không tạo joint giả.
 - **Pipeline hàn**: 7 bước `Cutting→Dimension (Dim Before Welding)→FitUp→Welding→Visual→NDT→
   DimensionAfterWelding (Dim After Welding)` append-only trong `joint_stage_event`, neo weld-map
   (`weld_map_drawing_no` + `joint_no`). **Bàn giao hai phe**: `Submitted` = Construction gửi

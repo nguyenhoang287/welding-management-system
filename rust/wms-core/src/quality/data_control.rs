@@ -201,6 +201,10 @@ pub struct CompletionInput {
     pub missing_position: bool,
     pub missing_location: bool,
     pub open_repair: bool,
+    /// LAM is a UT lamination check: an accepted UT examination proves the
+    /// technique, but the customer's deliverable is the Lamination report
+    /// document. Required when the numeric LAM requirement is above zero.
+    pub lamination_report_missing: bool,
 }
 
 fn verdict_of<'a>(verdicts: &'a [MethodVerdict], method: &str) -> Option<&'a MethodVerdict> {
@@ -266,6 +270,9 @@ pub fn completion_and_issues(input: &CompletionInput) -> (DataControlStatus, Vec
     if input.open_repair {
         push("Open repair".to_string());
     }
+    if input.lamination_report_missing {
+        push("Missing lamination report".to_string());
+    }
     if input.open_holds > 0 {
         push(format!("Open hold {}", input.open_holds));
     }
@@ -277,6 +284,7 @@ pub fn completion_and_issues(input: &CompletionInput) -> (DataControlStatus, Vec
             verdict_of(&input.verdicts, method).is_some_and(|item| item.accepted && item.has_report)
         })
         && !input.open_repair
+        && !input.lamination_report_missing
         && !input.wps_unlinked
         && input.open_holds == 0;
     (DataControlStatus::from_complete(complete), issues)
@@ -469,5 +477,33 @@ mod tests {
         assert_eq!(status, DataControlStatus::NotComplete);
         assert!(issues.iter().any(|issue| issue == "Open hold 1"));
         assert!(issues.iter().any(|issue| issue == "Open repair"));
+    }
+
+    #[test]
+    fn a_required_lamination_needs_its_report_document_as_well_as_the_ut_accept() {
+        // LAM is a UT lamination check: the UT accept proves the examination,
+        // the Lamination report document is what the customer receives. A joint
+        // whose LAM percentage is above zero cannot be Completed without it.
+        let mut input = CompletionInput {
+            required: vec!["UT".into()],
+            verdicts: vec![verdict("UT", "Accept", true)],
+            fit_up: Some(verdict("FitUp", "Accept", true)),
+            visual: Some(verdict("Visual", "Accept", true)),
+            lamination_report_missing: true,
+            ..CompletionInput::default()
+        };
+        let (status, issues) = completion_and_issues(&input);
+        assert_eq!(status, DataControlStatus::NotComplete);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue == "Missing lamination report"),
+            "{issues:?}"
+        );
+
+        input.lamination_report_missing = false;
+        let (status, issues) = completion_and_issues(&input);
+        assert_eq!(status, DataControlStatus::Completed);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 }

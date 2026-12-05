@@ -4,12 +4,13 @@
 //! picture and the QC evidence summary. Nothing here is a second source of
 //! truth — the pipeline fields come from the same `wms_core::derive_flow` the
 //! Production screen uses, and the evidence fields are read straight from the
-//! QC tables. The four queries are per PROJECT, not per row: a workshop with
-//! four thousand joints must not pay four thousand round trips.</para>
+//! QC tables. The queries are per PROJECT, not per row: a workshop with four
+//! thousand joints must not pay four thousand round trips.</para>
 
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use wms_contract::{
     JointStage, JointStageStateDto, JointStageStatus, WeldSummaryMethodDto, WeldSummaryRowDto,
@@ -76,6 +77,11 @@ struct Joint {
     thickness_weld: Option<String>,
     inspection_level: Option<String>,
     requirements: Vec<wms_core::quality::NdtRequirement>,
+    /// LAM is a UT lamination check: the UT accept is the examination and the
+    /// Lamination report document is the deliverable. Both gate completion,
+    /// exactly like the Data Control grid and the QC summary.
+    lamination_required: bool,
+    lamination_report_present: bool,
     events: Vec<StageEvent>,
     inspections: Vec<InspectionRow>,
     open_holds: i32,
@@ -126,6 +132,8 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
                 thickness_weld: row.get("thickness_weld"),
                 inspection_level: row.get("inspection_level"),
                 requirements: Vec::new(),
+                lamination_required: false,
+                lamination_report_present: false,
                 events: Vec::new(),
                 inspections: Vec::new(),
                 open_holds: 0,
@@ -153,6 +161,35 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
                 percent: row.get("percent"),
                 needs_review: row.get("needs_review"),
             });
+        }
+    }
+    for joint in joints.values_mut() {
+        joint.lamination_required = joint.requirements.iter().any(|requirement| {
+            requirement.method == "LAM"
+                && !requirement.needs_review
+                && requirement
+                    .percent
+                    .is_some_and(|percent| percent > Decimal::ZERO)
+        });
+    }
+
+    // The customer's Lamination report document is the deliverable half of the
+    // UT lamination check; a joint that requires LAM is not complete without it.
+    let rows = crate::db::query(
+        "SELECT DISTINCT l.weld_map_drawing_no, l.joint_no
+         FROM report_document_joint l
+         JOIN report_document d ON d.id = l.report_id
+         WHERE l.project_id = $1 AND d.kind = 'Lamination'
+           AND d.report_no IS NOT NULL AND btrim(d.report_no) <> ''",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let drawing_no: String = row.get("weld_map_drawing_no");
+        let joint_no: String = row.get("joint_no");
+        if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
+            joint.lamination_report_present = true;
         }
     }
 
@@ -270,7 +307,8 @@ fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
                 .get(method)
                 .is_some_and(|entry| entry.complete && !entry.pending)
         })
-        && joint.open_holds == 0;
+        && joint.open_holds == 0
+        && !(joint.lamination_required && !joint.lamination_report_present);
     (methods.into_values().collect(), complete)
 }
 

@@ -953,10 +953,37 @@ async fn joint_evidence(
         joint_required_methods(&mut *executor, project_id, drawing_no, joint_no).await?;
     let open_hold_count =
         joint_open_holds(&mut *executor, project_id, drawing_no, joint_no).await?;
+    // LAM is a UT lamination check. The UT accept is the examination; the
+    // customer's Lamination report document is the deliverable that proves it.
+    // One round trip answers both halves of the rule.
+    let lamination = crate::db::query(
+        "SELECT
+             EXISTS (
+                 SELECT 1 FROM joint_ndt_requirement r
+                 JOIN joint j ON j.id = r.joint_id
+                 WHERE r.project_id = $1 AND j.weld_map_drawing_no = $2::citext
+                   AND j.joint_no = $3::citext AND r.method = 'LAM'
+                   AND NOT r.needs_review AND r.percent > 0
+             ) AS required,
+             EXISTS (
+                 SELECT 1 FROM report_document_joint l
+                 JOIN report_document d ON d.id = l.report_id
+                 WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
+                   AND l.joint_no = $3::citext AND d.kind = 'Lamination'
+                   AND d.report_no IS NOT NULL AND btrim(d.report_no) <> ''
+             ) AS report_present",
+    )
+    .bind(project_id)
+    .bind(drawing_no)
+    .bind(joint_no)
+    .fetch_one(&mut *executor)
+    .await?;
     Ok(JointQcEvidence {
         inspections,
         required_methods,
         open_hold_count,
+        lamination_required: lamination.get("required"),
+        lamination_report_present: lamination.get("report_present"),
     })
 }
 

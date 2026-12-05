@@ -216,11 +216,16 @@ pub struct InspectionEvidenceInput {
 /// The measured inputs to a joint QC summary. No production-stage status is
 /// accepted here: this layer must never become a second six-stage result
 /// truth.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct JointQcEvidence {
     pub inspections: Vec<InspectionEvidenceInput>,
     pub required_methods: Vec<String>,
     pub open_hold_count: i32,
+    /// LAM is a UT lamination check: the UT examination is the evidence, the
+    /// Lamination report document is the deliverable. Both are needed when the
+    /// numeric LAM requirement is above zero.
+    pub lamination_required: bool,
+    pub lamination_report_present: bool,
 }
 
 /// A required method and whether its evidence is sufficient. Pending means
@@ -678,10 +683,14 @@ impl InspectionLifecycleRules {
                 || (is_failure(&row.result) && row.closed_repair_count == 0)
         });
         let has_hold = holds > 0;
+        let lamination_missing = evidence
+            .map(|e| e.lamination_required && !e.lamination_report_present)
+            .unwrap_or(false);
         let complete = !required.is_empty()
             && methods.iter().all(|method| method.complete)
             && !unresolved
-            && !has_hold;
+            && !has_hold
+            && !lamination_missing;
         JointQcSummary {
             complete,
             has_unresolved_reject_or_repair: unresolved,
@@ -867,6 +876,7 @@ mod tests {
                 inspections: vec![evidence_row(InspectionMethods::RT, value)],
                 required_methods: vec![InspectionMethods::RT.to_string()],
                 open_hold_count: 0,
+                ..JointQcEvidence::default()
             }));
             assert!(!summary.complete, "{value} must not complete the joint");
             assert!(
@@ -874,6 +884,31 @@ mod tests {
                 "{value} must leave work open or be pending"
             );
         }
+    }
+
+    #[test]
+    fn a_required_lamination_without_its_report_document_is_not_complete() {
+        // LAM is a UT lamination check: the accepted UT is the examination and
+        // the Lamination report document is the deliverable. Either one alone
+        // must not let a joint look complete.
+        let evidence = |report_present: bool| JointQcEvidence {
+            inspections: vec![evidence_row(
+                InspectionMethods::UT,
+                InspectionResults::ACCEPT,
+            )],
+            required_methods: vec![InspectionMethods::UT.to_string()],
+            open_hold_count: 0,
+            lamination_required: true,
+            lamination_report_present: report_present,
+        };
+        assert!(!InspectionLifecycleRules::summarize(Some(&evidence(false))).complete);
+        assert!(InspectionLifecycleRules::summarize(Some(&evidence(true))).complete);
+        // A joint that does not require LAM is untouched by the rule.
+        let unaffected = JointQcEvidence {
+            lamination_required: false,
+            ..evidence(false)
+        };
+        assert!(InspectionLifecycleRules::summarize(Some(&unaffected)).complete);
     }
 
     #[test]
@@ -970,6 +1005,7 @@ mod tests {
             inspections: vec![],
             required_methods: vec![],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(!summary.complete);
         assert!(summary.methods.is_empty());
@@ -987,6 +1023,7 @@ mod tests {
                 InspectionMethods::UT.to_string(),
             ],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(!summary.complete);
         let method = |name: &str| {
@@ -1007,6 +1044,7 @@ mod tests {
             )],
             required_methods: vec![InspectionMethods::RT.to_string()],
             open_hold_count: 1,
+            ..JointQcEvidence::default()
         }));
         assert!(!blocked.complete);
         assert!(blocked.has_hold);
@@ -1023,6 +1061,7 @@ mod tests {
             }],
             required_methods: vec![InspectionMethods::RT.to_string()],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(!before.complete);
 
@@ -1034,6 +1073,7 @@ mod tests {
             }],
             required_methods: vec![InspectionMethods::RT.to_string()],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(after.complete);
         assert!(!after.has_unresolved_reject_or_repair);
@@ -1051,6 +1091,7 @@ mod tests {
             ],
             required_methods: vec![InspectionMethods::RT.to_string()],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(closed.complete);
         assert!(!closed.has_unresolved_reject_or_repair);
@@ -1062,6 +1103,7 @@ mod tests {
             ],
             required_methods: vec![InspectionMethods::RT.to_string()],
             open_hold_count: 0,
+            ..JointQcEvidence::default()
         }));
         assert!(!reopened.complete);
         assert!(!reopened.methods[0].complete);

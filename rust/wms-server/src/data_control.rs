@@ -173,6 +173,15 @@ pub fn row(facts: &JointFacts, tz: chrono_tz::Tz) -> DataControlRowDto {
         .iter()
         .filter_map(|method| verdict(latest(facts, method)))
         .collect();
+    // LAM is a UT lamination check: an accepted UT proves the examination, but
+    // the customer's Lamination report document is the deliverable. Both are
+    // required when the numeric LAM percentage is above zero; the shared rule
+    // keeps the QC summary and the approval snapshot agreeing with this grid.
+    let lamination_required = flag(requirement(facts, "LAM")) == "x";
+    let lamination_report_present = facts
+        .reports
+        .iter()
+        .any(|document| document.kind == "Lamination" && !document.report_no.trim().is_empty());
     let input = CompletionInput {
         required: required.clone(),
         verdicts,
@@ -193,6 +202,7 @@ pub fn row(facts: &JointFacts, tz: chrono_tz::Tz) -> DataControlRowDto {
             .as_deref()
             .is_none_or(|value| value.trim().is_empty()),
         open_repair: facts.open_repair,
+        lamination_report_missing: lamination_required && !lamination_report_present,
     };
     let (status, issues) = completion_and_issues(&input);
     let (error_info, error_status) = error_summary(&issues);
