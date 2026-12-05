@@ -30,11 +30,11 @@ jobs:
     name: rust fmt check test and clippy
     runs-on: windows-latest
     # One job carries the whole gate, and it compiles twice: the debug suite
-    # (check, test, clippy) and then the Release binaries that get packaged.
-    # 45 minutes was never a measured number — no run had reached packaging
-    # before — and the runner needs more on a cold cache. The limit stays a
+    # (check, test, clippy, the baseline's per-crate --list) and then the
+    # Release binaries that get packaged. Measured end to end: ~60 minutes on
+    # a cold cache (debug ~34, cache save ~4, packaging ~23). The limit stays a
     # guard against a hung step, not a build budget.
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       WMS_TEST_CONNECTION: Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms
     steps:
@@ -299,7 +299,7 @@ jobs:
       - name: package the rust windows binaries
         shell: pwsh
         run: .\rust\scripts\build-rust-release.ps1 -Configuration Release
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wms-rust-win-x64
           path: dist/rust
