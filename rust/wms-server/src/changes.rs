@@ -1324,15 +1324,30 @@ mod db_tests {
             eprintln!("WMS_TEST_CONNECTION not set — the change-feed probes are skipped");
             return None;
         };
-        match crate::db::connect(&connection_to_url(&url)).await {
-            Ok(pool) => Some(pool),
+        let pool = match crate::db::connect(&connection_to_url(&url)).await {
+            Ok(pool) => pool,
             Err(error) => {
                 eprintln!(
                     "cannot reach the database ({error}) — the change-feed probes are skipped"
                 );
-                None
+                return None;
             }
-        }
+        };
+        // Unlike the scratch probes below, these read the database the
+        // variable names and do not build a schema of their own. CI and
+        // `wms.ps1 up` run `--migrate` before the suite, so a database without
+        // one is a setup mistake: naming it here beats the `42P01` the first
+        // query would raise.
+        let schema: bool =
+            crate::db::query_scalar("SELECT to_regclass('public.project') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .expect("the schema precondition query");
+        assert!(
+            schema,
+            "the test database has no schema — run `wms-server --migrate` against it first"
+        );
+        Some(pool)
     }
 
     /// The pool speaks `postgres://…`, but `WMS_TEST_CONNECTION` on the dev

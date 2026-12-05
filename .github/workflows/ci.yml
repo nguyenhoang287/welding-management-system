@@ -36,7 +36,7 @@ jobs:
       # Actions are pinned to full commit SHAs. A tag or branch is mutable; the
       # CI token is read-only, but the runner still executes whatever the ref
       # points at. Comments keep the human-readable version.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # Pinned to the toolchain in rust-toolchain.toml. Clippy runs with
       # -D warnings, so a new stable release must be a deliberate change, not
       # something that turns a green commit red overnight.
@@ -131,6 +131,72 @@ jobs:
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - name: check
         run: cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
+      # The fresh cluster is EMPTY: createdb only names a database. The suite
+      # reads the schema through WMS_TEST_CONNECTION (the change-feed probes
+      # query `project` directly), so the deployment's own schema step has to
+      # run first — and running it here means every push proves db/migrations
+      # still applies to a real PostgreSQL. The second run proves the ledger is
+      # idempotent, the guard the .NET pipeline used to carry.
+      - name: the schema applies to a real postgres
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $env:WMS_DATABASE_URL = 'postgres://wms:wms@127.0.0.1:5433/wms'
+          $env:WMS_MIGRATIONS_DIR = Join-Path $env:GITHUB_WORKSPACE 'db\migrations'
+          $env:WMS_ENABLE_WRITES = 'false'
+
+          cargo build --manifest-path rust/Cargo.toml -p wms-server --bin wms-server
+          if ($LASTEXITCODE -ne 0) {
+            throw "building the migration runner failed with exit code $LASTEXITCODE"
+          }
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'rust\target\debug\wms-server.exe'
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+
+          # Repo rule: spawned processes must not flash console windows.
+          function Invoke-Migrate([string] $log) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $exe
+            $psi.Arguments = '--migrate'
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $process = [System.Diagnostics.Process]::Start($psi)
+            $stdout = $process.StandardOutput.ReadToEnd()
+            $stderr = $process.StandardError.ReadToEnd()
+            $process.WaitForExit()
+            Set-Content -Path $log -Value $stdout
+            if ($stderr) { Add-Content -Path $log -Value $stderr }
+            return $process.ExitCode
+          }
+
+          $first = Join-Path $env:RUNNER_TEMP 'migrate-first.log'
+          $code = Invoke-Migrate $first
+          if ($code -ne 0) {
+            Get-Content $first -ErrorAction SilentlyContinue
+            throw "the migration runner failed with exit code $code"
+          }
+          $applied = (Select-String -Path $first -Pattern 'applied a migration').Count
+          if ($applied -lt 1) {
+            Get-Content $first -ErrorAction SilentlyContinue
+            throw 'the fresh cluster applied no migration — the runner did not see WMS_MIGRATIONS_DIR'
+          }
+          Write-Host "the fresh cluster applied $applied migrations"
+
+          $second = Join-Path $env:RUNNER_TEMP 'migrate-second.log'
+          $code = Invoke-Migrate $second
+          if ($code -ne 0) {
+            Get-Content $second -ErrorAction SilentlyContinue
+            throw "the second migration run failed with exit code $code"
+          }
+          if ((Select-String -Path $second -Pattern 'applied a migration').Count -ne 0) {
+            Get-Content $second -ErrorAction SilentlyContinue
+            throw 'the second --migrate re-applied a migration — the ledger is not idempotent'
+          }
+          Write-Host 'a second --migrate applied nothing — the ledger is idempotent'
       - name: test
         shell: pwsh
         run: |
@@ -243,7 +309,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           manifest-path: rust/Cargo.toml

@@ -169,10 +169,12 @@ python scripts/check-baseline.py
 On a 4–6 GB machine keep `-j 2` / `CARGO_BUILD_JOBS=2` and point
 `CARGO_TARGET_DIR` outside the repository, then delete it after the gate.
 
-CI is Rust-only: it starts a real PostgreSQL 17, runs the workspace tests with
-`--nocapture`, fails when a database probe skips, checks that every mounted
-route answers, and packages `dist/rust/` as a Windows artifact. A separate job
-runs `cargo-deny` for advisories, licences and sources.
+CI is Rust-only: it starts a real PostgreSQL 17, applies `db/migrations` to the
+fresh cluster with the server's `--migrate` step (a second run must report
+"already up to date"), runs the workspace tests with `--nocapture`, fails when a
+database probe skips, checks that every mounted route answers, and packages
+`dist/rust/` as a Windows artifact. A separate job runs `cargo-deny` for
+advisories, licences and sources.
 
 ## Documentation
 

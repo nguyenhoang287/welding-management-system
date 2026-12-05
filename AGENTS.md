@@ -63,9 +63,11 @@ cargo run --manifest-path rust/Cargo.toml -p wms-smoke --bin wms-register-write-
 ```
 
 Gate Rust: `fmt --check → check → clippy -D warnings → test (+ smoke)` — CI
-(`.github/workflows/ci.yml`) là Rust-only, tự initdb PostgreSQL 17 native, fail nếu probe DB bị
-skip, upload `wms-rust-win-x64`. Mọi script launch server/desktop/test phải ẩn cửa sổ
-(`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị phàn nàn. Không cần .NET SDK.
+(`.github/workflows/ci.yml`) là Rust-only, tự initdb PostgreSQL 17 native, chạy `--migrate` trên
+cluster rỗng TRƯỚC khi test (chạy lần hai phải ra "already up to date" để chứng minh ledger
+idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi script launch
+server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
+phàn nàn. Không cần .NET SDK.
 
 Gate gần nhất (05/12/2026): workspace **656 PASS / 0 fail** (wms-server 199, wms-core 178,
 wms-desktop 102, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
