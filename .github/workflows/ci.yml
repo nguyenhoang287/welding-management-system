@@ -29,7 +29,12 @@ jobs:
   rust:
     name: rust fmt check test and clippy
     runs-on: windows-latest
-    timeout-minutes: 45
+    # One job carries the whole gate, and it compiles twice: the debug suite
+    # (check, test, clippy) and then the Release binaries that get packaged.
+    # 45 minutes was never a measured number — no run had reached packaging
+    # before — and the runner needs more on a cold cache. The limit stays a
+    # guard against a hung step, not a build budget.
+    timeout-minutes: 60
     env:
       WMS_TEST_CONNECTION: Host=127.0.0.1;Port=5433;Database=wms;Username=wms;Password=wms
     steps:
