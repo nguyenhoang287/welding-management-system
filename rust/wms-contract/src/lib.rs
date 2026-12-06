@@ -8,6 +8,7 @@ pub mod registers;
 pub mod time;
 pub mod users;
 pub mod workforce;
+pub mod wps;
 
 pub use client_foundation::{ChangeEntry, ChangesResult, MeCapabilities, MeResponse};
 pub use field_sets::{CustomFieldPayload, FieldSetPayload, FieldSetResponse};

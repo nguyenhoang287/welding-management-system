@@ -19,7 +19,7 @@ overwritten in place.
 | **Manager** | Rust · admin panel, SQLite (`admin.db`) or PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0039`, 66 tables (65 business + ledger) |
-| **Quality** | **656 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
+| **Quality** | **675 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
 
 ## What it covers
 
@@ -146,7 +146,7 @@ cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
 | `WMS_BIND` | Listen address, default `127.0.0.1:5233` |
 | `WMS_MIGRATIONS_DIR` | Migration folder, default `db/migrations` |
 | `WMS_ENABLE_WRITES` | Master write switch; only `true`, `1` or `yes` enable it |
-| `WMS_WRITE_MODULES` | CSV of `materials`, `production`, `registers`, `workforce`, `projects`, `accounts`, `tasks`, `notifications`, `attachments`, `qc`; empty means all |
+| `WMS_WRITE_MODULES` | CSV of `materials`, `production`, `registers`, `workforce`, `projects`, `accounts`, `tasks`, `notifications`, `attachments`, `qc`, `wps`; empty means all |
 | `WMS_ENABLE_EXPORT_LOGGING` | Record exports in `export_log` |
 | `WMS_SHUTDOWN_FILE` | File the manager writes to request a graceful drain |
 | `WMS_DB_STATEMENT_TIMEOUT_MS` | Statement timeout, default `60000`; `0` disables it |

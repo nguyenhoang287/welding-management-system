@@ -16,11 +16,13 @@ pub mod parsers;
 pub mod qc_import;
 pub mod stage_import;
 pub mod weldmap_parser;
+pub mod wps_import;
 pub use certificate_parser::{CertificateImportRow, parse_certificates};
 pub use parsers::{
     DRAWING_COLUMNS, DrawingImportRow, MATERIAL_COLUMNS, MaterialImportRow, ParseResult,
     parse_drawings, parse_materials,
 };
+pub use wps_import::{WPS_COLUMNS, WpsImportRow, parse_wps};
 
 /// One cell as text. Empty cells are `None`, as in .NET's `ExcelGrid`.
 pub type Cell = Option<String>;
@@ -120,8 +122,10 @@ impl ImportCells {
         (spaced, joined)
     }
 
-    pub fn text(cell: Option<&String>) -> String {
-        cell.map_or(String::new(), |value| value.clone())
+    /// Borrow the cell text. Trimming and owning happen at the caller, so a
+    /// parser that only tests emptiness pays nothing.
+    pub fn text(cell: Option<&String>) -> &str {
+        cell.map_or("", |value| value.as_str())
     }
 
     pub fn read(cells: &[Cell], index: i32) -> String {
@@ -133,11 +137,11 @@ impl ImportCells {
         // an import into an opaque 500; " H-1" created a second heat beside
         // "H-1"; and a cell holding one space counted as a present value and
         // overwrote the old description with blank-looking text.
+        // One allocation: trim the borrowed cell and own only the trimmed text.
         cells
             .get(index as usize)
-            .map(|cell| Self::text(cell.as_ref()))
+            .map(|cell| Self::text(cell.as_ref()).trim())
             .unwrap_or_default()
-            .trim()
             .to_string()
     }
 

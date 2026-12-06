@@ -61,11 +61,9 @@ pub const ALL_KEYS: [&str; 23] = [
     EXPORT_RUN,
 ];
 
-pub const RESERVED_KEYS: [&str; 9] = [
+pub const RESERVED_KEYS: [&str; 7] = [
     PRODUCTION_EDIT,
     WELDMAP_EDIT,
-    WPS_VIEW,
-    WPS_EDIT,
     PEOPLE_VIEW,
     PEOPLE_EDIT,
     TASK_VIEW,

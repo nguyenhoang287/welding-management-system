@@ -104,6 +104,20 @@ fn read_routes(api: Router<AppState>) -> Router<AppState> {
         .route("/api/v1/materials/{id}", get(get_material))
         .route("/api/v1/projects/{code}/drawings", get(list_drawings))
         .route("/api/v1/drawings/{id}", get(get_drawing))
+        // WPS register reads: the project list, one head with all revisions,
+        // and the bytes of one attached file.
+        .route("/api/v1/projects/{code}/wps", get(crate::wps::list))
+        .route("/api/v1/projects/{code}/wps:export", get(export_wps_file))
+        .route("/api/v1/wps/{id}", get(crate::wps::get))
+        .route("/api/v1/wps/{id}/usage", get(crate::wps::usage))
+        .route(
+            "/api/v1/projects/{code}/wps-review",
+            get(crate::wps::review_queue),
+        )
+        .route(
+            "/api/v1/wps/files/{id}/content",
+            get(crate::wps::file_content),
+        )
         .route(
             "/api/v1/projects/{code}/drawings:export",
             get(export_drawings_file),
@@ -338,6 +352,36 @@ fn write_routes(
                 );
         } // end drawing/cert imports
 
+        if modules.allows(crate::config::WriteModules::WPS) {
+            api = api
+                .route("/api/v1/projects/{code}/wps", post(create_wps))
+                .route("/api/v1/projects/{code}/wps:import", post(import_wps_file))
+                .route(
+                    "/api/v1/projects/{code}/wps-review:resolve",
+                    post(resolve_wps_review),
+                )
+                .route("/api/v1/wps/{id}", patch(update_wps).delete(delete_wps))
+                .route("/api/v1/wps/{id}/revisions", post(create_wps_revision))
+                // A revision id is globally unique, so the row routes do not
+                // repeat the head in the path (no two-id route).
+                // A verb action rides the row segment as `{id}:approve`, the
+                // same spelling the task and QC routes use: matchit has no
+                // partial-segment parameters, so the handler splits the tail.
+                .route(
+                    "/api/v1/wps/revisions/{id}",
+                    patch(update_wps_revision)
+                        .delete(delete_wps_revision)
+                        .post(wps_revision_action),
+                )
+                // Multipart upload; the kind rides the query string
+                // (?kind=PrimaryPdf|Supporting). A blob row deletes by its own id.
+                .route(
+                    "/api/v1/wps/revisions/{id}/files",
+                    post(crate::wps::upload_file),
+                )
+                .route("/api/v1/wps/files/{id}", delete(crate::wps::delete_file));
+        } // end wps
+
         if modules.allows(crate::config::WriteModules::ACCOUNTS) {
             api = api
                 .route("/api/v1/users", post(crate::users::create))
@@ -479,14 +523,15 @@ fn finish_routes(api: Router<AppState>, state: AppState) -> Router {
     // middleware and fallbacks stay outside it.
     Router::new()
         .merge(api)
-        // Any write can change the QC read model; drop every cached project
-        // after the response so the next page rebuilds from committed facts.
+        // Any successful write can change the QC read model; drop every cached
+        // project after the response so the next page rebuilds from committed
+        // facts. A failed write rolled back, so its cache is still correct.
         .layer(axum::middleware::from_fn(
             |request: axum::extract::Request, next: axum::middleware::Next| async move {
                 let method = request.method().clone();
                 let write = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
                 let response = next.run(request).await;
-                if write {
+                if write && response.status().is_success() {
                     crate::qc_data::invalidate_all();
                 }
                 response

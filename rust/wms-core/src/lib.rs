@@ -10,6 +10,7 @@ pub mod registers;
 pub mod security;
 pub use security::account_rules::can_weaken_self;
 pub mod workforce;
+pub mod wps;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct JointStageSummary {

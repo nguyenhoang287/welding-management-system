@@ -853,6 +853,42 @@ Bảng: `drawing` `item_drawing` `weld_map_row` `qac_import_batch` `qac_source_r
 - `qac_import_batch` là **snapshot append-only** của file BOM/WeldMap khách gửi; dedupe theo
   `(sha256, mappingRevision)`. Cột lạ được giữ nguyên trong `fieldsJson` — không bỏ.
 
+### 3.4b WPS register (mới, 06/12/2026)
+
+Bảng: `wps_document` `wps_revision` `wps_file` (+ liên kết `joint.wps_revision_id`, `wps_no_raw`, `wps_needs_review` từ `0036`)
+
+Một WPS là **đầu mục** (`wps_document`, mã WPS) với nhiều **revision** (`wps_revision`, mỗi bản là một tài liệu đầy đủ). Mỗi đầu mục có tối đa **một** bản `Approved`; duyệt bản mới tự chuyển bản cũ sang `Obsolete` trong cùng transaction. Bản `Approved` là **bất biến**: sửa bằng cách clone sang revision `Draft` mới.
+
+| Method | Path | Query / Body chính | Response | Lỗi đặc thù |
+|---|---|---|---|---|
+| GET | `/api/v1/projects/{code}/wps` | `q=`, `status=`, `process=`, `discipline=`, `subcontractor=`, `page`, `pageSize` | `PagedResult<WpsListRow>` (một dòng/WPS) | - |
+| GET | `/api/v1/projects/{code}/wps:export` | `template=true` | file .xlsx | - |
+| POST | `/api/v1/projects/{code}/wps` | `{wpsNo, subcontractor}` | `201` + envelope + WPS | `unique_violation` (`wpsNo`) |
+| POST | `/api/v1/projects/{code}/wps:import` | file .xlsx | `ImportReport` | `import_failed` + `rowErrors` |
+| GET | `/api/v1/wps/{id}` | - | WPS + mọi revision + files | - |
+| PATCH | `/api/v1/wps/{id}` | `{version, wpsNo?, subcontractor?}` | WPS | `conflict` |
+| DELETE | `/api/v1/wps/{id}` | `{version}` | `204` | `rejected_by_rule` nếu còn bản Approved hoặc đang được dùng |
+| POST | `/api/v1/wps/{id}/revisions` | `{cloneFromRevisionId?, ...fields}` | `201` + WPS | trùng Rev ⇒ 422 |
+| PATCH | `/api/v1/wps/revisions/{id}` | `{version, ...fields}` | WPS | 422 nếu không phải `Draft` |
+| DELETE | `/api/v1/wps/revisions/{id}` | `{version}` | `204` | 422 nếu `Approved` hoặc đang được dùng |
+| POST | `/api/v1/wps/revisions/{id}:approve` | `{version}` | WPS (bản cũ → `Obsolete`) | `quality.approve` |
+| POST | `/api/v1/wps/revisions/{id}:obsolete` | `{version}` | WPS | `quality.approve` |
+| POST | `/api/v1/wps/revisions/{id}/files` | multipart + `kind=PrimaryPdf\|Supporting` | `201` + WPS | 422 nếu đã có PDF chính |
+| DELETE | `/api/v1/wps/files/{id}` | - | `204` | - |
+| GET | `/api/v1/wps/files/{id}/content` | - | bytes + `Content-Disposition` | 404 |
+| GET | `/api/v1/wps/{id}/usage` | - | list joint dùng WPS (kèm trạng thái revision) | - |
+| GET | `/api/v1/projects/{code}/wps-review` | - | nhóm `wpsNoRaw` chưa khớp WPS | - |
+| POST | `/api/v1/projects/{code}/wps-review:resolve` | `{wpsNoRaw, revisionId}` | `{updated}` | 422 nếu revision không `Approved` |
+
+**Ghi chú:**
+
+- Quyền: đọc `wps.view`; tạo/sửa/xoá/import/liên kết `wps.edit`; duyệt/huỷ `quality.approve`.
+- Danh sách hiển thị **một dòng cho mỗi WPS**: bản `Approved` nếu có, nếu không thì bản mới nhất.
+- `process` được chuẩn hoá khi ghi: `GTAW / FCAW` → `GTAW/FCAW`.
+- File: metadata trong `wps_file`, bytes content-addressed dưới `WMS_FILE_ROOT`; PDF chính **không bắt buộc** để duyệt.
+- Import: **một dòng = một revision**; đầu mục tạo theo mã WPS; dòng ghi `Approved` bị từ chối (duyệt là hành động riêng).
+- Review queue: joint có `wps_needs_review` gom theo `wps_no_raw`; chỉ gán được revision `Approved`.
+
 ### 3.5 Nhóm 5 — Vật tư & truy xết heat
 
 Bảng: `material_item` `material_allocation` (thay cho `material_issue` cũ — §7.1 D9)
@@ -1652,12 +1688,34 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | 210 | GET | `/api/v1/projects/{code}/qc/amendments/list` | Lịch sử amend | Nhóm 3b | `qc_inspection_result_amendment` |
 | 211 | GET | `/api/v1/projects/{code}/qc/orphan-joints` | Queue joint mồ côi (QC evidence thiếu dòng cha) | Nhóm 3b | `joint` + sáu bảng QC |
 
+**WPS register (mới, ngoài hợp đồng .NET):**
+
+| W# | Method | Path | Việc | Nhóm | Bảng |
+|---|---|---|---|---|---|
+| W1 | GET | `/api/v1/projects/{code}/wps` | Danh sách WPS (một dòng/WPS) | WPS | `wps_document` + `wps_revision` + `wps_file` |
+| W2 | GET | `/api/v1/projects/{code}/wps:export` | Xuất register/template .xlsx | WPS | `wps_document` + `wps_revision` |
+| W3 | POST | `/api/v1/projects/{code}/wps` | Tạo đầu mục WPS | WPS | `wps_document` |
+| W4 | POST | `/api/v1/projects/{code}/wps:import` | UPSERT revision từ .xlsx, all-or-nothing | WPS | `wps_document` + `wps_revision` |
+| W5 | GET | `/api/v1/wps/{id}` | Chi tiết WPS + mọi revision + files | WPS | 3 bảng WPS |
+| W6 | PATCH | `/api/v1/wps/{id}` | Sửa đầu mục (version) | WPS | `wps_document` |
+| W7 | DELETE | `/api/v1/wps/{id}` | Xoá mềm đầu mục + revision | WPS | `wps_document` + `wps_revision` |
+| W8 | POST | `/api/v1/wps/{id}/revisions` | Tạo revision (clone từ bản khác) | WPS | `wps_revision` |
+| W9 | PATCH | `/api/v1/wps/revisions/{id}` | Sửa revision `Draft` | WPS | `wps_revision` |
+| W10 | DELETE | `/api/v1/wps/revisions/{id}` | Xoá revision không dùng | WPS | `wps_revision` |
+| W11 | POST | `/api/v1/wps/revisions/{id}:approve` | Duyệt; bản Approved cũ → `Obsolete` | WPS | `wps_revision` |
+| W12 | POST | `/api/v1/wps/revisions/{id}:obsolete` | Huỷ hiệu lực bản Approved | WPS | `wps_revision` |
+| W13 | POST | `/api/v1/wps/revisions/{id}/files` | Upload PDF/file phụ | WPS | `wps_file` |
+| W14 | DELETE | `/api/v1/wps/files/{id}` | Xoá metadata file | WPS | `wps_file` |
+| W15 | GET | `/api/v1/wps/files/{id}/content` | Tải nội dung file | WPS | `wps_file` |
+| W16 | GET | `/api/v1/wps/{id}/usage` | Joint/bản vẽ đang dùng WPS | WPS | `joint` + `wps_revision` |
+| W17 | GET/POST | `/wps-review`, `/wps-review:resolve` | Hàng đợi + gán WPS cho joint chưa khớp | WPS | `joint` |
+
 **Tổng: 211 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng `scripts/verify-api.py` trên server Rust
-05/12/2026, sau wave chuẩn hoá mapping + Excel bulk entry + orphan queue): **98 path / 132 operation
+06/12/2026, sau wave chuẩn hoá mapping + Excel bulk entry + orphan queue): **110 path / 149 operation
 được mount và đều trả lời**. Trong đó **128 operation thuộc hợp đồng** (baseline 117
 + `GET /data-control` + `PATCH /data-control/rows` + `GET /qc-grid/{kind}` +
 `POST /qc/inspections:record` + export/import/batch + 3 amend + `GET /qc/orphan-joints`) và 4 operation hạ tầng
-(`healthz`, `readyz`, `openapi`, catalogue); **83 endpoint còn lại là contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
+(`healthz`, `readyz`, `openapi`, catalogue) cộng **17 operation WPS mới** (`/wps`, file, review); **83 endpoint còn lại là contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
 đang chạy — catalogue thu hẹp theo `WMS_WRITE_MODULES`, không ước lượng.
 
 | Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
@@ -1676,8 +1734,9 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
 | Nhóm 9 | 7 | 5 | `project.register_template`, `export_log`, báo cáo server |
 | Nhóm 10 | 1 | 0 | — |
 | Đặc biệt | 10 | 10 | `blob`, `blob_upload`, `push_subscription` |
+| WPS (mới) | 17 | 0 | - |
 
-Chi tiết từng endpoint: dòng 1–192 của bảng trên; cột "Còn thiếu" của bản cũ đã bị
+Chi tiết từng endpoint: dòng 1–211 của bảng trên (W1–W17 là WPS mới); cột "Còn thiếu" của bản cũ đã bị
 xoá vì liệt kê 83 URL làm bảng không đọc được — probe `verify-api.py` in ra danh sách
 đầy đủ.
 

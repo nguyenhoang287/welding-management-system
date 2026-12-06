@@ -47,11 +47,16 @@ mod certificate;
 mod drawing;
 mod project;
 mod welder;
+mod wps;
 
 pub use certificate::{create_certificate, delete_certificate, update_certificate};
 pub use drawing::{create_drawing, delete_drawing, find_drawing, to_drawing_dto, update_drawing};
 pub use project::{create_project, update_project};
 pub use welder::{create_welder, delete_welder, find_welder, update_welder};
+pub use wps::{
+    approve_revision, create_revision, create_wps, delete_revision, delete_wps, obsolete_revision,
+    resolve_review, update_revision, update_wps,
+};
 
 #[cfg(test)]
 pub(crate) use certificate::{
@@ -150,7 +155,7 @@ fn extra_value(extra: Option<&serde_json::Map<String, Value>>) -> Option<Value> 
 /// One audit entry, written on the SAME transaction as the change — the port
 /// of `AuditTrail.Record(conn, tx, …)`. A refusal rolls the transaction back,
 /// so the trail never carries a write that did not happen.
-async fn record_audit(
+pub(crate) async fn record_audit(
     tx: &mut Transaction<'_, Postgres>,
     org_id: i64,
     entity: &str,
@@ -181,7 +186,7 @@ async fn record_audit(
 
 /// A row document from PostgreSQL is an audit snapshot, not a wire DTO; its
 /// NUMERIC values can exceed JSON's exact-integer range and are kept verbatim.
-fn audit_document_from_row(row: &crate::db::PgRow, column: &str) -> ApiResult<Value> {
+pub(crate) fn audit_document_from_row(row: &crate::db::PgRow, column: &str) -> ApiResult<Value> {
     let text: String = row.get(column);
     serde_json::from_str(&text).map_err(|_| {
         ApiError::new_internal("The written row could not be read for its audit entry.")

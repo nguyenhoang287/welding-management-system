@@ -21,7 +21,7 @@ Baseline 01/12/2026: commit local, **không push** trừ khi được yêu cầu
 ```
 rust/               11 crate: contract · core · file · api · sync · storage · ui ·
                     desktop · server · manager · smoke
-db/migrations       SQL server, ledger `schema_migration`, tới 0039 (65 bảng nghiệp vụ + ledger = 66)
+db/migrations       SQL server, ledger `schema_migration`, tới 0041 (65 bảng nghiệp vụ + ledger = 66)
 db/migrations-admin ledger RIÊNG `admin_schema_migration`: 0001 admin_*, 0002 manager backup_history
 docs/               api-contract · admin-panel · desktop-sync-plan · rust-cutover-matrix ·
                     p5-cutover · p5-manager-parity · dotnet-removed (các plan cũ = lịch sử)
@@ -69,9 +69,9 @@ idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi scr
 server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
 phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (05/12/2026): workspace **656 PASS / 0 fail** (wms-server 199, wms-core 178,
-wms-desktop 102, wms-api 21, wms-manager 54, wms-sync 36, wms-contract 26, wms-file 15,
-wms-smoke 11, wms-storage 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
+Gate gần nhất (07/12/2026): workspace **675 PASS / 0 fail** (wms-server 202, wms-core 187,
+wms-desktop 105, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
+wms-storage 13, wms-smoke 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
 `wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
 (98 path / 132 operation) PASS ngày 05/12/2026. Cập nhật SỐ LIỆU test ở cả
 README và AGENTS.md khi thay đổi.
@@ -83,7 +83,7 @@ README và AGENTS.md khi thay đổi.
 - Rust: `WMS_DATABASE_URL` (thiếu = startup error; chỉ có default dev khi `WMS_ENVIRONMENT`/
   `ASPNETCORE_ENVIRONMENT=Development`), `WMS_BIND` (mặc định `127.0.0.1:5233`),
   `WMS_MIGRATIONS_DIR` (mặc định `db/migrations`), `WMS_ENABLE_WRITES`, `WMS_WRITE_MODULES`,
-  `WMS_ENABLE_EXPORT_LOGGING`, `WMS_SHUTDOWN_FILE` (server poll file này để drain; manager tự đặt
+  `WMS_ENABLE_EXPORT_LOGGING`, `WMS_FILE_ROOT` (thư mục lưu file WPS content-addressed; thiếu = route file trả 503), `WMS_SHUTDOWN_FILE` (server poll file này để drain; manager tự đặt
   khi start và ghi khi stop). Port 5432 trong URL chỉ là warning lúc boot.
 - Guardrail DB: `WMS_DB_STATEMENT_TIMEOUT_MS` (mặc định 60000), `WMS_DB_LOCK_TIMEOUT_MS`
   (5000), `WMS_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (60000); `0` tắt riêng một giới hạn.
@@ -98,7 +98,7 @@ README và AGENTS.md khi thay đổi.
 
 - `WMS_ENABLE_WRITES` là cầu dao tổng: chỉ `true|1|yes` bật; thiếu/sai = read-only và route ghi vẫn
   vắng khỏi router. `WMS_WRITE_MODULES` (csv) chọn module: `materials·production·registers·
-  workforce·projects·accounts·tasks·notifications·attachments·qc`; **rỗng = tất cả**; tên lạ bị bỏ
+  workforce·projects·accounts·tasks·notifications·attachments·qc·wps`; **rỗng = tất cả**; tên lạ bị bỏ
   qua (fail closed).
 - Mỗi slice phải có parity trước → thử ghi trên DB clone (replay, idempotency, audit,
   409/422/403/404) → flag riêng mặc định off → rollback = tắt flag. Mọi slice xong cập nhật
@@ -139,6 +139,7 @@ README và AGENTS.md khi thay đổi.
 - **Sync/outbox**: mọi write desktop đi qua outbox → `drain_outbox`, không gọi create trực tiếp.
   Cache invalidation ở `wms_sync::cache_keys`: thêm collection/endpoint mới phải thêm nhánh
   `invalidate_for`. Prefix LIKE có ESCAPE — mã dự án chứa `%`/`_` không được nới rộng phạm vi xoá.
+- **WPS**: `wps_document` (mã WPS) → `wps_revision` (mỗi bản là tài liệu đầy đủ) → `wps_file`; mỗi đầu mục tối đa MỘT bản `Approved`, duyệt bản mới tự chuyển bản cũ sang `Obsolete` trong cùng transaction; bản `Approved` bất biến (sửa = clone sang Draft mới). `joint.wps_revision_id` là liên kết duy nhất tới mối hàn; `wps_needs_review` là hàng đợi rà soát. File bytes content-addressed dưới `WMS_FILE_ROOT`.
 - Dashboard `GET /api/v1/projects/{code}/dashboard` (`production.view`) chỉ đọc, suy dẫn mỗi lần;
   `certificate`/`task` không có project_id → tile company-wide, ghi rõ trong UI. Phải xoá prefix
   dashboard trong mọi invalidate cache.
@@ -167,6 +168,11 @@ README và AGENTS.md khi thay đổi.
   `(welder_id, code)`, JointStage append-only + once-guard. `DO UPDATE SET` phải qualified tên cột.
   Số thập phân dùng dấu CHẤM. Issuer cert unique toàn công ty (`idx_cert_issuer`) — pre-check.
   Import/export online-only; route `:verb` để đường tuyệt đối trên `app`.
+- **Grid Excel-style**: text đang gõ nằm ở signal `draft`, KHÔNG ở `ActiveCell`; `<input>` của ô
+  đang chọn do `grid::ActiveCellInput` render (chỉ component đó đọc `draft`). Gõ phím vì thế không
+  dựng lại cả bảng 200×104×2 ô. Bẫy: mọi chỗ RA QUYẾT ĐỊNH (keydown, blur, click-to-edit) phải gọi
+  `grid::fold_draft` trước khi đọc `cell.draft`, nếu không `cell.dirty()` trả false và mất chỉnh sửa.
+  Luật thuần nằm ở `grid::fold_typed` (có test); thêm nơi đọc `active` mới ⇒ phải fold ở đó.
 
 ## Manager / migration (vẫn là production)
 

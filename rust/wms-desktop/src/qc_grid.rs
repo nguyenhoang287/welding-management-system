@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
 use dioxus::prelude::*;
@@ -101,8 +102,9 @@ enum Failure {
 
 use crate::grid;
 use crate::grid::{
-    ActiveCell, CellRef, GridWrite, active_at, cell_class, cell_patch, commit_and_move,
-    copy_selection, move_selection, queue_patches, row_key, selection_bounds,
+    ActiveCell, ActiveCellInput, CellRef, GridWrite, active_at, cell_class, cell_patch,
+    commit_and_move, copy_selection, fold_draft, move_selection, queue_patches, row_key,
+    selection_bounds,
 };
 
 fn width_style(column: ColumnSpec) -> String {
@@ -185,12 +187,22 @@ pub fn QcGrid(
     let mut loading = use_signal(|| true);
     let mut failure = use_signal(|| None::<Failure>);
     let mut search = use_signal(String::new);
+    // The field shows `search`; the loader reads `search_applied`, which the
+    // 250 ms debounce updates, so typing does not fire one request per key.
+    let search_applied = use_signal(String::new);
+    // Latest-wins token: a slower response for an older filter must not
+    // overwrite the rows of a newer one.
+    let load_generation = use_hook(|| Arc::new(AtomicU64::new(0)));
     let mut drawing = use_signal(String::new);
     let mut status = use_signal(|| "All".to_string());
     let mut page = use_signal(|| 1i32);
     let mut hidden = use_signal(BTreeSet::<String>::new);
     let mut picker_open = use_signal(|| false);
     let mut active = use_signal(|| None::<ActiveCell>);
+    // The text being typed, kept apart from `active` so a keystroke re-renders
+    // one input instead of the whole sheet. `fold_draft` copies it into the
+    // active cell before anything decides what to do with it.
+    let mut draft = use_signal(String::new);
     let mut anchor = use_signal(|| None::<CellRef>);
     let mut reload = use_signal(|| 0u32);
 
@@ -199,12 +211,14 @@ pub fn QcGrid(
         let _tick = reload();
         let _parent_refresh = external_reload.map(|signal| signal());
         let current_page = page();
-        let term = search();
+        let term = search_applied();
         let drawing_no = drawing();
         let chosen_status = status();
         let code = loader_code.clone();
         let client = api.read().clone();
         let local = store.read().clone();
+        let generation = load_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let load_generation = load_generation.clone();
         spawn(async move {
             loading.set(true);
             let mut query = String::new();
@@ -229,10 +243,15 @@ pub fn QcGrid(
                 &path,
                 Some(&format!("page={current_page}&pageSize={PAGE_SIZE}{query}")),
             );
-            match client
+            let result = client
                 .qc_grid(&code, kind.route(), current_page, PAGE_SIZE, &query)
-                .await
-            {
+                .await;
+            // A newer filter/page already started: this answer is stale and
+            // must not touch rows, cache or the loading flag.
+            if load_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            match result {
                 Ok(result) => {
                     if let Ok(bytes) = serde_json::to_vec(&result) {
                         let _ = local
@@ -329,11 +348,15 @@ pub fn QcGrid(
         let local = local.clone();
         let code = code.clone();
         let mut active = active;
+        let mut draft = draft;
         let anchor = anchor;
         let rows = rows;
         let hidden = hidden;
         let reload = reload;
         move |event: KeyboardEvent| {
+            // Whatever was typed is now what the active cell means: fold it in
+            // once, before any branch below reads `cell.draft`.
+            fold_draft(active, draft);
             let Some(cell) = active() else {
                 return;
             };
@@ -415,6 +438,7 @@ pub fn QcGrid(
                         {
                             current.draft = current.original.clone();
                             current.editing = false;
+                            draft.set(current.draft.clone());
                         }
                     } else {
                         active.set(None);
@@ -529,6 +553,7 @@ pub fn QcGrid(
                     event.prevent_default();
                     if let Some(row) = all.iter().find(|row| row_key(row) == cell.row) {
                         let value = row.values.get(&cell.key).cloned().unwrap_or_default();
+                        draft.set(value.clone());
                         active.set(Some(ActiveCell {
                             draft: value.clone(),
                             original: value,
@@ -541,6 +566,7 @@ pub fn QcGrid(
                     event.prevent_default();
                     if let Some(row) = all.iter().find(|row| row_key(row) == cell.row) {
                         let original = row.values.get(&cell.key).cloned().unwrap_or_default();
+                        draft.set(String::new());
                         active.set(Some(ActiveCell {
                             draft: String::new(),
                             original,
@@ -577,6 +603,7 @@ pub fn QcGrid(
                     event.prevent_default();
                     if let Some(row) = all.iter().find(|row| row_key(row) == cell.row) {
                         let original = row.values.get(&cell.key).cloned().unwrap_or_default();
+                        draft.set(text.clone());
                         active.set(Some(ActiveCell {
                             draft: text,
                             original,
@@ -716,8 +743,10 @@ pub fn QcGrid(
                 value: "{search}",
                 oninput: move |event| {
                     active.set(None);
-                    search.set(event.value());
+                    let value = event.value();
+                    search.set(value.clone());
                     page.set(1);
+                    crate::ui::debounce_search(value, search, search_applied);
                 }
             }
             input {
@@ -850,41 +879,48 @@ pub fn QcGrid(
                                                                     class: "{cell_class_name}",
                                                                     style: "{width_style(*column)}",
                                                                     if is_active {
-                                                                        input {
-                                                                            class: "dc-cell-input",
-                                                                            value: "{input_value}",
-                                                                            readonly: !can_edit || !is_editing,
-                                                                            tabindex: "0",
+                                                                        ActiveCellInput {
+                                                                            value: input_value,
+                                                                            can_edit,
+                                                                            editing: is_editing,
                                                                             title: if can_edit { value_for_title } else { format!("{value_for_title} — append-only QC evidence") },
-                                                                            onmounted: move |event| async move {
-                                                                                let _ = event.data().set_focus(true).await;
-                                                                            },
-                                                                            onclick: {
+                                                                            draft,
+                                                                            on_click: {
+                                                                                // Entering edit mode shows the cell's own text, so
+                                                                                // the draft signal starts from it.
+                                                                                let mut draft_for_click = draft;
                                                                                 move |_| {
                                                                                     if can_edit && !is_editing
                                                                                         && let Some(current) = active_for_cell.write().as_mut()
                                                                                             && current.row == row_for_click && current.key == key_for_click {
                                                                                                 current.editing = true;
+                                                                                                draft_for_click.set(current.draft.clone());
                                                                                             }
                                                                                 }
                                                                             },
-                                                                            oninput: {
-                                                                                move |event| {
-                                                                                    if !can_edit {
-                                                                                        return;
+                                                                            on_input: move |typed: String| {
+                                                                                if !can_edit {
+                                                                                    return;
+                                                                                }
+                                                                                // Only the draft signal moves here, so typing
+                                                                                // does not rebuild the sheet; `fold_draft` copies
+                                                                                // it into the active cell when a key or a blur
+                                                                                // decides what to do with it.
+                                                                                if active_for_cell().as_ref().is_some_and(|current| {
+                                                                                    current.row == row_for_input && current.key == key_for_input
+                                                                                }) {
+                                                                                    draft.set(typed);
+                                                                                    if let Some(current) = active_for_cell.write().as_mut() {
+                                                                                        current.editing = true;
                                                                                     }
-                                                                                    if let Some(current) = active_for_cell.write().as_mut()
-                                                                                        && current.row == row_for_input && current.key == key_for_input {
-                                                                                            current.draft = event.value();
-                                                                                            current.editing = true;
-                                                                                        }
                                                                                 }
                                                                             },
-                                                                            onblur: {
+                                                                            on_blur: {
                                                                                 let client = client.clone();
                                                                                 let local = local.clone();
                                                                                 let code = code.clone();
                                                                                 move |_| {
+                                                                                    fold_draft(active, draft);
                                                                                     let Some(cell) = active() else { return };
                                                                                     if !cell.dirty() {
                                                                                         return;
@@ -1041,41 +1077,44 @@ pub fn QcGrid(
                                                             class: "{cell_class_name}",
                                                             style: "{width_style(*column)}",
                                                             if is_active {
-                                                                input {
-                                                                    class: "dc-cell-input",
-                                                                    value: "{input_value}",
-                                                                    readonly: !can_edit || !is_editing,
-                                                                    tabindex: "0",
+                                                                ActiveCellInput {
+                                                                    value: input_value,
+                                                                    can_edit,
+                                                                    editing: is_editing,
                                                                     title: if can_edit { value_for_title } else { format!("{value_for_title} — append-only QC evidence") },
-                                                                    onmounted: move |event| async move {
-                                                                        let _ = event.data().set_focus(true).await;
-                                                                    },
-                                                                    onclick: {
+                                                                    draft,
+                                                                    on_click: {
+                                                                        // Entering edit mode shows the cell's own text, so
+                                                                        // the draft signal starts from it.
+                                                                        let mut draft_for_click = draft;
                                                                         move |_| {
                                                                             if can_edit && !is_editing
                                                                                 && let Some(current) = active_for_cell.write().as_mut()
                                                                                     && current.row == row_for_click && current.key == key_for_click {
                                                                                         current.editing = true;
+                                                                                        draft_for_click.set(current.draft.clone());
                                                                                     }
                                                                         }
                                                                     },
-                                                                    oninput: {
-                                                                        move |event| {
-                                                                            if !can_edit {
-                                                                                return;
+                                                                    on_input: move |typed: String| {
+                                                                        if !can_edit {
+                                                                            return;
+                                                                        }
+                                                                        if active_for_cell().as_ref().is_some_and(|current| {
+                                                                            current.row == row_for_input && current.key == key_for_input
+                                                                        }) {
+                                                                            draft.set(typed);
+                                                                            if let Some(current) = active_for_cell.write().as_mut() {
+                                                                                current.editing = true;
                                                                             }
-                                                                            if let Some(current) = active_for_cell.write().as_mut()
-                                                                                && current.row == row_for_input && current.key == key_for_input {
-                                                                                    current.draft = event.value();
-                                                                                    current.editing = true;
-                                                                                }
                                                                         }
                                                                     },
-                                                                    onblur: {
+                                                                    on_blur: {
                                                                         let client = client.clone();
                                                                         let local = local.clone();
                                                                         let code = code.clone();
                                                                         move |_| {
+                                                                            fold_draft(active, draft);
                                                                             let Some(cell) = active() else { return };
                                                                             if !cell.dirty() {
                                                                                 return;

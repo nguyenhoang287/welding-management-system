@@ -8,6 +8,7 @@
 //! thousand joints must not pay four thousand round trips.</para>
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -312,6 +313,41 @@ fn evidence(joint: &Joint) -> (Vec<WeldSummaryMethodDto>, bool) {
     (methods.into_values().collect(), complete)
 }
 
+/// Every derived row of one project, cached like the QC read model.
+///
+/// <para>Deriving a row means re-reading six project-wide queries and running
+/// the pipeline rule once per joint. Filters run AFTER derivation (a `holder`
+/// or `stage` filter means exactly what the Production board means), so
+/// without a cache every page turn and every different filter re-derived the
+/// whole project. The entries carry the write generation, so any successful
+/// write drops them at the same instant it drops the QC cache.</para>
+type DerivedCache = Mutex<BTreeMap<i64, (u64, Arc<Vec<WeldSummaryRowDto>>)>>;
+
+static DERIVED_CACHE: OnceLock<DerivedCache> = OnceLock::new();
+
+fn derived_cache() -> &'static DerivedCache {
+    DERIVED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+async fn derived_rows(pool: &PgPool, project_id: i64) -> ApiResult<Arc<Vec<WeldSummaryRowDto>>> {
+    let generation = crate::qc_data::generation();
+    if let Ok(guard) = derived_cache().lock()
+        && let Some((stored, rows)) = guard.get(&project_id)
+        && *stored == generation
+    {
+        return Ok(Arc::clone(rows));
+    }
+    let joints = load(pool, project_id).await?;
+    let rows = Arc::new(derive_all(joints));
+    // Only publish when no write invalidated the cache while we were loading.
+    if crate::qc_data::generation() == generation
+        && let Ok(mut guard) = derived_cache().lock()
+    {
+        guard.insert(project_id, (generation, Arc::clone(&rows)));
+    }
+    Ok(rows)
+}
+
 /// All matching rows, unpaginated. The report needs every joint, not the
 /// first page; a signed fabrication record must not silently stop at 200 rows.
 async fn collect(
@@ -319,7 +355,7 @@ async fn collect(
     project: &ProjectRef,
     query: &SummaryQuery,
 ) -> ApiResult<Vec<WeldSummaryRowDto>> {
-    let joints = load(pool, project.id).await?;
+    let all = derived_rows(pool, project.id).await?;
     let drawing = query
         .drawing_no
         .as_deref()
@@ -345,33 +381,26 @@ async fn collect(
         .filter(|value| !value.is_empty());
 
     let mut items: Vec<WeldSummaryRowDto> = Vec::new();
-    for joint in joints.into_values() {
+    for row in all.iter() {
         if drawing
             .as_ref()
-            .is_some_and(|value| !joint.drawing_no.to_ascii_lowercase().contains(value))
+            .is_some_and(|value| !row.weld_map_drawing_no.to_ascii_lowercase().contains(value))
         {
             continue;
         }
         if search.as_ref().is_some_and(|value| {
-            !joint.drawing_no.to_ascii_lowercase().contains(value)
-                && !joint.joint_no.to_ascii_lowercase().contains(value)
-                && !joint
+            !row.weld_map_drawing_no.to_ascii_lowercase().contains(value)
+                && !row.joint_no.to_ascii_lowercase().contains(value)
+                && !row
                     .wps_no
                     .as_deref()
                     .is_some_and(|wps| wps.to_ascii_lowercase().contains(value))
         }) {
             continue;
         }
-
-        let ledger: Vec<(i64, JointStage, JointStageStatus)> = joint
-            .events
-            .iter()
-            .map(|event| (event.id, event.stage, event.status))
-            .collect();
-        let flow = wms_core::derive_flow(&ledger);
-        let holder_text = flow.holder.map(|owner| match owner {
-            wms_core::StageOwner::Construction => "construction",
-            wms_core::StageOwner::Qc => "qc",
+        let holder_text = row.holder.map(|owner| match owner {
+            wms_contract::StageHolder::Construction => "construction",
+            wms_contract::StageHolder::Qc => "qc",
         });
         if holder
             .as_ref()
@@ -380,12 +409,27 @@ async fn collect(
             continue;
         }
         if stage.is_some_and(|value| {
-            flow.current_stage
+            row.current_stage
                 .map(|stage| !stage.label().eq_ignore_ascii_case(value))
                 .unwrap_or(true)
         }) {
             continue;
         }
+        items.push(row.clone());
+    }
+    Ok(items)
+}
+
+/// Derive every row of a project, unfiltered and in catalogue order.
+fn derive_all(joints: BTreeMap<(String, String), Joint>) -> Vec<WeldSummaryRowDto> {
+    let mut items: Vec<WeldSummaryRowDto> = Vec::new();
+    for joint in joints.into_values() {
+        let ledger: Vec<(i64, JointStage, JointStageStatus)> = joint
+            .events
+            .iter()
+            .map(|event| (event.id, event.stage, event.status))
+            .collect();
+        let flow = wms_core::derive_flow(&ledger);
 
         let mut latest: BTreeMap<JointStage, &StageEvent> = BTreeMap::new();
         let mut last_activity: Option<NaiveDate> = None;
@@ -433,8 +477,7 @@ async fn collect(
             open_hold_count: joint.open_holds,
         });
     }
-
-    Ok(items)
+    items
 }
 
 /// The Weld Summary page. Filters run AFTER derivation so `holder` and

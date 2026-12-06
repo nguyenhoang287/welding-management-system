@@ -129,6 +129,7 @@ impl WriteModules {
     pub const NOTIFICATIONS: &'static str = "notifications";
     pub const ATTACHMENTS: &'static str = "attachments";
     pub const QC: &'static str = "qc";
+    pub const WPS: &'static str = "wps";
 
     /// Read `WMS_WRITE_MODULES` (comma-separated). Missing/empty/whitespace => all.
     pub fn from_env() -> Self {
@@ -155,6 +156,7 @@ impl WriteModules {
                         | Self::NOTIFICATIONS
                         | Self::ATTACHMENTS
                         | Self::QC
+                        | Self::WPS
                 )
             })
             .map(str::to_string)

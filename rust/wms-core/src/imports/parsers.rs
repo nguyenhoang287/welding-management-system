@@ -21,7 +21,11 @@ const MAX_HEADER_SCAN: usize = 20;
 /// Used only to warn: the blank-row break deliberately ignores a footer block,
 /// but an accidental blank line in the middle of the table must not drop data
 /// silently.
-fn ignored_rows_after_blank(grid: &Grid, mapped: &[usize], blank_source_row: usize) -> usize {
+pub(crate) fn ignored_rows_after_blank(
+    grid: &Grid,
+    mapped: &[usize],
+    blank_source_row: usize,
+) -> usize {
     grid.rows
         .iter()
         .filter(|row| row.source_row > blank_source_row)
@@ -157,7 +161,7 @@ fn header_indexes(
     (index, custom)
 }
 
-fn find_header(
+pub(crate) fn find_header(
     grid: &Grid,
     set: Option<&EntityFieldSet>,
     columns: &[(&str, &str)],
@@ -174,7 +178,7 @@ fn find_header(
     None
 }
 
-fn warnings_for<T>(
+pub(crate) fn warnings_for<T>(
     result: &mut ParseResult<T>,
     grid: &Grid,
     header_row: usize,

@@ -256,6 +256,7 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
         "audit.view",
         "weldmap.edit",
         "quality.edit",
+        "wps.view",
     ] {
         db::query("INSERT INTO app_role_permission(role_id, permission_key) VALUES ($1, $2)")
             .bind(role_id)
@@ -340,6 +341,54 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
     .execute(pool)
     .await
     .expect("insert drawing");
+    let wps_document_id: i64 = db::query_scalar(
+        "INSERT INTO wps_document(project_id, wps_no, subcontractor, created_by)
+         VALUES ($1, $2, 'SUPPLYBASE', $3) RETURNING id",
+    )
+    .bind(project_id)
+    .bind(format!("WPS-{suffix}"))
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert WPS head");
+    let approved_revision_id: i64 = db::query_scalar(
+        "INSERT INTO wps_revision
+            (project_id, wps_document_id, revision, title, discipline, process,
+             thickness_range, status, created_by)
+         VALUES ($1, $2, 'A', 'Approved root pass', 'Structural', 'GTAW/FCAW',
+                 '3-20 mm', 'Approved', $3)
+         RETURNING id",
+    )
+    .bind(project_id)
+    .bind(wps_document_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .expect("insert approved WPS revision");
+    db::query(
+        "INSERT INTO wps_revision
+            (project_id, wps_document_id, revision, title, discipline, process, status, created_by)
+         VALUES ($1, $2, 'B', 'Draft fill pass', 'Structural', 'SMAW/FCAW', 'Draft', $3)",
+    )
+    .bind(project_id)
+    .bind(wps_document_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert draft WPS revision");
+    db::query(
+        "INSERT INTO wps_file
+            (project_id, wps_revision_id, kind, original_name, rel_path, extension,
+             size_bytes, sha256, created_by)
+         VALUES ($1, $2, 'PrimaryPdf', 'wps-a.pdf', 'wps/a.pdf', 'pdf', 1024, $3, $4)",
+    )
+    .bind(project_id)
+    .bind(approved_revision_id)
+    .bind("a".repeat(64))
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .expect("insert WPS file");
     let welder_id: i64 = db::query_scalar(
         "INSERT INTO welder(org_id, name, status) VALUES ($1, $2, 'Active') RETURNING id",
     )
@@ -858,6 +907,68 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
         ],
     );
     assert_eq!(drawings["total"], 1);
+
+    // The WPS list shows the APPROVED revision even when a newer draft exists,
+    // and carries its file count.
+    let wps = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/projects/{project_code}/wps?page=1&pageSize=25"),
+    )
+    .await;
+    assert_object(
+        &wps,
+        &[
+            "items",
+            "page",
+            "pageSize",
+            "total",
+            "pageCount",
+            "hasMore",
+            "isEmpty",
+        ],
+    );
+    assert_eq!(wps["total"], 1);
+    let wps_row = &wps["items"][0];
+    assert_object(
+        wps_row,
+        &[
+            "id",
+            "wpsNo",
+            "subcontractor",
+            "revisionId",
+            "revision",
+            "process",
+            "discipline",
+            "status",
+            "fileCount",
+            "hasPrimaryPdf",
+            "remark",
+            "version",
+        ],
+    );
+    assert_eq!(wps_row["revision"], "A");
+    assert_eq!(wps_row["status"], "Approved");
+    assert_eq!(wps_row["process"], "GTAW/FCAW");
+    assert_eq!(wps_row["subcontractor"], "SUPPLYBASE");
+    assert_eq!(wps_row["fileCount"], 1);
+    assert_eq!(wps_row["hasPrimaryPdf"], true);
+
+    let wps_detail = get_json(
+        &app,
+        &tokens.access_token,
+        &format!("/api/v1/wps/{wps_document_id}"),
+    )
+    .await;
+    assert_object(
+        &wps_detail,
+        &["id", "wpsNo", "subcontractor", "version", "revisions"],
+    );
+    let revisions = wps_detail["revisions"].as_array().expect("revisions");
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0]["status"], "Approved");
+    assert_eq!(revisions[0]["files"].as_array().expect("files").len(), 1);
+    assert_eq!(revisions[1]["status"], "Draft");
 
     let welders = get_json(
         &app,

@@ -114,6 +114,7 @@ fn module_name(raw: &str) -> &'static str {
         "NOTIFICATIONS" => "notifications",
         "ATTACHMENTS" => "attachments",
         "QC" => "qc",
+        "WPS" => "wps",
         other => panic!("unknown write module {other} in routes.rs"),
     }
 }

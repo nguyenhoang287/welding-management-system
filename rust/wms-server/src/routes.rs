@@ -15,7 +15,7 @@ use crate::db::Row;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
@@ -858,8 +858,14 @@ async fn export_data_control(
         autofit: Some((8.0, 55.0)),
         ..wms_file::GridStyle::default()
     };
-    let bytes = wms_file::write_grid_styled("Data Control", &grid, &style)
-        .map_err(|error| ApiError::invalid("export", error.to_string()))?;
+    // Building a 104-column workbook is CPU-bound: keep it off the async
+    // worker so one large export cannot stall every other request.
+    let bytes = tokio::task::spawn_blocking(move || {
+        wms_file::write_grid_styled("Data Control", &grid, &style)
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("report rendering failed: {error}")))?
+    .map_err(|error| ApiError::invalid("export", error.to_string()))?;
     let rev = chrono::Utc::now().format("%Y%m%d%H%M").to_string();
     let file_name = format!("WMS-DataControl-{}-{}.xlsx", project.code, rev);
     if state.config.enable_export_logging {
@@ -2054,6 +2060,178 @@ async fn delete_drawing(
     let user = require_user(user.map(axum::Extension))?;
     crate::registers_write::delete_drawing(&state.pool, id, request.version, &user).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------ WPS
+
+async fn export_wps_file(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    ApiQuery(query): ApiQuery<TemplateQuery>,
+) -> ApiResult<axum::response::Response> {
+    let user = require_user(user.map(axum::Extension))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::WPS_VIEW)?;
+    let bytes = crate::register_export::export_wps(&state.pool, &project, query.template).await?;
+    let name = if query.template {
+        "wps-template.xlsx".to_string()
+    } else {
+        format!("wps-{}.xlsx", project.code)
+    };
+    Ok(crate::register_export::file_response(
+        bytes,
+        &name,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ))
+}
+
+/// One workbook, one transaction. A row is one revision of one WPS; a head is
+/// created on demand. Approved revisions are refused here - approval is the
+/// explicit action, never a side effect of a spreadsheet.
+async fn import_wps_file(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    axum::Extension(map): axum::Extension<crate::permission_gate::PermissionMap>,
+    upload: ApiUpload,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
+    let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
+    crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::WPS_EDIT)?;
+    let grid = wms_file::read_sheet(&upload.content, None)
+        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let parsed = wms_core::imports::parse_wps(&grid);
+    let report = crate::register_import::import_wps(&state.pool, project.id, parsed, &user).await?;
+    Ok(Json(report))
+}
+
+async fn resolve_wps_review(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::wps::ResolveWpsReviewRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (operation_id, updated) =
+        crate::registers_write::resolve_review(&state.pool, &code, &request, &user).await?;
+    Ok(Json(committed(
+        operation_id,
+        serde_json::json!({ "updated": updated }),
+        Vec::new(),
+    )))
+}
+
+async fn create_wps(
+    State(state): State<AppState>,
+    ApiPath(code): ApiPath<String>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::wps::CreateWpsDocumentRequest>,
+) -> ApiResult<Response> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (operation_id, data) =
+        crate::registers_write::create_wps(&state.pool, &code, &request, &user).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(committed(operation_id, data, Vec::new())),
+    )
+        .into_response())
+}
+
+async fn update_wps(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::wps::UpdateWpsDocumentRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (operation_id, data) =
+        crate::registers_write::update_wps(&state.pool, id, &request, &user).await?;
+    Ok(Json(committed(operation_id, data, Vec::new())))
+}
+
+async fn delete_wps(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<crate::registers_write::DeleteRegisterRowRequest>,
+) -> ApiResult<StatusCode> {
+    let user = require_user(user.map(axum::Extension))?;
+    crate::registers_write::delete_wps(&state.pool, id, request.version, &user).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_wps_revision(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::wps::CreateWpsRevisionRequest>,
+) -> ApiResult<Response> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (operation_id, data) =
+        crate::registers_write::create_revision(&state.pool, id, &request, &user).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(committed(operation_id, data, Vec::new())),
+    )
+        .into_response())
+}
+
+async fn update_wps_revision(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<wms_contract::wps::UpdateWpsRevisionRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (operation_id, data) =
+        crate::registers_write::update_revision(&state.pool, id, &request, &user).await?;
+    Ok(Json(committed(operation_id, data, Vec::new())))
+}
+
+async fn delete_wps_revision(
+    State(state): State<AppState>,
+    NumericId(id): NumericId,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiJson(request): ApiJson<crate::registers_write::DeleteRegisterRowRequest>,
+) -> ApiResult<StatusCode> {
+    let user = require_user(user.map(axum::Extension))?;
+    crate::registers_write::delete_revision(&state.pool, id, request.version, &user).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/v1/wps/revisions/{id}:approve` and `:obsolete`.
+///
+/// <para>One handler for both verbs because the router captures the whole
+/// segment as `{id}`; the action is the suffix after the colon, exactly like
+/// the task actions.</para>
+async fn wps_revision_action(
+    State(state): State<AppState>,
+    axum::Extension(user): axum::Extension<Option<CurrentUser>>,
+    ApiPath(tail): ApiPath<String>,
+    ApiJson(body): ApiJson<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let user = require_user(user.map(axum::Extension))?;
+    let (raw_id, action) = tail
+        .split_once(':')
+        .ok_or_else(|| ApiError::not_found("No such WPS revision action."))?;
+    let id: i64 = raw_id
+        .parse()
+        .map_err(|_| ApiError::not_found("No such WPS revision."))?;
+    let request: wms_contract::wps::WpsRevisionActionRequest = serde_json::from_value(body)
+        .map_err(|error| ApiError::malformed_request(error.to_string()))?;
+    let (operation_id, data) = match action {
+        "approve" => {
+            crate::registers_write::approve_revision(&state.pool, id, &request, &user).await?
+        }
+        "obsolete" => {
+            crate::registers_write::obsolete_revision(&state.pool, id, &request, &user).await?
+        }
+        _ => return Err(ApiError::not_found("No such WPS revision action.")),
+    };
+    Ok(Json(committed(operation_id, data, Vec::new())))
 }
 
 async fn create_project(

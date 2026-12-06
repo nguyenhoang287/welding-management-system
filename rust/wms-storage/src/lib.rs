@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use wms_sync::{
     CachedResponse, OutboxEntry, OutboxStatus, ServerOrigin, StorageFailure, SyncStore,
 };
@@ -125,18 +125,33 @@ impl SyncStore for SqliteStore {
         if count >= wms_sync::rules::MAX_QUEUE_LENGTH {
             return Err(StorageFailure::QueueFull(wms_sync::rules::MAX_QUEUE_LENGTH));
         }
-        connection.execute(
-            "INSERT INTO outbox(id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![
-                entry.id, entry.origin.as_ref().map(ServerOrigin::as_str), entry.resource_key,
-                entry.method, entry.path, entry.project_code,
-                serde_json::to_string(&entry.headers)?, entry.body, status_name(entry.status),
-                entry.attempts, entry.next_retry_at.map(|d| d.to_rfc3339()), entry.last_error,
-                entry.conflict_json,
-                entry.created_at.to_rfc3339(),
-            ],
+        insert_entry(&connection, &entry)
+    }
+
+    async fn enqueue_batch(&self, entries: Vec<OutboxEntry>) -> Result<(), StorageFailure> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
+        // One count for the whole batch, then one transaction: a 200-row paste
+        // used to pay 200 counts and 200 commits.
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
+            [],
+            |row| row.get(0),
         )?;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if count.saturating_add(entries.len()) > wms_sync::rules::MAX_QUEUE_LENGTH {
+            return Err(StorageFailure::QueueFull(wms_sync::rules::MAX_QUEUE_LENGTH));
+        }
+        let transaction = connection.transaction()?;
+        for entry in &entries {
+            insert_entry(&transaction, entry)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -146,62 +161,28 @@ impl SyncStore for SqliteStore {
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
         let mut statement = connection.prepare("SELECT id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at FROM outbox WHERE status != 'sent' ORDER BY created_at, id")?;
-        let rows = statement.query_map([], |row| {
-            let origin = row
-                .get::<_, Option<String>>(1)?
-                .map(|value| {
-                    ServerOrigin::parse(&value).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Text,
-                            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-                        )
-                    })
-                })
-                .transpose()?;
-            Ok(OutboxEntry {
-                id: row.get(0)?,
-                origin,
-                resource_key: row.get(2)?,
-                method: row.get(3)?,
-                path: row.get(4)?,
-                project_code: row.get(5)?,
-                headers: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        6,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?,
-                body: row.get(7)?,
-                status: parse_status(&row.get::<_, String>(8)?),
-                attempts: row.get(9)?,
-                next_retry_at: row
-                    .get::<_, Option<String>>(10)?
-                    .map(|d| {
-                        chrono::DateTime::parse_from_rfc3339(&d).map(|d| d.with_timezone(&Utc))
-                    })
-                    .transpose()
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            10,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?,
-                last_error: row.get(11)?,
-                conflict_json: row.get(12)?,
-                created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(13)?)
-                    .map(|value| value.with_timezone(&Utc))
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            13,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?,
-            })
-        })?;
+        let rows = statement.query_map([], read_outbox_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    async fn pending_by_keys(&self, keys: &[String]) -> Result<Vec<OutboxEntry>, StorageFailure> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
+        let placeholders = vec!["?"; keys.len()].join(", ");
+        let sql = format!(
+            "SELECT id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at \
+             FROM outbox WHERE status != 'sent' AND resource_key IN ({placeholders}) ORDER BY created_at, id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(
+            params_from_iter(keys.iter().map(|key| key.as_str())),
+            read_outbox_row,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -434,6 +415,85 @@ fn parse_status(value: &str) -> OutboxStatus {
     }
 }
 
+/// One outbox row as the queue stores it. `pending` and `pending_by_keys`
+/// read through the same mapper so their shapes cannot drift.
+fn read_outbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    let origin = row
+        .get::<_, Option<String>>(1)?
+        .map(|value| {
+            ServerOrigin::parse(&value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+                )
+            })
+        })
+        .transpose()?;
+    Ok(OutboxEntry {
+        id: row.get(0)?,
+        origin,
+        resource_key: row.get(2)?,
+        method: row.get(3)?,
+        path: row.get(4)?,
+        project_code: row.get(5)?,
+        headers: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        body: row.get(7)?,
+        status: parse_status(&row.get::<_, String>(8)?),
+        attempts: row.get(9)?,
+        next_retry_at: row
+            .get::<_, Option<String>>(10)?
+            .map(|d| chrono::DateTime::parse_from_rfc3339(&d).map(|d| d.with_timezone(&Utc)))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+        last_error: row.get(11)?,
+        conflict_json: row.get(12)?,
+        created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(13)?)
+            .map(|value| value.with_timezone(&Utc))
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    13,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+    })
+}
+
+/// Insert one queued entry. The caller owns the transaction and the
+/// queue-limit check, so a batch pays for both once.
+fn insert_entry(connection: &Connection, entry: &OutboxEntry) -> Result<(), StorageFailure> {
+    connection.execute(
+        "INSERT INTO outbox(id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            entry.id.as_str(),
+            entry.origin.as_ref().map(ServerOrigin::as_str),
+            entry.resource_key.as_str(),
+            entry.method.as_str(),
+            entry.path.as_str(),
+            entry.project_code.as_deref(),
+            serde_json::to_string(&entry.headers)?,
+            entry.body.as_slice(),
+            status_name(entry.status),
+            entry.attempts,
+            entry.next_retry_at.map(|at| at.to_rfc3339()),
+            entry.last_error.as_deref(),
+            entry.conflict_json.as_deref(),
+            entry.created_at.to_rfc3339(),
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +683,78 @@ mod tests {
         let left = store.pending().await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "a");
+    }
+
+    fn queued(id: &str, resource_key: &str) -> OutboxEntry {
+        OutboxEntry {
+            id: id.into(),
+            origin: None,
+            resource_key: resource_key.into(),
+            method: "PATCH".into(),
+            path: "/x".into(),
+            project_code: None,
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_retry_at: None,
+            last_error: None,
+            conflict_json: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_all_or_nothing_when_the_queue_would_overflow() {
+        let store = SqliteStore::open(":memory:").unwrap();
+        let too_many: Vec<_> = (0..wms_sync::rules::MAX_QUEUE_LENGTH + 1)
+            .map(|index| queued(&format!("batch-{index:04}"), &format!("PATCH:/x/{index}")))
+            .collect();
+        let failure = store.enqueue_batch(too_many).await.unwrap_err();
+        assert!(matches!(failure, StorageFailure::QueueFull(1000)));
+        assert!(
+            store.pending().await.unwrap().is_empty(),
+            "a refused batch must not leave its first rows behind"
+        );
+
+        store
+            .enqueue_batch(vec![
+                queued("one", "PATCH:/x/1"),
+                queued("two", "PATCH:/x/2"),
+                queued("three", "PATCH:/x/3"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(store.pending().await.unwrap().len(), 3);
+        assert!(store.enqueue_batch(Vec::new()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_by_keys_reads_only_the_named_rows() {
+        let store = SqliteStore::open(":memory:").unwrap();
+        store
+            .enqueue(queued("a", "PATCH:/projects/W2M/joint:1"))
+            .await
+            .unwrap();
+        store
+            .enqueue(queued("b", "PATCH:/projects/W2M/joint:2"))
+            .await
+            .unwrap();
+        store
+            .enqueue(queued("c", "PATCH:/projects/W2M/joint:1"))
+            .await
+            .unwrap();
+
+        let rows = store
+            .pending_by_keys(&["PATCH:/projects/W2M/joint:1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "both queued edits of the same row");
+        assert!(
+            rows.iter()
+                .all(|row| row.resource_key == "PATCH:/projects/W2M/joint:1")
+        );
+        assert!(store.pending_by_keys(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

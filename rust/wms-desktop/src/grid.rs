@@ -36,6 +36,84 @@ impl ActiveCell {
     }
 }
 
+/// The pure rule behind [`fold_draft`]: a cell being edited takes the text on
+/// screen; a cell that is not editing keeps what it had. Returns whether it
+/// changed anything, so the caller can skip a signal write.
+pub(crate) fn fold_typed(cell: &mut ActiveCell, typed: &str) -> bool {
+    if !cell.editing || cell.draft == typed {
+        return false;
+    }
+    cell.draft = typed.to_string();
+    true
+}
+
+/// Fold the text a person has typed into the active cell.
+///
+/// <para>While a cell is being edited the in-progress text lives in its OWN
+/// signal, so a keystroke re-renders one input instead of the whole sheet. The
+/// active cell still carries the text that a decision acts on, and every point
+/// that DECIDES something (a key, a blur) calls this once first — so the rules
+/// below keep reading `ActiveCell.draft` exactly as before.</para>
+pub(crate) fn fold_draft(mut active: Signal<Option<ActiveCell>>, draft: Signal<String>) {
+    let Some(current) = active() else {
+        return;
+    };
+    if !current.editing {
+        return;
+    }
+    let typed = draft();
+    if typed == current.draft {
+        return;
+    }
+    // The cell must not have moved between the two reads; if it did, the text
+    // belongs to a cell that is no longer active and is dropped.
+    if let Some(stored) = active.write().as_mut()
+        && stored.row == current.row
+        && stored.key == current.key
+    {
+        fold_typed(stored, &typed);
+    }
+}
+
+/// The single input of the cell the keyboard is on.
+///
+/// <para>It subscribes to the text being typed, which is what keeps a keystroke
+/// from rebuilding the 200 x 104 cells around it: the sheet reads the active
+/// CELL (it moves rarely) and this component reads the CELL'S TEXT (it changes
+/// on every character). Its markup and behaviour are byte-identical to the
+/// inline input it replaced.</para>
+#[component]
+pub(crate) fn ActiveCellInput(
+    /// Shown while the cell is selected but not yet being edited.
+    value: String,
+    can_edit: bool,
+    editing: bool,
+    title: String,
+    draft: Signal<String>,
+    on_input: EventHandler<String>,
+    on_click: EventHandler<()>,
+    on_blur: EventHandler<()>,
+) -> Element {
+    // Reading the draft only while editing is what keeps this component — and
+    // not the sheet — the subscriber of the text being typed.
+    let shown = if editing { draft() } else { value };
+    rsx! {
+        input {
+            class: "dc-cell-input",
+            value: "{shown}",
+            readonly: !can_edit || !editing,
+            tabindex: "0",
+            title: "{title}",
+            onmounted: move |event| async move {
+                let _ = event.data().set_focus(true).await;
+            },
+            onclick: move |_| on_click.call(()),
+            oninput: move |event| on_input.call(event.value()),
+            onblur: move |_| on_blur.call(()),
+        }
+    }
+}
+
 /// The fixed corner of a Shift+click range. ActiveCell stays the moving end,
 /// so every existing arrow/Tab handler keeps working without knowing about a
 /// selection.
@@ -581,6 +659,7 @@ pub(crate) fn queue_patches(write: GridWrite, patches: Vec<DataControlPatch>, su
     }
     spawn(async move {
         let mut keys = BTreeSet::new();
+        let mut entries = Vec::with_capacity(patches.len());
         for patch in patches {
             let write = match PendingDataControlWrite::new(project_code.clone(), patch) {
                 Ok(write) => write,
@@ -593,20 +672,27 @@ pub(crate) fn queue_patches(write: GridWrite, patches: Vec<DataControlPatch>, su
                 }
             };
             keys.insert(write.resource_key.clone());
-            if let Err(error) = local.enqueue(client.stamp_entry(write.to_entry())).await {
-                on_error.call(format!(
-                    "This change could not be saved on this computer. {error}"
-                ));
-                reload += 1;
-                return;
-            }
+            entries.push(client.stamp_entry(write.to_entry()));
+        }
+        // One transaction and one queue-limit check for the whole paste: a
+        // 200-row paste used to be 200 commits.
+        if let Err(error) = local.enqueue_batch(entries).await {
+            on_error.call(format!(
+                "This change could not be saved on this computer. {error}"
+            ));
+            reload += 1;
+            return;
         }
         if let Err(error) = client.drain_outbox(local.as_ref()).await {
             on_error.call(error.to_string());
             reload += 1;
             return;
         }
-        let pending = local.pending().await.unwrap_or_default();
+        // Only this paste's rows: the queue can hold every unsent change of the
+        // app, and reading it all (bodies included) just to classify these keys
+        // was the slow part.
+        let key_list: Vec<String> = keys.iter().cloned().collect();
+        let pending = local.pending_by_keys(&key_list).await.unwrap_or_default();
         match queue_outcome(&pending, &keys) {
             QueueOutcome::Sent => on_notice.call(success),
             QueueOutcome::Waiting => on_notice.call(format!(
@@ -845,4 +931,56 @@ pub(crate) fn fill_down(
         patches,
         format!("Filled {written} cell(s) from the cell above."),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editing_cell(draft: &str) -> ActiveCell {
+        ActiveCell {
+            row: "WM-1|J-1".into(),
+            key: "notes".into(),
+            draft: draft.into(),
+            original: "old".into(),
+            editing: true,
+        }
+    }
+
+    #[test]
+    fn folding_gives_the_typed_text_to_the_cell_that_is_being_edited() {
+        let mut cell = editing_cell("old");
+        assert!(fold_typed(&mut cell, "old value typed"));
+        assert_eq!(cell.draft, "old value typed");
+        // The commit rules read `dirty()` off exactly this field.
+        assert!(cell.dirty());
+    }
+
+    #[test]
+    fn folding_leaves_a_cell_that_is_not_being_edited_alone() {
+        let mut cell = ActiveCell {
+            editing: false,
+            ..editing_cell("old")
+        };
+        assert!(!fold_typed(&mut cell, "typed elsewhere"));
+        assert_eq!(cell.draft, "old");
+        assert!(!cell.dirty());
+    }
+
+    #[test]
+    fn folding_the_same_text_is_not_a_change() {
+        let mut cell = ActiveCell {
+            draft: "old".into(),
+            ..editing_cell("old")
+        };
+        assert!(!fold_typed(&mut cell, "old"));
+        assert_eq!(cell.draft, "old");
+        assert!(!cell.dirty(), "an untouched cell must not look edited");
+
+        // Whitespace-only edits are still not a change for the commit rule,
+        // which is why `dirty()` trims: folding must preserve that.
+        let mut spaced = editing_cell("old");
+        assert!(fold_typed(&mut spaced, " old "));
+        assert!(!spaced.dirty());
+    }
 }

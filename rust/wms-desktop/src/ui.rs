@@ -27,6 +27,18 @@ use dioxus::prelude::*;
 // catalogue.
 pub use wms_ui::{EmptyState, Forbidden, Icon, PageHead, Toast, ToastItem};
 
+/// Delay applying a search term until typing goes quiet, and only apply it
+/// when it is still the newest value. The field keeps showing the raw text;
+/// the loader reads the applied signal, so one pause issues one request.
+pub fn debounce_search(value: String, input: Signal<String>, mut applied: Signal<String>) {
+    spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if input() == value {
+            applied.set(value);
+        }
+    });
+}
+
 /// Every destination the client can reach. The order here is the order the
 /// sidebar draws them, grouped below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +87,7 @@ impl Route {
     /// A destination kept in the navigation but with no screen behind it yet.
     /// The label says so instead of opening an empty or borrowed screen.
     pub fn is_soon(self) -> bool {
-        matches!(self, Route::Wps)
+        false
     }
 
     pub fn label(self) -> &'static str {

@@ -395,6 +395,99 @@ pub fn file_response(
         .into_response()
 }
 
+/// The WPS workbook: one row per live revision, in the same column order the
+/// parser reads. A template row shows the shape without inventing real data.
+pub async fn export_wps(
+    pool: &PgPool,
+    project: &crate::materials::ProjectRef,
+    template: bool,
+) -> ApiResult<Vec<u8>> {
+    let columns = wms_core::imports::WPS_COLUMNS;
+    let mut data = vec![headers(
+        &columns
+            .iter()
+            .map(|(_, header)| *header)
+            .collect::<Vec<_>>(),
+    )];
+    if template {
+        let mut example = vec![
+            cell(Some("P-1-WPS-01".into())),
+            cell(Some("A".into())),
+            cell(Some("Root and fill pass".into())),
+            cell(Some("GTAW/FCAW".into())),
+            cell(Some("Structural".into())),
+            cell(Some("SUPPLYBASE".into())),
+            cell(Some("Draft".into())),
+            cell(Some("First issue".into())),
+            cell(Some("ASME IX".into())),
+        ];
+        example.resize(columns.len(), cell(None));
+        if let Some(slot) = example.get_mut(22) {
+            *slot = cell(Some("2026-01-15".into()));
+        }
+        data.push(example);
+        return styled_bytes(
+            "WPS",
+            data,
+            &[
+                (22, wms_file::CellKind::Date),
+                (23, wms_file::CellKind::Date),
+                (24, wms_file::CellKind::Date),
+            ],
+        )
+        .await;
+    }
+    let rows = crate::db::query(
+        "SELECT d.wps_no, r.revision, r.title, r.process, r.discipline, d.subcontractor,
+                r.status, r.notes AS remark, r.standard_code, r.position, r.joint_type,
+                r.base_material, r.p_no, r.group_no, r.thickness_range, r.od_range,
+                r.backing, r.consumable_range, r.preheat, r.interpass_temperature,
+                r.pwht, r.shielding_gas,
+                r.issued_date::text AS issued_date,
+                r.approval_date::text AS approval_date,
+                r.effective_date::text AS effective_date, r.issuer, r.approver
+         FROM wps_revision r
+         JOIN wps_document d ON d.id = r.wps_document_id
+         WHERE r.project_id = $1 AND r.deleted_at IS NULL AND d.deleted_at IS NULL
+         ORDER BY d.wps_no, r.revision, r.id",
+    )
+    .bind(project.id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        data.push(vec![
+            text(&row, "wps_no"),
+            text(&row, "revision"),
+            text(&row, "title"),
+            text(&row, "process"),
+            text(&row, "discipline"),
+            text(&row, "subcontractor"),
+            text(&row, "status"),
+            text(&row, "remark"),
+            text(&row, "standard_code"),
+            text(&row, "position"),
+            text(&row, "joint_type"),
+            text(&row, "base_material"),
+            text(&row, "p_no"),
+            text(&row, "group_no"),
+            text(&row, "thickness_range"),
+            text(&row, "od_range"),
+            text(&row, "backing"),
+            text(&row, "consumable_range"),
+            text(&row, "preheat"),
+            text(&row, "interpass_temperature"),
+            text(&row, "pwht"),
+            text(&row, "shielding_gas"),
+            text(&row, "issued_date"),
+            text(&row, "approval_date"),
+            text(&row, "effective_date"),
+            text(&row, "issuer"),
+            text(&row, "approver"),
+        ]);
+    }
+    bytes("WPS", data).await
+}
+
 #[cfg(test)]
 mod roster_tests {
     use super::*;

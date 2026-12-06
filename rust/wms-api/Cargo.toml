@@ -13,10 +13,16 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+# Shared, cheaply cloned request payloads: a 401 refresh retry must not copy a
+# multi-megabyte import body (reqwest already depends on it).
+bytes = "1"
 tokio.workspace = true
 uuid.workspace = true
 urlencoding = "2"
 chrono.workspace = true
+# Draining the outbox runs independent rows concurrently while one row's edits
+# stay ordered; `buffer_unordered` needs no extra runtime, just the stream.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

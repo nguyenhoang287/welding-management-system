@@ -258,6 +258,18 @@ async fn map_evidence_rows(
     let mut summaries: BTreeMap<(String, String), JointQcSummaryDto> = BTreeMap::new();
     let mut decisions: BTreeMap<i64, String> = BTreeMap::new();
     let mut evidence = Vec::with_capacity(rows.len());
+    // Every distinct joint this page touches, read once: the spool approval
+    // used to pay five round trips per joint here.
+    let targets: Vec<(String, String)> = {
+        let mut seen: BTreeMap<(String, String), ()> = BTreeMap::new();
+        for row in &rows {
+            let drawing: String = row.get("weld_map_drawing_no");
+            let joint: String = row.get("joint_no");
+            seen.entry((drawing, joint)).or_insert(());
+        }
+        seen.into_keys().collect()
+    };
+    let mut joint_inputs = joint_evidence_batch(&mut *executor, project_id, &targets).await?;
     for row in rows {
         let drawing: String = row.get("weld_map_drawing_no");
         let joint: String = row.get("joint_no");
@@ -265,9 +277,8 @@ async fn map_evidence_rows(
         let summary = match summaries.get(&key) {
             Some(existing) => existing.clone(),
             None => {
-                let derived = InspectionLifecycleRules::summarize(Some(
-                    &joint_evidence(&mut *executor, project_id, &drawing, &joint).await?,
-                ));
+                let inputs = joint_inputs.entry(key.clone()).or_default();
+                let derived = InspectionLifecycleRules::summarize(Some(inputs));
                 let dto = summary_dto(&drawing, &joint, derived)?;
                 summaries.insert(key, dto.clone());
                 dto

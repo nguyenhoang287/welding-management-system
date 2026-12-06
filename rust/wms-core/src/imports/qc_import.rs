@@ -230,7 +230,7 @@ pub fn parse(grid: &Grid, defect_grid: Option<&Grid>) -> QcImportParseResult {
         if text.trim().is_empty() {
             continue;
         }
-        let joined = ImportCells::header_key(Some(&text)).1;
+        let joined = ImportCells::header_key(Some(text)).1;
         if !known_headers.contains(&joined) {
             warnings.push(format!("Unknown column '{text}' is ignored."));
         }

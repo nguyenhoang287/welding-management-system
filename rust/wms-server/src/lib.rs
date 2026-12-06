@@ -57,6 +57,7 @@ pub mod welder_detail;
 pub mod weldmap;
 pub mod weldmap_import;
 pub mod workforce;
+pub mod wps;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

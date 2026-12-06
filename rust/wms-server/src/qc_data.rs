@@ -219,6 +219,13 @@ fn cache() -> &'static ProjectCache {
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// The current write generation. Read models that derive from the same facts
+/// (Weld Summary) cache alongside this counter, so one write invalidates every
+/// derived view at the same moment.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
 /// Drop every cached project. Called after any non-GET request.
 pub fn invalidate_all() {
     GENERATION.fetch_add(1, Ordering::SeqCst);

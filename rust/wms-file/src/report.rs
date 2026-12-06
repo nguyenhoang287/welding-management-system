@@ -725,25 +725,54 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
             .write_string_with_format(header_row, column as u16, &heading.heading, &header_format)
             .map_err(xlsx_error)?;
     }
+    // A workbook interns a format when a cell is written, so one shared
+    // instance per (style, number format) is enough. Building a fresh
+    // `Format` for every cell meant 1.25M temporary formats for a 50k x 25
+    // export, each re-hashed into the workbook's format table.
+    let normal_format = rust_xlsxwriter::Format::new();
+    let decimal_format = rust_xlsxwriter::Format::new().set_num_format("0.###############");
+    let date_format = rust_xlsxwriter::Format::new().set_num_format("dd-mm-yyyy");
+    let datetime_format = rust_xlsxwriter::Format::new().set_num_format("dd-mm-yyyy hh:mm");
+    let failure_decimal_format = failure_format.clone().set_num_format("0.###############");
+    let failure_date_format = failure_format.clone().set_num_format("dd-mm-yyyy");
+    let failure_datetime_format = failure_format.clone().set_num_format("dd-mm-yyyy hh:mm");
+    let format_for = |cell: &ReportCell| match (cell.style, &cell.value) {
+        (ReportCellStyle::Failure, ReportValue::Decimal(_)) => &failure_decimal_format,
+        (ReportCellStyle::Failure, ReportValue::Date(_)) => &failure_date_format,
+        (ReportCellStyle::Failure, ReportValue::DateTime(_)) => &failure_datetime_format,
+        (ReportCellStyle::Failure, _) => &failure_format,
+        (_, ReportValue::Decimal(_)) => &decimal_format,
+        (_, ReportValue::Date(_)) => &date_format,
+        (_, ReportValue::DateTime(_)) => &datetime_format,
+        _ => &normal_format,
+    };
+    // Column widths are measured while writing instead of in a second pass
+    // that called `text()` (and allocated) for every cell of the table.
+    let mut widths: Vec<usize> = report
+        .columns
+        .iter()
+        .map(|definition| definition.heading.chars().count())
+        .collect();
     for (row_index, row) in report.rows.iter().enumerate() {
         for (column, cell) in row.iter().enumerate() {
-            let mut format = match cell.style {
-                ReportCellStyle::Failure => failure_format.clone(),
-                ReportCellStyle::Normal | ReportCellStyle::Header | ReportCellStyle::Missing => {
-                    rust_xlsxwriter::Format::new()
-                }
-            };
+            let text_width = cell_text_len(cell);
+            if let Some(width) = widths.get_mut(column)
+                && text_width > *width
+            {
+                *width = text_width;
+            }
             let excel_row = header_row + 1 + row_index as u32;
             let excel_column = column as u16;
             if cell.style == ReportCellStyle::Missing {
                 continue;
             }
+            let format = format_for(cell);
             let result = match &cell.value {
                 ReportValue::Text(text) => {
-                    sheet.write_string_with_format(excel_row, excel_column, text, &format)
+                    sheet.write_string_with_format(excel_row, excel_column, text, format)
                 }
                 ReportValue::Integer(value) => {
-                    sheet.write_number_with_format(excel_row, excel_column, *value as f64, &format)
+                    sheet.write_number_with_format(excel_row, excel_column, *value as f64, format)
                 }
                 ReportValue::Decimal(text) => {
                     let value = text.parse::<f64>().map_err(|_| {
@@ -756,11 +785,9 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
                             "decimal cell value must be finite".to_string(),
                         )));
                     }
-                    format = format.set_num_format("0.###############");
-                    sheet.write_number_with_format(excel_row, excel_column, value, &format)
+                    sheet.write_number_with_format(excel_row, excel_column, value, format)
                 }
                 ReportValue::Date(date) => {
-                    format = format.set_num_format("dd-mm-yyyy");
                     let date = rust_xlsxwriter::ExcelDateTime::from_ymd(
                         date.year() as u16,
                         date.month() as u8,
@@ -769,10 +796,9 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
                     .map_err(|error| {
                         ReportError::Workbook(WorkbookError::Write(error.to_string()))
                     })?;
-                    sheet.write_datetime_with_format(excel_row, excel_column, &date, &format)
+                    sheet.write_datetime_with_format(excel_row, excel_column, &date, format)
                 }
                 ReportValue::DateTime(value) => {
-                    format = format.set_num_format("dd-mm-yyyy hh:mm");
                     let date = rust_xlsxwriter::ExcelDateTime::from_ymd(
                         value.year() as u16,
                         value.month() as u8,
@@ -788,7 +814,7 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
                     .map_err(|error| {
                         ReportError::Workbook(WorkbookError::Write(error.to_string()))
                     })?;
-                    sheet.write_datetime_with_format(excel_row, excel_column, &date, &format)
+                    sheet.write_datetime_with_format(excel_row, excel_column, &date, format)
                 }
             };
             result.map_err(xlsx_error)?;
@@ -797,19 +823,35 @@ fn write_structured_xlsx(report: &ReportData) -> Result<Vec<u8>, ReportError> {
     sheet
         .set_freeze_panes(header_row + 1, 0)
         .map_err(xlsx_error)?;
-    for (column, definition) in report.columns.iter().enumerate() {
-        let widest = report
-            .rows
-            .iter()
-            .map(|row| row[column].text().chars().count())
-            .fold(definition.heading.chars().count(), usize::max);
+    for (column, widest) in widths.iter().enumerate() {
         sheet
-            .set_column_width(column as u16, (widest + 2).clamp(10, 50) as f64)
+            .set_column_width(column as u16, (*widest + 2).clamp(10, 50) as f64)
             .map_err(xlsx_error)?;
     }
     let mut output = Vec::new();
     workbook.save_to_writer(&mut output).map_err(xlsx_error)?;
     Ok(output)
+}
+
+/// Display length of a cell exactly as `ReportCell::text` renders it, without
+/// allocating the string: the XLSX column widths only need the character count.
+fn cell_text_len(cell: &ReportCell) -> usize {
+    if cell.style == ReportCellStyle::Missing {
+        return "—".chars().count();
+    }
+    match &cell.value {
+        ReportValue::Text(text) | ReportValue::Decimal(text) => text.chars().count(),
+        ReportValue::Integer(value) => {
+            let digits = if *value == 0 {
+                1
+            } else {
+                value.unsigned_abs().ilog10() as usize + 1
+            };
+            digits + usize::from(*value < 0)
+        }
+        ReportValue::Date(_) => "dd-mm-yyyy".len(),
+        ReportValue::DateTime(_) => "dd-mm-yyyy hh:mm".len(),
+    }
 }
 
 fn xlsx_error(error: rust_xlsxwriter::XlsxError) -> ReportError {
@@ -917,29 +959,58 @@ fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
 }
 
 fn fit_lines(lines: &[String], width: Pt, shaper: &printpdf::LineShaper, size: Pt) -> Vec<String> {
+    wrap_to_width(lines, width.0, |candidate| {
+        shaper
+            .shape(candidate, size)
+            .map(|line| line.width.0)
+            .unwrap_or(f32::INFINITY)
+    })
+}
+
+/// Greedy word wrap bounded by `width`, measuring candidates with `measure`.
+///
+/// <para>The original implementation re-shaped the growing candidate for every
+/// word, so a line of n words cost O(n²) shaping. Here a fitting line costs one
+/// measurement, and an overflowing one binary-searches the break point: O(log n)
+/// measurements per output line over a monotone width function. Kept generic so
+/// the equality with the sequential original can be tested without a font.</para>
+fn wrap_to_width(lines: &[String], width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
     let mut fitted = Vec::new();
     for line in lines {
-        let mut current = String::new();
-        for word in line.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if !current.is_empty()
-                && shaper
-                    .shape(&candidate, size)
-                    .map(|line| line.width.0)
-                    .unwrap_or(f32::INFINITY)
-                    > width.0
-            {
-                fitted.push(std::mem::take(&mut current));
-                current = word.to_string();
-            } else {
-                current = candidate;
-            }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() {
+            fitted.push(String::new());
+            continue;
         }
-        fitted.push(current);
+        // One measurement answers the common case: the whole line fits.
+        let joined = words.join(" ");
+        if measure(&joined) <= width {
+            fitted.push(joined);
+            continue;
+        }
+        let mut start = 0;
+        while start < words.len() {
+            // The first word is taken even when it alone overflows, exactly
+            // like the sequential version. The predicate is monotone, so the
+            // largest fitting prefix is the same answer it found.
+            let mut low = start + 1;
+            let mut high = words.len();
+            let mut best = low;
+            while low <= high {
+                let middle = low + (high - low) / 2;
+                let candidate = words[start..middle].join(" ");
+                if measure(&candidate) <= width {
+                    best = middle;
+                    low = middle + 1;
+                } else if middle > start + 1 {
+                    high = middle - 1;
+                } else {
+                    break;
+                }
+            }
+            fitted.push(words[start..best].join(" "));
+            start = best;
+        }
     }
     fitted
 }
@@ -2151,6 +2222,64 @@ mod tests {
     fn pdf_margins_match_the_dotnet_writers() {
         assert_eq!(pdf_margin_pt(&qc_report()), 30.0);
         assert_eq!(pdf_margin_pt(&production_report()), 36.0);
+    }
+
+    #[test]
+    fn width_wrapping_matches_the_sequential_original() {
+        // The pre-optimization algorithm, kept verbatim: break as soon as the
+        // growing candidate exceeds the width, but always take the first word.
+        fn reference(lines: &[String], width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+            let mut fitted = Vec::new();
+            for line in lines {
+                let mut current = String::new();
+                for word in line.split_whitespace() {
+                    let candidate = if current.is_empty() {
+                        word.to_string()
+                    } else {
+                        format!("{current} {word}")
+                    };
+                    if !current.is_empty() && measure(&candidate) > width {
+                        fitted.push(std::mem::take(&mut current));
+                        current = word.to_string();
+                    } else {
+                        current = candidate;
+                    }
+                }
+                fitted.push(current);
+            }
+            fitted
+        }
+
+        // Monotone metric, like a real font's advances: every character is
+        // half a point wide, so a longer candidate is never narrower.
+        let measure = |text: &str| text.chars().count() as f32 * 0.5;
+        let corpus = [
+            "",
+            "one",
+            "one two",
+            "Nguyễn Văn An hàn ống thép tại công trường với quy trình đã phê duyệt",
+            "a b c d e f g h i j k l m n o p",
+            "WPS-123 rev 4 / 20-11-2026 / Accepted",
+        ];
+        for text in corpus {
+            for width in [0.0, 0.5, 1.0, 2.5, 5.0, 8.0, 12.0, 40.0] {
+                assert_eq!(
+                    wrap_to_width(&[text.to_string()], width, measure),
+                    reference(&[text.to_string()], width, measure),
+                    "text={text:?} width={width}"
+                );
+            }
+        }
+        // Several input lines keep their order and their empty lines.
+        let lines = vec![
+            "first line that wraps".to_string(),
+            String::new(),
+            "last".to_string(),
+        ];
+        assert_eq!(
+            wrap_to_width(&lines, 4.0, measure),
+            reference(&lines, 4.0, measure)
+        );
     }
 
     #[test]

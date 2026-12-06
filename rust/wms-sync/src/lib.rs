@@ -65,7 +65,14 @@ pub struct CachedResponse {
 #[async_trait]
 pub trait SyncStore: Send + Sync {
     async fn enqueue(&self, entry: OutboxEntry) -> Result<(), StorageFailure>;
+    /// Queues many entries in ONE transaction. All-or-nothing: when the queue
+    /// would pass its limit nothing is inserted, so a rejected paste never
+    /// leaves half of its rows behind.
+    async fn enqueue_batch(&self, entries: Vec<OutboxEntry>) -> Result<(), StorageFailure>;
     async fn pending(&self) -> Result<Vec<OutboxEntry>, StorageFailure>;
+    /// The queued entries whose `resource_key` is in `keys`, without reading
+    /// (and deserializing) the whole queue.
+    async fn pending_by_keys(&self, keys: &[String]) -> Result<Vec<OutboxEntry>, StorageFailure>;
     async fn mark_sending(&self, id: &str) -> Result<(), StorageFailure>;
     async fn mark_sent(&self, id: &str) -> Result<(), StorageFailure>;
     /// Parks an entry with the reason it failed.

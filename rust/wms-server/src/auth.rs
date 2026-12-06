@@ -390,55 +390,53 @@ impl<'a> Sessions<'a> {
         if access_token.trim().is_empty() {
             return Ok(None);
         }
-        let session = crate::db::query(
-            "SELECT id, org_id, user_id, access_expires_at, refresh_expires_at,
-                    revoked_at, revoked_reason, device_label
-             FROM auth_session WHERE access_token_hash = $1",
+        // One round trip resolves the session and its owner. The join keeps the
+        // org fence (`u.org_id = s.org_id`): a session whose user moved org is
+        // treated as unknown, exactly like the two-query version did.
+        let resolved = crate::db::query(
+            "SELECT s.id, s.org_id, s.user_id, s.access_expires_at, s.refresh_expires_at,
+                    s.revoked_at, s.revoked_reason, s.device_label,
+                    u.username, u.display_name, u.role, u.is_active
+             FROM auth_session s
+             JOIN app_user u ON u.id = s.user_id AND u.org_id = s.org_id
+             WHERE s.access_token_hash = $1",
         )
         .bind(security::hash_token(access_token))
         .fetch_optional(self.pool)
-        .await?
-        .map(session_row);
+        .await?;
 
-        let Some(session) = session else {
+        let Some(row) = resolved else {
             return Ok(None);
         };
-        let now = Utc::now();
-        if session.revoked_at.is_some() || is_expired(session.access_expires_at, now) {
-            return Ok(None);
-        }
-
-        let user = crate::db::query(
-            "SELECT org_id, username, display_name, role, is_active FROM app_user WHERE id = $1",
-        )
-        .bind(session.user_id)
-        .fetch_optional(self.pool)
-        .await?
-        .map(|row| {
+        let (username, display_name, role, is_active) = {
             use crate::db::Row;
             (
-                row.get::<i64, _>("org_id"),
                 row.get::<String, _>("username"),
                 row.get::<String, _>("display_name"),
                 row.get::<String, _>("role"),
                 row.get::<bool, _>("is_active"),
             )
-        });
-
-        let Some((org_id, username, display_name, role, is_active)) = user else {
-            return Ok(None);
         };
-        if !is_active || org_id != session.org_id {
+        let session = session_row(row);
+        let now = Utc::now();
+        if !is_active || session.revoked_at.is_some() || is_expired(session.access_expires_at, now)
+        {
             return Ok(None);
         }
+        let org_id = session.org_id;
 
-        // Touching `last_used_at` is a write on a read path, so it is best-effort and
-        // never awaited into the answer: a failure here must not refuse a request that
-        // is otherwise authenticated.
-        let _ = crate::db::query("UPDATE auth_session SET last_used_at = now() WHERE id = $1")
-            .bind(session.id)
-            .execute(self.pool)
-            .await;
+        // Touching `last_used_at` is a write on a read path, so it is best-effort
+        // (a failure must not refuse an otherwise authenticated request) and
+        // throttled in SQL: the row is only rewritten when the stamp is old, so a
+        // burst of GETs no longer produces WAL and row-lock churn per request.
+        let _ = crate::db::query(
+            "UPDATE auth_session SET last_used_at = now()
+             WHERE id = $1
+               AND (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')",
+        )
+        .bind(session.id)
+        .execute(self.pool)
+        .await;
 
         let project_codes = self.project_codes(session.user_id, org_id).await?;
 

@@ -483,3 +483,331 @@ pub async fn import_drawings(
     tx.commit().await?;
     Ok(import_report(created, updated, result.warnings))
 }
+/// Whole-file WPS import: one row is one revision of one WPS head.
+///
+/// <para>The head is created on demand by its WPS number. That number is
+/// unique across the company (legacy numbers embed the project code), so a
+/// number already owned by ANOTHER project refuses the row instead of hanging
+/// this project's revision on a stranger's head.</para>
+///
+/// <para>The UPDATE is built from the columns the file actually carried, so a
+/// workbook that edits the process does not blank the heat treatment text. A
+/// row is written one at a time inside the single file transaction because the
+/// head must exist (and its id be known) before its revision can be written;
+/// the all-or-nothing rule is what matters, and it holds.</para>
+pub async fn import_wps(
+    pool: &PgPool,
+    project_id: i64,
+    result: ParseResult<wms_core::imports::WpsImportRow>,
+    user: &crate::auth::CurrentUser,
+) -> ApiResult<Value> {
+    import_failed(&result)?;
+    let present = |name: &str| result.present_fields.iter().any(|field| field == name);
+    let mut row_errors = std::collections::BTreeMap::new();
+    let mut tx = pool.begin().await?;
+    let mut created = 0i32;
+    let mut updated = 0i32;
+
+    for row in &result.rows {
+        // 1. The head, by its company-wide WPS number.
+        let existing_head = crate::db::query(
+            "SELECT id, project_id FROM wps_document
+             WHERE wps_no = $1::citext AND deleted_at IS NULL",
+        )
+        .bind(&row.wps_no)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let document_id: i64 = match existing_head {
+            Some(head) => {
+                let head_project: i64 = head.get("project_id");
+                if head_project != project_id {
+                    row_errors.insert(
+                        row.source_row.to_string(),
+                        format!("WPS {} belongs to another project.", row.wps_no),
+                    );
+                    continue;
+                }
+                let id: i64 = head.get("id");
+                if present("subcontractor") {
+                    crate::db::query(
+                        "UPDATE wps_document
+                         SET subcontractor = $2, updated_at = now(), updated_by = $3,
+                             version = version + 1
+                         WHERE id = $1",
+                    )
+                    .bind(id)
+                    .bind(row.subcontractor.as_deref())
+                    .bind(user.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                id
+            }
+            None => {
+                let head = crate::db::query(
+                    "INSERT INTO wps_document (project_id, wps_no, subcontractor, created_by, updated_by)
+                     VALUES ($1, $2, $3, $4, $4) RETURNING id",
+                )
+                .bind(project_id)
+                .bind(&row.wps_no)
+                .bind(row.subcontractor.as_deref())
+                .bind(user.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                head.get("id")
+            }
+        };
+
+        // 2. The revision on that head.
+        let existing_revision = crate::db::query(
+            "SELECT id, status FROM wps_revision
+             WHERE wps_document_id = $1 AND revision = $2::citext AND deleted_at IS NULL",
+        )
+        .bind(document_id)
+        .bind(&row.revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(existing) = existing_revision {
+            let status: String = existing.get("status");
+            let revision_id: i64 = existing.get("id");
+            if status == wms_core::wps::WPS_STATUS_APPROVED {
+                row_errors.insert(
+                    row.source_row.to_string(),
+                    format!(
+                        "Revision {} is Approved; obsolete it or add a new revision instead.",
+                        row.revision
+                    ),
+                );
+                continue;
+            }
+
+            let mut assignments: Vec<String> = Vec::new();
+            let mut binds: Vec<Option<String>> = Vec::new();
+            let mut push = |column: &str, value: Option<String>, cast: &str| {
+                binds.push(value);
+                assignments.push(format!("{column} = ${}::{cast}", binds.len() + 2));
+            };
+            if present("title") {
+                match &row.title {
+                    Some(title) => push("title", Some(title.clone()), "text"),
+                    None => {
+                        row_errors.insert(
+                            row.source_row.to_string(),
+                            "Title cannot be cleared on an existing revision.".into(),
+                        );
+                        continue;
+                    }
+                }
+            }
+            if present("discipline") {
+                push("discipline", row.discipline.clone(), "citext");
+            }
+            if present("standardCode") {
+                push("standard_code", row.standard_code.clone(), "text");
+            }
+            if present("process") {
+                push("process", row.process.clone(), "citext");
+            }
+            if present("position") {
+                push("position", row.position.clone(), "text");
+            }
+            if present("jointType") {
+                push("joint_type", row.joint_type.clone(), "text");
+            }
+            if present("baseMaterial") {
+                push("base_material", row.base_material.clone(), "text");
+            }
+            if present("pNo") {
+                push("p_no", row.p_no.clone(), "text");
+            }
+            if present("groupNo") {
+                push("group_no", row.group_no.clone(), "text");
+            }
+            if present("thicknessRange") {
+                push("thickness_range", row.thickness_range.clone(), "text");
+            }
+            if present("odRange") {
+                push("od_range", row.od_range.clone(), "text");
+            }
+            if present("backing") {
+                push("backing", row.backing.clone(), "text");
+            }
+            if present("consumableRange") {
+                push("consumable_range", row.consumable_range.clone(), "text");
+            }
+            if present("preheat") {
+                push("preheat", row.preheat.clone(), "text");
+            }
+            if present("interpassTemperature") {
+                push(
+                    "interpass_temperature",
+                    row.interpass_temperature.clone(),
+                    "text",
+                );
+            }
+            if present("pwht") {
+                push("pwht", row.pwht.clone(), "text");
+            }
+            if present("shieldingGas") {
+                push("shielding_gas", row.shielding_gas.clone(), "text");
+            }
+            if present("issuedDate") {
+                push(
+                    "issued_date",
+                    row.issued_date.map(|date| date.to_string()),
+                    "date",
+                );
+            }
+            if present("approvalDate") {
+                push(
+                    "approval_date",
+                    row.approval_date.map(|date| date.to_string()),
+                    "date",
+                );
+            }
+            if present("effectiveDate") {
+                push(
+                    "effective_date",
+                    row.effective_date.map(|date| date.to_string()),
+                    "date",
+                );
+            }
+            if present("issuer") {
+                push("issuer", row.issuer.clone(), "text");
+            }
+            if present("approver") {
+                push("approver", row.approver.clone(), "text");
+            }
+            if present("remark") {
+                push("notes", row.remark.clone(), "text");
+            }
+            // An empty Status cell means "no change"; status is NOT NULL.
+            if present("status") && row.status.is_some() {
+                push("status", row.status.clone(), "text");
+            }
+
+            let doc = if assignments.is_empty() {
+                crate::db::query(
+                    "SELECT to_jsonb(t)::text AS doc FROM wps_revision t WHERE t.id = $1",
+                )
+                .bind(revision_id)
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                let sql = format!(
+                    "UPDATE wps_revision SET {}, updated_at = now(), updated_by = $2,
+                         version = version + 1
+                     WHERE id = $1
+                     RETURNING to_jsonb(wps_revision)::text AS doc",
+                    assignments.join(", ")
+                );
+                let mut query = crate::db::query(&sql).bind(revision_id).bind(user.id);
+                for value in binds {
+                    query = query.bind(value);
+                }
+                query.fetch_one(&mut *tx).await?
+            };
+            let text: String = doc.get("doc");
+            let after: Value = serde_json::from_str(&text).map_err(|_| {
+                ApiError::new_internal("The written WPS revision could not be read for audit.")
+            })?;
+            let id = after
+                .get("id")
+                .and_then(Value::as_i64)
+                .unwrap_or(revision_id);
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "wps_revision",
+                &id.to_string(),
+                "update",
+                &after,
+                user.id,
+            )
+            .await?;
+            updated += 1;
+        } else {
+            let title = row.title.clone().filter(|title| !title.trim().is_empty());
+            let Some(title) = title else {
+                row_errors.insert(
+                    row.source_row.to_string(),
+                    "A title is required to create a new revision.".into(),
+                );
+                continue;
+            };
+            let doc = crate::db::query(
+                "INSERT INTO wps_revision
+                    (project_id, wps_document_id, revision, title, discipline, standard_code,
+                     process, position, joint_type, base_material, p_no, group_no,
+                     thickness_range, od_range, backing, consumable_range, preheat,
+                     interpass_temperature, pwht, shielding_gas, issued_date, approval_date,
+                     effective_date, issuer, approver, notes, status, created_by, updated_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                         $15, $16, $17, $18, $19, $20, $21::date, $22::date, $23::date,
+                         $24, $25, $26, $27, $28, $28)
+                 RETURNING to_jsonb(wps_revision)::text AS doc",
+            )
+            .bind(project_id)
+            .bind(document_id)
+            .bind(&row.revision)
+            .bind(&title)
+            .bind(row.discipline.as_deref())
+            .bind(row.standard_code.as_deref())
+            .bind(row.process.as_deref())
+            .bind(row.position.as_deref())
+            .bind(row.joint_type.as_deref())
+            .bind(row.base_material.as_deref())
+            .bind(row.p_no.as_deref())
+            .bind(row.group_no.as_deref())
+            .bind(row.thickness_range.as_deref())
+            .bind(row.od_range.as_deref())
+            .bind(row.backing.as_deref())
+            .bind(row.consumable_range.as_deref())
+            .bind(row.preheat.as_deref())
+            .bind(row.interpass_temperature.as_deref())
+            .bind(row.pwht.as_deref())
+            .bind(row.shielding_gas.as_deref())
+            .bind(row.issued_date.map(|date| date.to_string()))
+            .bind(row.approval_date.map(|date| date.to_string()))
+            .bind(row.effective_date.map(|date| date.to_string()))
+            .bind(row.issuer.as_deref())
+            .bind(row.approver.as_deref())
+            .bind(row.remark.as_deref())
+            .bind(
+                row.status
+                    .as_deref()
+                    .unwrap_or(wms_core::wps::WPS_STATUS_DRAFT),
+            )
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            let text: String = doc.get("doc");
+            let after: Value = serde_json::from_str(&text).map_err(|_| {
+                ApiError::new_internal("The written WPS revision could not be read for audit.")
+            })?;
+            let id = after.get("id").and_then(Value::as_i64).unwrap_or_default();
+            audit_import(
+                &mut tx,
+                user.org_id,
+                "wps_revision",
+                &id.to_string(),
+                "create",
+                &after,
+                user.id,
+            )
+            .await?;
+            created += 1;
+        }
+    }
+
+    if !row_errors.is_empty() {
+        tx.rollback().await.ok();
+        return Err(ApiError::import_failed(
+            "The file was refused; fix the named rows and import again.",
+            row_errors,
+        ));
+    }
+    tx.commit().await?;
+    Ok(import_report(created, updated, result.warnings))
+}

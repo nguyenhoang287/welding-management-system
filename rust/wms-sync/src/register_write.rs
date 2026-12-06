@@ -24,6 +24,9 @@ pub enum RegisterTarget {
     Drawing,
     Welder,
     Certificate,
+    Wps,
+    WpsRevision,
+    WpsFile,
 }
 
 impl RegisterTarget {
@@ -45,6 +48,14 @@ impl RegisterTarget {
             RegisterTarget::Certificate => {
                 parent_id.map(|welder| format!("/api/v1/welders/{welder}/certificates"))
             }
+            RegisterTarget::Wps => project_code
+                .map(|code| format!("/api/v1/projects/{}/wps", urlencoding::encode(code))),
+            RegisterTarget::WpsRevision => {
+                parent_id.map(|document| format!("/api/v1/wps/{document}/revisions"))
+            }
+            // A file is only ever deleted by id; it is never created here
+            // (upload is multipart and stays outside the outbox).
+            RegisterTarget::WpsFile => None,
         }
     }
 
@@ -57,6 +68,9 @@ impl RegisterTarget {
             RegisterTarget::Drawing => format!("/api/v1/drawings/{id}"),
             RegisterTarget::Welder => format!("/api/v1/welders/{id}"),
             RegisterTarget::Certificate => format!("/api/v1/certificates/{id}"),
+            RegisterTarget::Wps => format!("/api/v1/wps/{id}"),
+            RegisterTarget::WpsRevision => format!("/api/v1/wps/revisions/{id}"),
+            RegisterTarget::WpsFile => format!("/api/v1/wps/files/{id}"),
         }
     }
 
@@ -68,6 +82,9 @@ impl RegisterTarget {
             RegisterTarget::Drawing => "drawing",
             RegisterTarget::Welder => "welder",
             RegisterTarget::Certificate => "certificate",
+            RegisterTarget::Wps => "wps",
+            RegisterTarget::WpsRevision => "wps revision",
+            RegisterTarget::WpsFile => "wps file",
         }
     }
 }
@@ -108,6 +125,8 @@ impl PendingRegisterWrite {
         let path = target.create_path(project_code, parent_id).ok_or_else(|| {
             <serde_json::Error as serde::ser::Error>::custom(match target {
                 RegisterTarget::Certificate => "a certificate needs the welder it belongs to",
+                RegisterTarget::WpsRevision => "a WPS revision needs the WPS it belongs to",
+                RegisterTarget::WpsFile => "a WPS file is deleted by id, not created here",
                 _ => "this register needs a project and none was selected",
             })
         })?;
@@ -150,6 +169,26 @@ impl PendingRegisterWrite {
             target.row_path(id),
             project_code,
             serde_json::to_vec(&wms_contract::registers::DeleteRegisterRowRequest { version })?,
+        )
+    }
+
+    /// A verb action on an existing row (`:approve`, `:obsolete`). The
+    /// action is a suffix of the row segment, the spelling the server's router
+    /// uses for every verb action.
+    pub fn action<B: Serialize>(
+        target: RegisterTarget,
+        project_code: Option<&str>,
+        id: i64,
+        action: &str,
+        request: &B,
+    ) -> Result<Self, serde_json::Error> {
+        let path = format!("{}:{}", target.row_path(id), action);
+        Self::build(
+            target,
+            "POST",
+            path,
+            project_code,
+            serde_json::to_vec(request)?,
         )
     }
 

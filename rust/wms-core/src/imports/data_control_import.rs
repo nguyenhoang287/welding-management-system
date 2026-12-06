@@ -113,16 +113,39 @@ fn report_field(key: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn header_index(grid: &super::Grid) -> Option<(usize, BTreeMap<String, usize>)> {
+    // The catalogue never changes at runtime: normalise its lookup keys once
+    // per import instead of once per (row x column x cell).
+    let catalogue: Vec<(&str, String, String)> = DATA_CONTROL_COLUMNS
+        .iter()
+        .map(|column| {
+            (
+                column.key,
+                ImportCells::header_key(Some(column.header)).1,
+                ImportCells::header_key(Some(column.key)).1,
+            )
+        })
+        .collect();
     for (row_index, row) in grid.rows.iter().take(20).enumerate() {
+        // Normalise each cell once per row; matching a catalogue column then
+        // costs a map lookup. The old loop re-normalised every cell for every
+        // catalogue column (20 rows x 104 columns x cells).
+        let mut found_by_key: BTreeMap<String, usize> = BTreeMap::new();
+        for (cell_index, cell) in row.cells.iter().enumerate() {
+            let found = ImportCells::header_key(cell.as_deref()).1;
+            if !found.is_empty() {
+                found_by_key.entry(found).or_insert(cell_index);
+            }
+        }
         let mut index = BTreeMap::new();
-        for column in DATA_CONTROL_COLUMNS.iter() {
-            let expected = ImportCells::header_key(Some(column.header)).1;
-            let key_expected = ImportCells::header_key(Some(column.key)).1;
-            if let Some((column_index, _)) = row.cells.iter().enumerate().find(|(_, cell)| {
-                let found = ImportCells::header_key(cell.as_deref()).1;
-                !found.is_empty() && (found == expected || found == key_expected)
-            }) {
-                index.insert(column.key.to_string(), column_index);
+        for (key, expected, key_expected) in &catalogue {
+            // The first cell that matches EITHER spelling, like the original
+            // linear scan.
+            let hit = [found_by_key.get(expected), found_by_key.get(key_expected)]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(column_index) = hit {
+                index.insert((*key).to_string(), *column_index);
             }
         }
         if index.contains_key("drawingNo") && index.contains_key("jointNo") {

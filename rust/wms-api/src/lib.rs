@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
@@ -10,6 +11,11 @@ use wms_contract::{
     ApiError, ErrorEnvelope, MeResponse, MutationResult, PagedResult, ProjectDashboardDto,
     RecordStageRequest, SessionTokens, SignInRequest,
 };
+
+/// How many independent rows the queue sends at once. Edits OF one row stay in
+/// order; this only governs how many different rows are in flight, so a wide
+/// paste drains in a fraction of the round trips without reordering anything.
+pub const DRAIN_CONCURRENCY: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiFailure {
@@ -115,8 +121,13 @@ pub enum WriteOutcome<T> {
 #[derive(Clone)]
 enum RequestBody {
     Empty,
-    Json(Vec<u8>),
-    Multipart { body: Vec<u8>, boundary: String },
+    /// `Bytes` clones in O(1): the refresh retry resends the same payload
+    /// without copying a multi-megabyte import body.
+    Json(bytes::Bytes),
+    Multipart {
+        body: bytes::Bytes,
+        boundary: String,
+    },
 }
 
 #[derive(Clone)]
@@ -502,6 +513,28 @@ impl WmsApi {
             encode(project_code)
         ))
         .await
+    }
+
+    /// The WPS register: one row per WPS head with its displayed revision.
+    pub async fn wps(
+        &self,
+        project_code: &str,
+        page: i32,
+        page_size: i32,
+    ) -> Result<PagedResult<wms_contract::wps::WpsListRow>, ApiFailure> {
+        self.get(&format!(
+            "/api/v1/projects/{}/wps?page={page}&pageSize={page_size}",
+            encode(project_code)
+        ))
+        .await
+    }
+
+    /// One WPS head with every live revision and its files.
+    pub async fn wps_document(
+        &self,
+        id: i64,
+    ) -> Result<wms_contract::wps::WpsDocumentDto, ApiFailure> {
+        self.get(&format!("/api/v1/wps/{id}")).await
     }
 
     pub async fn welders(
@@ -899,6 +932,11 @@ impl WmsApi {
     /// resource key: those edits were typed on a state that never reached the
     /// server, so sending them would apply a chain of changes to a row other than
     /// the one the user saw.</para>
+    ///
+    /// <para>Different rows are independent, so they drain concurrently (up to
+    /// [`DRAIN_CONCURRENCY`]); the edits OF one row stay strictly ordered. A
+    /// 200-row paste therefore costs a fifth of the round trips without ever
+    /// reordering two writes to the same row.</para>
     pub async fn drain_outbox(&self, store: &dyn wms_sync::SyncStore) -> Result<usize, ApiFailure> {
         // The production screen, QC form and Waiting screen can all decide to
         // drain at once. Sending the same entry twice is safe only because of the
@@ -945,19 +983,63 @@ impl WmsApi {
             .map(|entry| entry.resource_key.clone())
             .collect();
 
-        let mut sent = 0;
-        let mut stopped: std::collections::BTreeSet<String> = blocked;
-        let mut transport_stopped = false;
+        // One chain per resource key, in queue order. A chain is sent strictly in
+        // sequence; chains are independent of each other.
+        let mut chains: Vec<Vec<wms_sync::OutboxEntry>> = Vec::new();
+        let mut chain_of: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut stopped = blocked;
+        let now = chrono::Utc::now();
         for entry in pending {
-            if stopped.contains(&entry.resource_key) || transport_stopped {
+            if stopped.contains(&entry.resource_key) {
                 continue;
             }
-            if entry
-                .next_retry_at
-                .is_some_and(|at| at > chrono::Utc::now())
-            {
+            if entry.next_retry_at.is_some_and(|at| at > now) {
                 stopped.insert(entry.resource_key.clone());
                 continue;
+            }
+            match chain_of.get(&entry.resource_key) {
+                Some(&index) => chains[index].push(entry),
+                None => {
+                    chain_of.insert(entry.resource_key.clone(), chains.len());
+                    chains.push(vec![entry]);
+                }
+            }
+        }
+
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let concurrency = DRAIN_CONCURRENCY.max(1).min(chains.len().max(1));
+        futures_util::stream::iter(chains.into_iter().map(|chain| {
+            let sent = std::sync::Arc::clone(&sent);
+            let transport_stopped = std::sync::Arc::clone(&transport_stopped);
+            async move {
+                self.drain_chain(store, chain, &sent, &transport_stopped)
+                    .await
+            }
+        }))
+        .buffer_unordered(concurrency)
+        .try_collect::<Vec<()>>()
+        .await?;
+        Ok(sent.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Sends ONE row's queued edits, in order, stopping at the first refusal that
+    /// holds the row back. Runs concurrently with the other rows' chains.
+    async fn drain_chain(
+        &self,
+        store: &dyn wms_sync::SyncStore,
+        chain: Vec<wms_sync::OutboxEntry>,
+        sent: &std::sync::atomic::AtomicUsize,
+        transport_stopped: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), ApiFailure> {
+        use std::sync::atomic::Ordering;
+        for entry in chain {
+            // A transport drop stops the pass: the remaining rows wait for the
+            // next connectivity tick instead of each spending 30 seconds timing
+            // out. Requests already in flight are allowed to finish.
+            if transport_stopped.load(Ordering::SeqCst) {
+                break;
             }
             store
                 .mark_sending(&entry.id)
@@ -990,7 +1072,7 @@ impl WmsApi {
                         .mark_sent(&entry.id)
                         .await
                         .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                    sent += 1;
+                    sent.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(failure) => {
                     let status = failure.status();
@@ -1005,7 +1087,7 @@ impl WmsApi {
                             .mark_sent(&entry.id)
                             .await
                             .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                        sent += 1;
+                        sent.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
                     // Key reuse is a 409 but NOT a version conflict: re-reading
@@ -1016,8 +1098,7 @@ impl WmsApi {
                             .mark_failed(&entry.id, &failure.to_string(), None)
                             .await
                             .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                        stopped.insert(entry.resource_key.clone());
-                        continue;
+                        break;
                     }
                     if status.is_some_and(wms_sync::rules::is_conflict) {
                         let conflict_json = failure
@@ -1028,8 +1109,7 @@ impl WmsApi {
                             .mark_conflict(&entry.id, &failure.to_string(), conflict_json)
                             .await
                             .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                        stopped.insert(entry.resource_key.clone());
-                        continue;
+                        break;
                     }
                     if (status.is_none() || status.is_some_and(wms_sync::rules::is_retryable))
                         && !wms_sync::rules::exhausted(entry.attempts)
@@ -1042,19 +1122,14 @@ impl WmsApi {
                             .mark_failed(&entry.id, &failure.to_string(), Some(retry))
                             .await
                             .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                        // A transport drop stops the whole pass, like the .NET
-                        // client. Other rows wait for the next connectivity tick
-                        // instead of each spending 30 seconds timing out.
-                        transport_stopped = status.is_none();
-                        // A transient HTTP refusal holds back this row. Unlike a
-                        // transport drop, the server answered and another row may
-                        // still be accepted during the same pass.
+                        if status.is_none() {
+                            transport_stopped.store(true, Ordering::SeqCst);
+                        }
                         // A blip is not a reason to stop the whole queue: the next
-                        // entry is a different row and may well succeed. It DOES stop
-                        // later edits of this row, though: those were typed against
-                        // a state the failed request never established on the server.
-                        stopped.insert(entry.resource_key.clone());
-                        continue;
+                        // row may well succeed. It DOES stop later edits of THIS
+                        // row, though: those were typed against a state the failed
+                        // request never established on the server.
+                        break;
                     }
                     // Everything else is a refusal that will not heal: bad data,
                     // lost permission, or attempts exhausted.
@@ -1062,11 +1137,11 @@ impl WmsApi {
                         .mark_failed(&entry.id, &failure.to_string(), None)
                         .await
                         .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
-                    stopped.insert(entry.resource_key.clone());
+                    break;
                 }
             }
         }
-        Ok(sent)
+        Ok(())
     }
 
     /// Reads JSON through the server and keeps the last good response for this
@@ -1317,24 +1392,43 @@ impl WmsApi {
         file_name: &str,
         bytes: Vec<u8>,
     ) -> Result<wms_contract::registers::ImportReport, ApiFailure> {
+        self.upload_file(store, path, file_name, bytes).await
+    }
+
+    /// Uploads one file to a multipart endpoint and decodes its answer.
+    ///
+    /// <para>Like `import_file`, deliberately NOT part of the outbox: file bytes
+    /// cannot be queued in a way that survives a restart cheaply, so an offline
+    /// attach is an honest failure rather than a half-queued file. A successful
+    /// upload still drops the cached reads it made stale.</para>
+    pub async fn upload_file<T: DeserializeOwned>(
+        &self,
+        store: &dyn wms_sync::SyncStore,
+        path: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T, ApiFailure> {
         let key = Uuid::new_v4().to_string();
         let boundary = Uuid::new_v4().simple().to_string();
         let body = multipart_body(file_name, &bytes, &boundary);
-        let payload = RequestBody::Multipart { body, boundary };
+        let payload = RequestBody::Multipart {
+            body: body.into(),
+            boundary,
+        };
         let (status, bytes) = self
             .send_bytes(Method::POST, path, payload, Some(key), true)
             .await?;
-        // A 2xx means the server committed the import. Its answer is still decoded,
-        // but a malformed response must not leave the pre-import register cached.
+        // A 2xx means the server committed the upload. Its answer is still decoded,
+        // but a malformed response must not leave the pre-upload register cached.
         if status.is_success() {
             let project = project_from_path(path);
             for prefix in wms_sync::cache_keys::invalidate_for("POST", path, project.as_deref()) {
                 let _ = store.cache_drop_prefix(&prefix).await;
             }
         }
-        let report = decode_json(status, &bytes)?;
+        let body = decode_json(status, &bytes)?;
 
-        serde_json::from_value(report).map_err(ApiFailure::Serialization)
+        serde_json::from_value(body).map_err(ApiFailure::Serialization)
     }
 
     /// Imports the weld-map workbook. Its result is a batch summary rather than
@@ -1353,7 +1447,10 @@ impl WmsApi {
         let key = Uuid::new_v4().to_string();
         let boundary = Uuid::new_v4().simple().to_string();
         let body = multipart_body(file_name, &bytes, &boundary);
-        let payload = RequestBody::Multipart { body, boundary };
+        let payload = RequestBody::Multipart {
+            body: body.into(),
+            boundary,
+        };
         let (status, bytes) = self
             .send_bytes(Method::POST, &path, payload, Some(key), true)
             .await?;
@@ -1540,7 +1637,7 @@ impl WmsApi {
         body: Option<Vec<u8>>,
         key: Option<String>,
     ) -> Result<T, ApiFailure> {
-        let payload = body.map_or(RequestBody::Empty, RequestBody::Json);
+        let payload = body.map_or(RequestBody::Empty, |bytes| RequestBody::Json(bytes.into()));
         let (status, bytes) = self
             .send_request(Method::POST, path, key, false, &payload)
             .await?;
@@ -1556,7 +1653,7 @@ impl WmsApi {
         key: Option<String>,
     ) -> Result<Value, ApiFailure> {
         let authenticated = !path.starts_with("/api/v1/auth/");
-        let payload = body.map_or(RequestBody::Empty, RequestBody::Json);
+        let payload = body.map_or(RequestBody::Empty, |bytes| RequestBody::Json(bytes.into()));
         let (status, bytes) = self
             .send_bytes(method, path, payload, key, authenticated)
             .await?;
@@ -2127,12 +2224,128 @@ mod tests {
         let same_row = entries.iter().find(|entry| entry.id == "same-row").unwrap();
         assert_eq!(same_row.status, wms_sync::OutboxStatus::Pending, "same-row");
         assert_eq!(same_row.attempts, 0, "the dependent edit must not be sent");
+        // The other row was already in flight when the outage was noticed; it is
+        // parked for retry rather than lost, and no new row was started after the
+        // drop. One outage therefore costs at most the rows already in flight.
         let other_row = entries
             .iter()
             .find(|entry| entry.id == "other-row")
             .unwrap();
-        assert_eq!(other_row.status, wms_sync::OutboxStatus::Pending);
-        assert_eq!(other_row.attempts, 0, "an outage stops the whole pass");
+        assert_eq!(other_row.status, wms_sync::OutboxStatus::Failed);
+        assert!(
+            other_row.next_retry_at.is_some(),
+            "an in-flight row is parked behind a retry time, not dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_rows_drain_concurrently_but_one_row_stays_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        // A server that handles each connection on its own thread and records
+        // the peak number of requests in flight.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (server_in_flight, server_peak, server_seen) =
+            (in_flight.clone(), peak.clone(), seen.clone());
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let reader = socket.try_clone().unwrap();
+                let in_flight = server_in_flight.clone();
+                let peak = server_peak.clone();
+                let seen = server_seen.clone();
+                handlers.push(thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 2048];
+                    while let Ok(count) = (&reader).read(&mut buffer) {
+                        if count == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&buffer[..count]);
+                        if let Some(header_end) =
+                            request.windows(4).position(|part| part == b"\r\n\r\n")
+                        {
+                            let header = String::from_utf8_lossy(&request[..header_end]);
+                            let content_length = header
+                                .lines()
+                                .find_map(|line| {
+                                    line.split_once(':')
+                                        .filter(|(name, _)| {
+                                            name.eq_ignore_ascii_case("content-length")
+                                        })
+                                        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                                })
+                                .unwrap_or(0);
+                            if request.len() >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(40));
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&request).into_owned());
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                }));
+            }
+            for handler in handlers {
+                handler.join().unwrap();
+            }
+        });
+        let api = WmsApi::new(&format!("http://{address}")).unwrap();
+        let store = wms_storage::SqliteStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now();
+        let queued = |id: &str, resource: &str| wms_sync::OutboxEntry {
+            id: id.into(),
+            origin: Some(api.origin()),
+            resource_key: resource.into(),
+            method: "POST".into(),
+            path: "/api/v1/projects/SAMPLE/joint-production:record".into(),
+            project_code: Some("SAMPLE".into()),
+            headers: Default::default(),
+            body: format!("{{\"id\":\"{id}\"}}").into_bytes(),
+            status: wms_sync::OutboxStatus::Pending,
+            attempts: 0,
+            next_retry_at: None,
+            last_error: None,
+            conflict_json: None,
+            created_at: now,
+        };
+        // Row A has two edits that must stay in order; row B is independent.
+        store.enqueue(queued("a1", "joint:A")).await.unwrap();
+        store.enqueue(queued("b1", "joint:B")).await.unwrap();
+        store.enqueue(queued("a2", "joint:A")).await.unwrap();
+
+        assert_eq!(api.drain_outbox(&store).await.unwrap(), 3);
+        assert!(store.pending().await.unwrap().is_empty());
+        let order: Vec<String> = seen.lock().unwrap().clone();
+        let position = |id: &str| {
+            order
+                .iter()
+                .position(|request| request.contains(&format!("\"id\":\"{id}\"")))
+                .unwrap_or_else(|| panic!("{id} was never sent"))
+        };
+        assert!(
+            position("a1") < position("a2"),
+            "the edits of one row keep their order"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "two independent rows travel at the same time"
+        );
+        server.join().unwrap();
     }
 
     #[tokio::test]

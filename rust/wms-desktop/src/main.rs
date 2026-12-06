@@ -57,6 +57,7 @@ mod ui;
 mod visual_report;
 mod weld_map_filter;
 mod weld_summary;
+mod wps;
 
 use session::{StoredSession, clear as clear_session, load as load_session, save as save_session};
 use ui::{Route, Shell};
@@ -116,23 +117,11 @@ fn App() -> Element {
     // A missing credential store or an unreadable local database must not turn
     // into a white window. Keep the sign-in reachable and explain why offline
     // work is unavailable instead of panicking during the first render.
-    // `use_hook` runs once per component scope; opening SQLite directly in the
-    // render body would repeat the I/O (and replace the in-memory fallback) on
-    // every signal update.
-    let initial_store = use_hook(|| match SqliteStore::open_default() {
-        Ok(local) => Arc::new(local),
-        Err(failure) => {
-            let message = format!(
-                "Local storage is unavailable: {failure}. Offline changes cannot be kept on this computer."
-            );
-            // The window will still render, so the only lasting evidence that
-            // this machine is running without the offline queue is the log.
-            tracing::error!(error = %failure, "the local sync store could not be opened");
-            error.set(Some(message.clone()));
-            storage_error.set(Some(message));
-            Arc::new(SqliteStore::open_in_memory().expect("SQLite in-memory store must open"))
-        }
-    });
+    // Opening SQLite (create_dir_all, PRAGMA, ALTER TABLE) is blocking file I/O,
+    // so the first frame starts on an in-memory fallback and the persistent
+    // store is opened on the blocking pool below.
+    let fallback_store =
+        Arc::new(SqliteStore::open_in_memory().expect("SQLite in-memory store must open"));
     let mut api = use_signal(|| match WmsApi::new(&api_base_url()) {
         Ok(client) => Arc::new(client),
         Err(failure) => {
@@ -143,7 +132,48 @@ fn App() -> Element {
             Arc::new(WmsApi::new(DEFAULT_API).expect("the built-in server address is valid"))
         }
     });
-    let mut store = use_signal(|| initial_store);
+    let mut store = use_signal(|| fallback_store.clone());
+    // Open the persistent queue off the render thread. A session restore may
+    // install the signed-in user's store first, so only the still-fallback
+    // signal is overwritten and only its failure is reported.
+    use_future(move || {
+        let fallback = fallback_store.clone();
+        async move {
+            match tokio::task::spawn_blocking(SqliteStore::open_default).await {
+                Ok(Ok(local)) => {
+                    let current_is_fallback = {
+                        let current = store.read();
+                        Arc::ptr_eq(&*current, &fallback)
+                    };
+                    if current_is_fallback {
+                        store.set(Arc::new(local));
+                    }
+                }
+                Ok(Err(failure)) => {
+                    let current_is_fallback = {
+                        let current = store.read();
+                        Arc::ptr_eq(&*current, &fallback)
+                    };
+                    if !current_is_fallback {
+                        return;
+                    }
+                    let message = format!(
+                        "Local storage is unavailable: {failure}. Offline changes cannot be kept on this computer."
+                    );
+                    // The window will still render, so the only lasting evidence
+                    // that this machine is running without the offline queue is
+                    // the log.
+                    tracing::error!(error = %failure, "the local sync store could not be opened");
+                    error.set(Some(message.clone()));
+                    storage_error.set(Some(message));
+                }
+                Err(_) => {
+                    // The blocking task panicked; the in-memory fallback keeps
+                    // sign-in usable and the panic is already logged.
+                }
+            }
+        }
+    });
     let mut active_user_id = use_signal(|| None::<i64>);
     // The client's token store is async, so "signed in" is its own signal: it flips
     // on a successful sign-in or restore and back on sign-out, and the render reads
@@ -696,7 +726,13 @@ fn App() -> Element {
                         }
                     },
                     Route::Wps => rsx! {
-                        ui::ComingSoon { title: route().label().to_string() }
+                        wps::Wps {
+                            project_code: chosen.code.clone(),
+                            api: api.read().clone(),
+                            store: store.read().clone(),
+                            on_error: move |message| notify_error.call(message),
+                            on_notice: move |message| notify.call(message),
+                        }
                     },
                     Route::FitUpReport => rsx! {
                         fit_up_report::FitUpReport {
