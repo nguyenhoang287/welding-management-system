@@ -363,7 +363,9 @@ pub fn Registers(
                                     oninput: move |e| new_material_grade.set(e.value()),
                                 }
                                 button {
-                                    class: "btn",
+                                    // The screen's one action: the header above
+                                    // only offers files and a refresh.
+                                    class: "btn primary",
                                     disabled: new_material_heat().trim().is_empty(),
                                     onclick: {
                                         let code = project_code.clone();
@@ -413,7 +415,7 @@ pub fn Registers(
                                     oninput: move |e| new_drawing_rev.set(e.value()),
                                 }
                                 button {
-                                    class: "btn",
+                                    class: "btn primary",
                                     disabled: new_drawing_number().trim().is_empty(),
                                     onclick: {
                                         let code = project_code.clone();
@@ -462,7 +464,7 @@ pub fn Registers(
                                     oninput: move |e| new_welder_phone.set(e.value()),
                                 }
                                 button {
-                                    class: "btn",
+                                    class: "btn primary",
                                     disabled: new_welder_name().trim().is_empty(),
                                     onclick: {
                                         let code = project_code.clone();
@@ -836,7 +838,9 @@ fn PagerBar(
     rsx! {
         div { class: "filters", style: "padding:10px 14px;border-top:1px solid var(--border)",
             span { class: "page-sub",
-                "Page {page} of {pages} · {total} row(s) on the server"
+                "Page {page} of {pages} · "
+                {crate::ui::counted(total.max(0) as usize, "row")}
+                " on the server"
             }
             span { class: "spacer", style: "flex:1" }
             button {
@@ -1169,7 +1173,7 @@ fn rows_summary(page: &RegisterPage) -> String {
             page_count(total, page.page_size())
         )
     } else {
-        format!("{shown} row(s)")
+        crate::ui::counted(shown, "row")
     }
 }
 
@@ -1371,7 +1375,7 @@ mod tests {
     #[test]
     fn a_complete_register_just_states_its_row_count() {
         let page = RegisterPage::Certificates(PagedResult::new(Vec::new(), 0, 1, 200));
-        assert_eq!(rows_summary(&page), "0 row(s)");
+        assert_eq!(rows_summary(&page), "0 rows");
     }
 
     /// The cache body is the server's `PagedResult`, so an offline read keeps the

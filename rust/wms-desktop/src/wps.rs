@@ -409,25 +409,42 @@ pub fn Wps(
     let mut filter_process = use_signal(String::new);
     let mut filter_discipline = use_signal(String::new);
 
+    // Typing in a filter re-runs the effect on every keystroke. Firing a read
+    // per key would be two requests per letter, and two answers in flight can
+    // land out of order: the run for "WPS-" could overwrite the run for
+    // "WPS-1". Each run therefore arms a short timer and only the newest one
+    // may hit the server when it wakes.
+    let filter_tick = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u32)));
     use_effect(move || {
         let _tick = reload();
         let code = load_code.clone();
         let client = api.read().clone();
         let local = store.read().clone();
+        // Read in the effect body, not inside the task: the read is what
+        // subscribes this effect to the filters in the first place.
+        let filters = [
+            ("q", filter_q()),
+            ("status", filter_status()),
+            ("process", filter_process()),
+            ("discipline", filter_discipline()),
+        ];
+        let mine = {
+            let next = filter_tick.get() + 1;
+            filter_tick.set(next);
+            next
+        };
+        let filter_tick = filter_tick.clone();
         spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if filter_tick.get() != mine {
+                return;
+            }
             loading.set(true);
             let mut path = format!(
                 "/api/v1/projects/{}/wps?page=1&pageSize=200",
                 urlencoding::encode(&code)
             );
-            // Reading the filters here subscribes the effect: changing one
-            // reloads the page, exactly like Refresh.
-            for (key, value) in [
-                ("q", filter_q()),
-                ("status", filter_status()),
-                ("process", filter_process()),
-                ("discipline", filter_discipline()),
-            ] {
+            for (key, value) in filters {
                 if !value.trim().is_empty() {
                     path.push_str(&format!("&{key}={}", urlencoding::encode(value.trim())));
                 }
@@ -501,7 +518,10 @@ pub fn Wps(
                     rows().len()
                 )),
                 button {
-                    class: "btn",
+                    // The one action of this screen: everything else here is a
+                    // file or a refresh, and four identical buttons made none of
+                    // them read as the way in.
+                    class: "btn primary",
                     onclick: move |_| {
                         editor.set(Some(Editor::Head(HeadDraft {
                             id: None,
@@ -590,11 +610,15 @@ pub fn Wps(
                 }
             }
 
-            div { class: "filters",
+            // `.toolbar` is the app's row for search boxes, selects and toggles:
+            // it gives every `.inp` one width rule and one height, so the three
+            // text filters cannot drift away from the select and the button.
+            div { class: "toolbar",
                 input {
+                    class: "inp",
                     placeholder: "Search WPS, Rev, subcontractor",
                     value: filter_q(),
-                    onchange: move |event| filter_q.set(event.value()),
+                    oninput: move |event| filter_q.set(event.value()),
                 }
                 crate::ui::Select {
                     value: filter_status(),
@@ -607,17 +631,19 @@ pub fn Wps(
                     on_change: move |value| filter_status.set(value),
                 }
                 input {
+                    class: "inp",
                     placeholder: "Process",
                     value: filter_process(),
-                    onchange: move |event| filter_process.set(event.value()),
+                    oninput: move |event| filter_process.set(event.value()),
                 }
                 input {
+                    class: "inp",
                     placeholder: "Discipline",
                     value: filter_discipline(),
-                    onchange: move |event| filter_discipline.set(event.value()),
+                    oninput: move |event| filter_discipline.set(event.value()),
                 }
                 button {
-                    class: "btn sm",
+                    class: "btn",
                     onclick: move |_| {
                         filter_q.set(String::new());
                         filter_status.set(String::new());
@@ -631,7 +657,13 @@ pub fn Wps(
             if pending_review > 0 {
                 div { class: "banner", role: "status",
                     span { class: "dot", "aria-hidden": "true" }
-                    span { "{pending_review} joint(s) carry a WPS number that matches no approved WPS." }
+                    span {
+                        if pending_review == 1 {
+                            "1 joint carries a WPS number that matches no approved WPS."
+                        } else {
+                            "{pending_review} joints carry a WPS number that matches no approved WPS."
+                        }
+                    }
                     button {
                         class: "btn sm",
                         onclick: move |_| review_open.set(!review_open()),
@@ -648,10 +680,12 @@ pub fn Wps(
                             "Assign an approved revision to every joint waiting on a raw WPS number."
                         }
                     }
-                    div { class: "tbl-wrap",
-                        table { class: "tbl",
-                            thead { tr {
-                                th { "WPS in weld map" }
+                    // No .tbl-wrap here: its scroll box would clip the Select
+                    // popover on the last row, and four short columns never
+                    // need a scrollbar.
+                    table { class: "tbl",
+                        thead { tr {
+                            th { "WPS in weld map" }
                                 th { "Joints" }
                                 th { "Link to" }
                                 th { "" }
@@ -662,25 +696,35 @@ pub fn Wps(
                                         td { class: "mono", "{group.wps_no_raw}" }
                                         td { class: "num", "{group.joint_count}" }
                                         td {
-                                            select {
+                                            // The app's own dropdown, not the
+                                            // platform one: same control as the
+                                            // status filter above, same 32px row
+                                            // height as the Assign beside it.
+                                            crate::ui::Select {
                                                 value: chosen().get(&group.wps_no_raw).cloned().unwrap_or_default(),
-                                                onchange: {
+                                                options: {
+                                                    let mut options = vec![(String::new(), "Choose a WPS…".to_string())];
+                                                    options.extend(approved_options.iter().cloned());
+                                                    options
+                                                },
+                                                on_change: {
                                                     let raw = group.wps_no_raw.clone();
-                                                    move |event| {
+                                                    move |value| {
                                                         let mut next = chosen();
-                                                        next.insert(raw.clone(), event.value());
+                                                        next.insert(raw.clone(), value);
                                                         chosen.set(next);
                                                     }
                                                 },
-                                                option { value: "", "Choose a WPS…" }
-                                                for option in approved_options.iter().cloned() {
-                                                    option { value: "{option.0}", "{option.1}" }
-                                                }
                                             }
                                         }
                                         td { class: "action-cell",
                                             button {
                                                 class: "btn sm",
+                                                // Nothing to assign yet: a live
+                                                // button that can only produce an
+                                                // error toast teaches the wrong
+                                                // thing on the first click.
+                                                disabled: chosen().get(&group.wps_no_raw).is_none_or(|value| value.is_empty()),
                                                 onclick: {
                                                     let raw = group.wps_no_raw.clone();
                                                     let client = api.read().clone();
@@ -743,7 +787,6 @@ pub fn Wps(
                                 }
                             }
                         }
-                    }
                 }
             }
 
@@ -1307,6 +1350,7 @@ fn HeadEditor(
                     div { class: "field",
                         label { "WPS number *" }
                         input {
+                            class: "inp",
                             value: draft().wps_no,
                             oninput: move |event| {
                                 let mut next = draft();
@@ -1318,6 +1362,7 @@ fn HeadEditor(
                     div { class: "field",
                         label { "Subcontractor" }
                         input {
+                            class: "inp",
                             value: draft().subcontractor,
                             oninput: move |event| {
                                 let mut next = draft();
@@ -1357,6 +1402,7 @@ fn RevisionEditor(
                     div { class: "field",
                         label { "Revision *" }
                         input {
+                            class: "inp",
                             value: draft().revision,
                             oninput: move |event| {
                                 let mut next = draft();
@@ -1368,6 +1414,7 @@ fn RevisionEditor(
                     div { class: "field",
                         label { "Title *" }
                         input {
+                            class: "inp",
                             value: draft().title,
                             oninput: move |event| {
                                 let mut next = draft();
@@ -1380,6 +1427,7 @@ fn RevisionEditor(
                         div { class: "field", key: "{key}",
                             label { "{label}" }
                             input {
+                                class: "inp",
                                 value: field(&draft(), key),
                                 oninput: move |event| {
                                     let mut next = draft();
@@ -1392,12 +1440,14 @@ fn RevisionEditor(
                     for (key, label) in DATE_FIELDS {
                         div { class: "field", key: "{key}",
                             label { "{label}" }
-                            input {
-                                r#type: "date",
+                            // The app's own calendar: a native date input shows
+                            // mm/dd/yyyy or dd/mm/yyyy depending on the machine,
+                            // and the API only ever takes yyyy-mm-dd.
+                            crate::ui::DateField {
                                 value: field(&draft(), key),
-                                oninput: move |event| {
+                                on_change: move |value: String| {
                                     let mut next = draft();
-                                    set_field(&mut next, key, event.value());
+                                    set_field(&mut next, key, value);
                                     draft.set(next);
                                 },
                             }
@@ -1407,6 +1457,7 @@ fn RevisionEditor(
                 div { class: "field", style: "margin-top:12px",
                     label { "Remark" }
                     textarea {
+                        class: "inp",
                         rows: "2",
                         value: draft().notes,
                         oninput: move |event| {

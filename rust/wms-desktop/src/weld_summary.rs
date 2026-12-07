@@ -29,7 +29,10 @@ pub fn WeldSummary(
         for format in ["xlsx", "pdf", "docx"] {
             button {
                 key: "{format}",
-                class: "btn",
+                // This screen only reads: the workbook is what people actually
+                // take away from it, so xlsx is the one filled button and the
+                // other two formats stay beside it.
+                class: if format == "xlsx" { "btn primary" } else { "btn" },
                 onclick: {
                     let client = api.read().clone();
                     let code = project_code.clone();

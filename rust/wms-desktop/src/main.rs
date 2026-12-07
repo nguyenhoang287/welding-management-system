@@ -1060,7 +1060,6 @@ fn main() {
                         // Open maximized, not borderless: the workshop still needs
                         // the native close/minimize/restore buttons.
                         .with_maximized(true)
-                        .with_inner_size(dioxus::desktop::LogicalSize::new(1280.0, 800.0))
                         .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
                 ),
         )

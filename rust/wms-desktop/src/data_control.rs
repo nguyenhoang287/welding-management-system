@@ -603,7 +603,9 @@ pub fn DataControl(
                 "Columns"
             }
             button {
-                class: "btn",
+                // The one action on this screen that changes data: Refresh and
+                // Columns are tools around the grid.
+                class: "btn primary",
                 onclick: {
                     let client = client.clone();
                     let local = local.clone();

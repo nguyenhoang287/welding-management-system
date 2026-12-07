@@ -12,6 +12,12 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 
+/* One scrollbar for the whole app. The platform bar is a grey slab that belongs
+   to no product, and the sidebar already carried a thin token-coloured one: a
+   register and the navigation beside it should not scroll in two different
+   styles. `.sb-nav` keeps its own (transparent until hovered) rule below. */
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+
 html, body {
     margin: 0;
     height: 100%;
@@ -156,6 +162,9 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .sel-btn > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sel-btn > .ic { color: var(--muted); }
 .sel-btn[aria-expanded="true"] { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+/* Inside a table row a select is a ROW control, not a form field: it takes the
+   same 32px as the button beside it, so one cell never shows two heights. */
+.tbl .sel-btn { height: 32px; }
 .sel-pop {
     position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm);
@@ -468,9 +477,9 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
    compact line and let the rows keep the height. */
 .page-head.compact { align-items: center; gap: 8px; }
 .page-head.compact h1 { font-size: 15px; }
-.page-head.compact .page-sub { font-size: 11px; margin-top: 0; }
+.page-head.compact .page-sub { font-size: 12px; margin-top: 0; }
 .page-head.compact .head-actions { gap: 6px; }
-.page-head.compact .btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+.page-head.compact .btn { height: 28px; padding: 0 8px; font-size: 12px; }
 .page-sub { font-size: 13px; color: var(--muted); margin-top: 2px; text-wrap: pretty; }
 .head-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
 
@@ -504,7 +513,9 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
  * The six steps, left to right, with the count that has PASSED each one. The
  * bar is progress within the step, so two steps can never look alike by accident.
  */
-.stages { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+/* Seven columns for the seven steps of the pipeline. At six the last step fell
+   to a second row alone, under an empty half of the card. */
+.stages { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .stage {
     padding: 14px 16px; border-right: 1px solid var(--border);
     display: flex; flex-direction: column; gap: 4px; min-width: 0;
@@ -583,9 +594,15 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .tbl .c { text-align: center; }
 /* The row action is not data: keep its cell at the button's natural width so a
    long issuer number or title cannot squeeze "Edit" into a clipped sliver. */
+/* A register can be wider than the card it sits in. The row action is pinned to
+   the right edge, the way the first column is pinned to the left, so the card
+   edge never cuts the button in half while the middle columns scroll under it. */
 .tbl td.action-cell {
     width: 1%; padding-left: 20px; text-align: right; white-space: nowrap;
+    position: sticky; right: 0; z-index: 2;
+    background: var(--surface);
 }
+.tbl tbody tr:hover td.action-cell { background: var(--hover); }
 .tbl td.action-cell .btn { flex-shrink: 0; }
 
 /* The full weld map is wider than any register. Filtering must not depend on a
@@ -869,7 +886,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border-left: 1px solid var(--border);
 }
 .stage-head.done { background: var(--ok-soft); color: var(--ok-ink); }
-.stage-count { font-size: 11px; padding: 2px 6px; border-radius: 10px; background: var(--neutral-soft); }
+.stage-count { font-size: 12px; padding: 2px 6px; border-radius: 10px; background: var(--neutral-soft); }
 .stage-head.done .stage-count { background: var(--ok); color: var(--on-primary); }
 .lane-label {
     position: sticky; left: 0; z-index: 1;
@@ -881,7 +898,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     font-family: var(--mono); font-size: 13px; font-weight: 600;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.lane-count { font-size: 11px; color: var(--muted); }
+.lane-count { font-size: 12px; color: var(--muted); }
 .stage-cell {
     border-left: 1px solid var(--border); border-bottom: 1px solid var(--border);
     padding: 8px; display: flex; flex-direction: column; gap: 8px; min-height: 72px;
@@ -894,7 +911,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .board-card:hover { border-color: var(--border-strong); background: var(--hover); }
 .card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .card-joint { font-family: var(--mono); font-size: 13px; font-weight: 600; }
-.card-sub, .card-meta, .card-badge, .card-flag { font-size: 11px; color: var(--muted); }
+.card-sub, .card-meta, .card-badge, .card-flag { font-size: 12px; color: var(--muted); }
 .card-meta { display: flex; gap: 2px; flex-wrap: wrap; }
 .card-badge { padding: 2px 6px; border-radius: 10px; background: var(--neutral-soft); align-self: flex-start; }
 .card-flag { color: var(--warn-ink); font-weight: 600; }
@@ -1002,12 +1019,16 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     width: max-content;
     min-width: 100%;
 }
+/* The width is the pinned table's OWN width, not a sum of column variables: the
+   reports pin different columns than Data Control, and a hard-coded sum left the
+   pane 20px narrower than its table, so the table ran on under the pane and the
+   first header of the scrolling side read "ELD TYPE". */
 .dc-left {
     position: sticky;
     left: 0;
     z-index: 9;
     flex: none;
-    width: calc(var(--dc-sub-w) + var(--dc-facility-w) + var(--dc-drawing-w) + var(--dc-joint-w));
+    width: max-content;
     background: var(--surface);
     box-shadow: 1px 0 0 var(--border-strong);
 }

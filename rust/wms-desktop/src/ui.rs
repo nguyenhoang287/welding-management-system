@@ -383,6 +383,16 @@ pub fn Pill(tone: String, label: String) -> Element {
     rsx! { span { class: "pill {tone}", "{label}" } }
 }
 
+/// A count beside its noun: "1 row", "5 rows". The screens used to print
+/// "5 row(s)", which reads like a form field nobody filled in.
+pub fn counted(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
 /// A dropdown the app draws itself.
 ///
 /// <para>The operating system's own menu is grey, tall and outside this

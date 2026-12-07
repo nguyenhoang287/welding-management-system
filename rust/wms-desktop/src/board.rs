@@ -113,7 +113,7 @@ pub fn StageBoard(
                     for lane in lanes {
                         div { class: "lane-label", key: "lane-{lane.drawing}", title: lane.drawing.clone(),
                             span { class: "lane-name", "{lane.drawing}" }
-                            span { class: "lane-count num", "{lane.count} joint(s)" }
+                            span { class: "lane-count num", {crate::ui::counted(lane.count, "joint")} }
                         }
                         for (index, cell) in lane.cells.iter().enumerate() {
                             div {

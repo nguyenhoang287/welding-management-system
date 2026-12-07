@@ -316,11 +316,6 @@ pub fn QcGrid(
 
     let user_hidden = hidden();
     let columns = visible_columns(kind, &user_hidden);
-    let left_width: i32 = columns
-        .iter()
-        .filter(|column| is_frozen(kind, column.key))
-        .map(|column| (column.width * 7.0).clamp(60.0, 320.0) as i32)
-        .sum();
     let current_page = page();
     let page_count = ((total() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
     let status_options = vec![
@@ -799,7 +794,12 @@ pub fn QcGrid(
                         // Frozen pane. Sticky is on this DIV, not on table cells:
                         // a 104-column table with separate borders cannot keep
                         // header cells and body cells pinned in step.
-                        div { class: "dc-left", style: format!("width:{left_width}px"),
+                        // No width here: the pane is sized by the pinned table
+                        // itself (.dc-left { width: max-content }). A width
+                        // computed from column hints came out 20px short, and the
+                        // table then ran on under the pane and covered the first
+                        // header of the scrolling side.
+                        div { class: "dc-left",
                             table { class: "tbl data-control-table dc-left-table",
                                 thead {
                                     tr {
