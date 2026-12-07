@@ -182,6 +182,7 @@ advisories, licences and sources.
 |---|---|
 | API contract and endpoint table | `docs/api-contract.md` |
 | Roles, permissions and the admin panel | `docs/admin-panel.md` |
+| Filling in the manager's Settings screen | `docs/manager-settings-guide.md` |
 | Desktop sync, cache and change feed | `docs/desktop-sync-plan.md` |
 | Cutover matrix and P5 evidence | `docs/rust-cutover-matrix.md`, `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
 | The removed .NET history | `docs/dotnet-removed.md` |

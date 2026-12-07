@@ -195,6 +195,10 @@ Sửa cấu hình **ngay trong panel**: menu **⚒ Cấu hình** (cần quyền 
 tìm sẵn WMS.Server trên máy theo 3 nguồn: tiến trình đang chạy (đáng tin nhất),
 build Debug/Release trong repo, và file đặt cạnh panel — bấm một ứng viên để điền.
 
+> Màn Settings của **manager Rust** kiểm bằng bộ luật khác (đường dẫn tuyệt đối,
+> đuôi `.exe`/`.dll` chữ thường, allow-list `--urls/--environment/--contentroot`).
+> Hướng dẫn từng ô + bảng tra lỗi: `docs/manager-settings-guide.md`.
+
 ```json
 "WmsControl": {
   "ApiUrl": "http://127.0.0.1:5232",
