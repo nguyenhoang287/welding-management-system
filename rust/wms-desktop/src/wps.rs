@@ -29,7 +29,7 @@ use wms_sync::SyncStore;
 use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 
 use crate::files::ExportFolder;
-use crate::grid::{self, ActiveCell, GridWrite};
+use crate::grid::{self, ActiveCell, CellRef, GridWrite};
 use crate::ui::{EmptyState, PageHead, Pill, SkeletonRows};
 
 fn status_tone(status: &str) -> &'static str {
@@ -133,11 +133,11 @@ impl WpsRow {
     }
 
     /// Identifies the line: a cell belongs to one revision of one head.
-    fn key(&self) -> String {
+    fn row_key(&self) -> String {
         format!("{}|{}", self.document_id, self.revision_id)
     }
 
-    fn text(&self, key: &str) -> String {
+    fn cell_text(&self, key: &str) -> String {
         match key {
             "wpsNo" => self.wps_no.clone(),
             "subcontractor" => self.subcontractor.clone(),
@@ -148,12 +148,32 @@ impl WpsRow {
     }
 }
 
+/// The shared Excel rules read a row through this trait; the WPS register is a
+/// sheet like the others, so it takes part in the same selection/copy rules.
+impl grid::SheetRow for WpsRow {
+    fn key(&self) -> String {
+        self.row_key()
+    }
+
+    fn text(&self, column: &str) -> String {
+        self.cell_text(column)
+    }
+}
+
 /// One column of the sheet. `key` is the wire name of the field, so the commit
 /// can name it in the request without a second table to keep in step.
 struct Column {
     key: &'static str,
     header: &'static str,
     width: f64,
+}
+
+/// The shared navigation rules take any column with a key; this sheet's
+/// catalogue is a local type because its widths are pixels, not Excel units.
+impl grid::SheetColumn for Column {
+    fn key(&self) -> &str {
+        self.key
+    }
 }
 
 const COLUMNS: &[Column] = &[
@@ -468,7 +488,43 @@ fn enqueue_write(
     });
 }
 
-/// Commit the cell the keyboard is on, if it changed anything.
+/// The write one edited cell means: the head's own fields go to the document,
+/// everything else is a revision field.
+fn cell_request(
+    row: &WpsRow,
+    cell: &ActiveCell,
+    project_code: &str,
+) -> Result<PendingRegisterWrite, String> {
+    match cell.key.as_str() {
+        "wpsNo" | "subcontractor" => PendingRegisterWrite::update(
+            RegisterTarget::Wps,
+            Some(project_code),
+            row.document_id,
+            &UpdateWpsDocumentRequest {
+                version: row.document_version,
+                wps_no: (cell.key == "wpsNo").then(|| cell.draft.clone()),
+                subcontractor: (cell.key == "subcontractor").then(|| cell.draft.clone()),
+            },
+        )
+        .map_err(|error| error.to_string()),
+        key => {
+            let fields = revision_fields(key, &cell.draft)?;
+            PendingRegisterWrite::update(
+                RegisterTarget::WpsRevision,
+                Some(project_code),
+                row.revision_id,
+                &UpdateWpsRevisionRequest {
+                    version: row.revision_version,
+                    fields,
+                },
+            )
+            .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Commit the cell the keyboard is on, if it changed anything, and drop the
+/// selection: Enter and Tab finish the edit.
 fn commit_active(
     write: GridWrite,
     active: Signal<Option<ActiveCell>>,
@@ -480,41 +536,41 @@ fn commit_active(
     let Some(cell) = active() else { return };
     let mut active = active;
     active.set(None);
+    commit_cell(write, &cell, rows, saving);
+}
+
+/// Commit the active cell's text but KEEP the selection. Blur uses this: the
+/// input element is also recreated when an arrow or Tab moves the selection, and
+/// clearing the cell there would throw away the cell the keyboard just moved to.
+fn commit_dirty(
+    write: GridWrite,
+    active: Signal<Option<ActiveCell>>,
+    draft: Signal<String>,
+    rows: Signal<Vec<WpsRow>>,
+    saving: Signal<bool>,
+) {
+    grid::fold_draft(active, draft);
+    let Some(cell) = active() else { return };
+    commit_cell(write, &cell, rows, saving);
+}
+
+fn commit_cell(
+    write: GridWrite,
+    cell: &ActiveCell,
+    rows: Signal<Vec<WpsRow>>,
+    saving: Signal<bool>,
+) {
     if !cell.dirty() {
         return;
     }
-    let Some(row) = rows().into_iter().find(|row| row.key() == cell.row) else {
+    let Some(row) = rows().into_iter().find(|row| row.row_key() == cell.row) else {
         return;
     };
     let project_code = write.project_code.clone();
-    let request = match cell.key.as_str() {
-        "wpsNo" | "subcontractor" => PendingRegisterWrite::update(
-            RegisterTarget::Wps,
-            Some(&project_code),
-            row.document_id,
-            &UpdateWpsDocumentRequest {
-                version: row.document_version,
-                wps_no: (cell.key == "wpsNo").then(|| cell.draft.clone()),
-                subcontractor: (cell.key == "subcontractor").then(|| cell.draft.clone()),
-            },
-        ),
-        key => match revision_fields(key, &cell.draft) {
-            Ok(fields) => PendingRegisterWrite::update(
-                RegisterTarget::WpsRevision,
-                Some(&project_code),
-                row.revision_id,
-                &UpdateWpsRevisionRequest {
-                    version: row.revision_version,
-                    fields,
-                },
-            ),
-            Err(message) => {
-                write.on_error.call(message);
-                return;
-            }
-        },
-    };
-    enqueue_write(write, request, "Saved.", saving);
+    match cell_request(&row, cell, &project_code) {
+        Ok(request) => enqueue_write(write, Ok(request), "Saved.", saving),
+        Err(message) => write.on_error.call(message),
+    }
 }
 
 #[component]
@@ -623,6 +679,7 @@ pub fn Wps(
 
     let active_cell = active();
     let active_row = active_cell.as_ref().map(|cell| cell.row.clone());
+    let active_key = active_cell.as_ref().map(|cell| cell.key.clone());
 
     rsx! {
         div { class: "page",
@@ -770,17 +827,145 @@ pub fn Wps(
                     div {
                         class: "dc-scroll",
                         tabindex: "0",
-                        // Enter commits the cell and Escape drops it, exactly
-                        // like leaving the field with the mouse.
+                        // Excel navigation over the sheet: arrows/Tab/Home/End
+                        // move the selected cell, Ctrl+C copies the range, Enter
+                        // opens a cell for typing or commits it, Escape drops it.
+                        // Typing on a selected cell starts the edit with that text,
+                        // exactly like Data Control.
                         onkeydown: {
                             let write = write.clone();
-                            move |event: KeyboardEvent| match event.key() {
-                                Key::Enter => {
-                                    event.prevent_default();
-                                    commit_active(write.clone(), active, draft, rows, saving);
+                            let mut active = active;
+                            move |event: KeyboardEvent| {
+                                let Some(cell) = active() else { return; };
+                                if event.modifiers().ctrl() {
+                                    if let Key::Character(text) = event.key()
+                                        && text.eq_ignore_ascii_case("c")
+                                        && !cell.editing
+                                    {
+                                        event.prevent_default();
+                                        let corner = CellRef {
+                                            row: cell.row.clone(),
+                                            key: cell.key.clone(),
+                                        };
+                                        grid::copy_selection(
+                                            &rows(),
+                                            COLUMNS,
+                                            &corner,
+                                            &cell,
+                                            on_error,
+                                            on_notice,
+                                        );
+                                    }
+                                    return;
                                 }
-                                Key::Escape => active.set(None),
-                                _ => {}
+                                if event.modifiers().alt() || event.modifiers().meta() {
+                                    return;
+                                }
+                                match event.key() {
+                                    Key::Escape => active.set(None),
+                                    Key::Enter => {
+                                        event.prevent_default();
+                                        if cell.editing {
+                                            commit_active(write.clone(), active, draft, rows, saving);
+                                        } else if editable(&cell.key) {
+                                            let text = cell.original.clone();
+                                            draft.set(text.clone());
+                                            active.set(Some(ActiveCell {
+                                                draft: text,
+                                                editing: true,
+                                                ..cell
+                                            }));
+                                        }
+                                    }
+                                    Key::Tab => {
+                                        event.prevent_default();
+                                        let next = grid::tab_target(
+                                            &|key: &str| editable(key),
+                                            &rows(),
+                                            COLUMNS,
+                                            &cell,
+                                            !event.modifiers().shift(),
+                                        );
+                                        if cell.editing {
+                                            commit_active(write.clone(), active, draft, rows, saving);
+                                        }
+                                        if let Some(next) = next {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::ArrowDown if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(next) =
+                                            grid::move_selection(&rows(), COLUMNS, &cell, 1, 0)
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::ArrowUp if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(next) =
+                                            grid::move_selection(&rows(), COLUMNS, &cell, -1, 0)
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::ArrowLeft if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(next) =
+                                            grid::move_selection(&rows(), COLUMNS, &cell, 0, -1)
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::ArrowRight if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(next) =
+                                            grid::move_selection(&rows(), COLUMNS, &cell, 0, 1)
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::Home if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(row) =
+                                            rows().iter().position(|row| row.row_key() == cell.row)
+                                            && let Some(next) =
+                                                grid::active_at(&rows(), COLUMNS, row, 0, false)
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::End if !cell.editing => {
+                                        event.prevent_default();
+                                        if let Some(row) =
+                                            rows().iter().position(|row| row.row_key() == cell.row)
+                                            && let Some(next) = grid::active_at(
+                                                &rows(),
+                                                COLUMNS,
+                                                row,
+                                                COLUMNS.len().saturating_sub(1),
+                                                false,
+                                            )
+                                        {
+                                            active.set(Some(next));
+                                        }
+                                    }
+                                    Key::Character(text)
+                                        if !cell.editing
+                                            && editable(&cell.key)
+                                            && !text.is_empty()
+                                            && !text.chars().any(char::is_control) =>
+                                    {
+                                        event.prevent_default();
+                                        draft.set(text.clone());
+                                        active.set(Some(ActiveCell {
+                                            draft: text,
+                                            editing: true,
+                                            ..cell
+                                        }));
+                                    }
+                                    _ => {}
+                                }
                             }
                         },
                         table { class: "tbl data-control-table wps-grid",
@@ -789,6 +974,7 @@ pub fn Wps(
                                     th {
                                         key: "{column.key}",
                                         scope: "col",
+                                        class: if active_key.as_deref() == Some(column.key) { "dc-active-col" } else { "" },
                                         style: "width:{column.width}px;min-width:{column.width}px;max-width:{column.width}px",
                                         "{column.header}"
                                     }
@@ -798,7 +984,7 @@ pub fn Wps(
                             tbody {
                                 for row in rows() {
                                     {
-                                        let row_key = row.key();
+                                        let row_key = row.row_key();
                                         let row_for_cells = row.clone();
                                         rsx! {
                                             tr {
@@ -807,7 +993,7 @@ pub fn Wps(
                                                 for column in COLUMNS {
                                                     {
                                                         let key = column.key.to_string();
-                                                        let value = row_for_cells.text(column.key);
+                                                        let value = row_for_cells.cell_text(column.key);
                                                         let is_active = active_cell
                                                             .as_ref()
                                                             .is_some_and(|cell| cell.row == row_key && cell.key == key);
@@ -863,7 +1049,20 @@ pub fn Wps(
                                                                         },
                                                                         on_blur: {
                                                                             let write = write.clone();
-                                                                            move |_| commit_active(write.clone(), active, draft, rows, saving)
+                                                                            // The input also unmounts when an arrow or Tab moves the
+                                                                            // selection: that blur is not a commit of the cell the
+                                                                            // keyboard just moved to, so only the cell that is STILL
+                                                                            // active may commit here.
+                                                                            let row_of_input = row_key.clone();
+                                                                            let key_of_input = key.clone();
+                                                                            move |_| {
+                                                                                let still_here = active().is_some_and(|cell| {
+                                                                                    cell.row == row_of_input && cell.key == key_of_input
+                                                                                });
+                                                                                if still_here {
+                                                                                    commit_dirty(write.clone(), active, draft, rows, saving);
+                                                                                }
+                                                                            }
                                                                         },
                                                                     }
                                                                 } else {
@@ -871,13 +1070,15 @@ pub fn Wps(
                                                                         class: if can_edit { "dc-cell editable" } else { "dc-cell ro" },
                                                                         role: "gridcell",
                                                                         tabindex: "-1",
+                                                                        // A click SELECTS the cell; a second click (or Enter, or
+                                                                        // typing) opens it for editing, like Data Control.
                                                                         onclick: move |_| {
                                                                             active.set(Some(ActiveCell {
-                                                                                row: row_for_click.key(),
+                                                                                row: row_for_click.row_key(),
                                                                                 key: key_for_click.clone(),
                                                                                 draft: value_for_click.clone(),
                                                                                 original: value_for_click.clone(),
-                                                                                editing: true,
+                                                                                editing: false,
                                                                             }));
                                                                             draft.set(value_for_click.clone());
                                                                         },
@@ -1156,7 +1357,7 @@ pub fn Wps(
                                                     },
                                                 },
                                             ),
-                                            "Revision created.",
+                                    "Revision created.",
                                             saving,
                                         );
                                         cloning.set(None);
@@ -1169,5 +1370,63 @@ pub fn Wps(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One revision line without building a whole document DTO.
+    fn row(document_id: i64, revision_id: i64, wps_no: &str) -> WpsRow {
+        WpsRow {
+            document_id,
+            document_version: 1,
+            wps_no: wps_no.to_string(),
+            subcontractor: String::new(),
+            revision_id,
+            revision_version: 1,
+            status: "Draft".to_string(),
+            file_count: 0,
+            head_first: true,
+            values: BTreeMap::from([("title", format!("Title {revision_id}"))]),
+        }
+    }
+
+    #[test]
+    fn a_wps_line_reads_its_own_cell_text() {
+        let row = row(1, 10, "WPS-100A");
+        assert_eq!(grid::row_key(&row), "1|10");
+        assert_eq!(row.cell_text("wpsNo"), "WPS-100A");
+        assert_eq!(row.cell_text("status"), "Draft");
+        assert_eq!(row.cell_text("files"), "0");
+        assert_eq!(row.cell_text("title"), "Title 10");
+        assert_eq!(row.cell_text("approver"), "");
+    }
+
+    #[test]
+    fn the_sheet_navigation_walks_this_register() {
+        let rows = vec![row(1, 10, "WPS-100A"), row(1, 11, "WPS-100A")];
+        let start = grid::active_at(&rows, COLUMNS, 0, 0, false).expect("first cell");
+        assert_eq!(start.key, "wpsNo");
+        let down = grid::move_selection(&rows, COLUMNS, &start, 1, 0).expect("second line");
+        assert_eq!(down.row, rows[1].row_key());
+        assert_eq!(down.key, "wpsNo");
+    }
+
+    #[test]
+    fn tab_skips_the_read_only_status_and_files_columns() {
+        let rows = vec![row(1, 10, "WPS-100A")];
+        let status_index = COLUMNS
+            .iter()
+            .position(|column| column.key == "status")
+            .expect("status column");
+        let status = grid::active_at(&rows, COLUMNS, 0, status_index, false).expect("status cell");
+        let next = grid::tab_target(&|key: &str| editable(key), &rows, COLUMNS, &status, true)
+            .expect("next editable cell");
+        assert_eq!(next.key, "title");
+        assert!(!editable("status"));
+        assert!(!editable("files"));
+        assert!(editable("title"));
     }
 }

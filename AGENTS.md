@@ -69,8 +69,8 @@ idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi scr
 server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
 phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (08/12/2026): workspace **711 PASS / 0 fail** (wms-server 203, wms-core 187,
-wms-desktop 140, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
+Gate gần nhất (08/12/2026): workspace **714 PASS / 0 fail** (wms-server 203, wms-core 187,
+wms-desktop 143, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
 wms-storage 13, wms-smoke 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
 `wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
 (98 path / 132 operation) PASS ngày 05/12/2026. Cập nhật SỐ LIỆU test ở cả
