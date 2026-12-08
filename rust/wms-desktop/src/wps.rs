@@ -1,10 +1,16 @@
-//! The WPS register: one row per WPS head (approved revision, or the newest
-//! when nothing is approved), a detail panel with every revision, and the
-//! editors for the head and its revisions.
+//! The WPS register as one flat sheet: one line per revision, every field of
+//! the document as a column, cells edited in place.
 //!
-//! <para>Every write goes through the outbox, like the other registers: a row
-//! typed during a network drop must reach the server later, exactly once.
-//! Approve/obsolete are queued as verb actions on the revision row.</para>
+//! <para>This replaces the old list + detail panel + editor cards. A WPS is
+//! reference data that QC Data Control and the weld map are read against, so
+//! the whole document belongs in one table the way Data Control shows a joint.
+//! The head (the WPS number) and its revisions share a line: a WPS with three
+//! revisions is three lines.</para>
+//!
+//! <para>Every write goes through the outbox, like the other registers: a cell
+//! typed during a network drop reaches the server later, exactly once. A cell
+//! belongs to the head (the WPS number, the subcontractor) or to the revision
+//! (everything else), and the commit sends it to the matching endpoint.</para>
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,372 +20,501 @@ use dioxus::prelude::*;
 use wms_api::WmsApi;
 use wms_contract::PagedResult;
 use wms_contract::wps::{
-    CreateWpsDocumentRequest, CreateWpsRevisionRequest, ResolveWpsReviewRequest,
-    UpdateWpsDocumentRequest, UpdateWpsRevisionRequest, WpsDocumentDto, WpsListRow, WpsReviewGroup,
-    WpsRevisionActionRequest, WpsRevisionDto, WpsRevisionFields, WpsUsageJoint,
+    CreateWpsDocumentRequest, CreateWpsRevisionRequest, UpdateWpsDocumentRequest,
+    UpdateWpsRevisionRequest, WpsDocumentDto, WpsListRow, WpsRevisionActionRequest, WpsRevisionDto,
+    WpsRevisionFields,
 };
 use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 
 use crate::files::ExportFolder;
+use crate::grid::{self, ActiveCell, GridWrite};
 use crate::ui::{EmptyState, PageHead, Pill, SkeletonRows};
 
-fn or_dash(value: Option<&String>) -> String {
-    value
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| "—".into())
-}
-
-fn status_tone(status: Option<&String>) -> &'static str {
-    match status.map(String::as_str) {
-        Some("Approved") => "ok",
-        Some("Draft") => "warn",
-        Some("Obsolete") => "neutral",
+fn status_tone(status: &str) -> &'static str {
+    match status {
+        "Approved" => "ok",
+        "Draft" => "warn",
         _ => "neutral",
     }
 }
 
-fn date_text(date: Option<NaiveDate>) -> String {
-    date.map(|value| value.to_string())
-        .unwrap_or_else(|| "—".into())
+/// One line of the sheet: a revision and the head it hangs under. The head's
+/// version and the revision's version travel with the row because the server
+/// refuses a write that was decided against an older copy of either.
+#[derive(Clone, PartialEq)]
+struct WpsRow {
+    document_id: i64,
+    document_version: i32,
+    wps_no: String,
+    subcontractor: String,
+    revision_id: i64,
+    revision_version: i32,
+    status: String,
+    file_count: usize,
+    /// The first line of this head: the only one that offers to delete it.
+    head_first: bool,
+    values: BTreeMap<&'static str, String>,
 }
 
-/// The shared handles of one write, bundled so the queue helper does not grow
-/// one parameter per signal.
-#[derive(Clone, Copy, PartialEq)]
-struct WriteUi {
-    on_error: EventHandler<String>,
-    on_notice: EventHandler<String>,
-    reload: Signal<u32>,
-    selected: Signal<Option<WpsDocumentDto>>,
-    usage: Signal<Vec<WpsUsageJoint>>,
-    editor: Signal<Option<Editor>>,
-    saving: Signal<bool>,
-}
-
-/// Enqueue one write, drain the outbox, then refresh the detail and the list.
-/// The server stays the truth: nothing is rendered optimistically.
-fn enqueue_write(
-    client: Arc<WmsApi>,
-    local: Arc<SqliteStore>,
-    write: Result<PendingRegisterWrite, serde_json::Error>,
-    mut ui: WriteUi,
-    refresh_document: Option<i64>,
-) {
-    spawn(async move {
-        ui.saving.set(true);
-        match write {
-            Ok(write) => {
-                if let Err(error) = local.enqueue(client.stamp_entry(write.to_entry())).await {
-                    ui.on_error.call(error.to_string());
-                }
-                if let Err(error) = client.drain_outbox(local.as_ref()).await {
-                    ui.on_error.call(error.to_string());
-                }
-                ui.editor.set(None);
-                if let Some(id) = refresh_document {
-                    match client.wps_document(id).await {
-                        Ok(document) => ui.selected.set(Some(document)),
-                        Err(error) => ui.on_error.call(error.to_string()),
-                    }
-                    match client
-                        .get::<Vec<WpsUsageJoint>>(&format!("/api/v1/wps/{id}/usage"))
-                        .await
-                    {
-                        Ok(list) => ui.usage.set(list),
-                        Err(error) => ui.on_error.call(error.to_string()),
-                    }
-                }
-                ui.reload += 1;
-            }
-            Err(error) => ui.on_error.call(error.to_string()),
+impl WpsRow {
+    /// A head with no revision yet. It has to be a line of its own: otherwise a
+    /// new WPS would vanish from the sheet until its first revision existed,
+    /// and there would be nowhere to rename it or add that revision.
+    fn head_only(document: &WpsDocumentDto, head_first: bool) -> Self {
+        Self {
+            document_id: document.id,
+            document_version: document.version,
+            wps_no: document.wps_no.clone(),
+            subcontractor: document.subcontractor.clone().unwrap_or_default(),
+            revision_id: 0,
+            revision_version: 0,
+            status: "No revision".to_string(),
+            file_count: 0,
+            head_first,
+            values: BTreeMap::new(),
         }
-        ui.saving.set(false);
+    }
+
+    fn from_document(document: &WpsDocumentDto, revision: &WpsRevisionDto) -> Self {
+        let mut values = BTreeMap::new();
+        values.insert("revision", revision.revision.clone());
+        values.insert("title", revision.title.clone());
+        for (key, value) in [
+            ("discipline", revision.discipline.as_ref()),
+            ("standardCode", revision.standard_code.as_ref()),
+            ("process", revision.process.as_ref()),
+            ("position", revision.position.as_ref()),
+            ("jointType", revision.joint_type.as_ref()),
+            ("baseMaterial", revision.base_material.as_ref()),
+            ("pNo", revision.p_no.as_ref()),
+            ("groupNo", revision.group_no.as_ref()),
+            ("thicknessRange", revision.thickness_range.as_ref()),
+            ("odRange", revision.od_range.as_ref()),
+            ("backing", revision.backing.as_ref()),
+            ("consumableRange", revision.consumable_range.as_ref()),
+            ("preheat", revision.preheat.as_ref()),
+            (
+                "interpassTemperature",
+                revision.interpass_temperature.as_ref(),
+            ),
+            ("pwht", revision.pwht.as_ref()),
+            ("shieldingGas", revision.shielding_gas.as_ref()),
+            ("issuer", revision.issuer.as_ref()),
+            ("approver", revision.approver.as_ref()),
+            ("notes", revision.notes.as_ref()),
+        ] {
+            values.insert(key, value.cloned().unwrap_or_default());
+        }
+        for (key, value) in [
+            ("issuedDate", revision.issued_date),
+            ("approvalDate", revision.approval_date),
+            ("effectiveDate", revision.effective_date),
+        ] {
+            values.insert(key, value.map(|date| date.to_string()).unwrap_or_default());
+        }
+        Self {
+            document_id: document.id,
+            document_version: document.version,
+            wps_no: document.wps_no.clone(),
+            subcontractor: document.subcontractor.clone().unwrap_or_default(),
+            revision_id: revision.id,
+            revision_version: revision.version,
+            status: revision.status.clone(),
+            file_count: revision.files.len(),
+            head_first: false,
+            values,
+        }
+    }
+
+    fn has_revision(&self) -> bool {
+        self.revision_id != 0
+    }
+
+    /// Identifies the line: a cell belongs to one revision of one head.
+    fn key(&self) -> String {
+        format!("{}|{}", self.document_id, self.revision_id)
+    }
+
+    fn text(&self, key: &str) -> String {
+        match key {
+            "wpsNo" => self.wps_no.clone(),
+            "subcontractor" => self.subcontractor.clone(),
+            "status" => self.status.clone(),
+            "files" => self.file_count.to_string(),
+            other => self.values.get(other).cloned().unwrap_or_default(),
+        }
+    }
+}
+
+/// One column of the sheet. `key` is the wire name of the field, so the commit
+/// can name it in the request without a second table to keep in step.
+struct Column {
+    key: &'static str,
+    header: &'static str,
+    width: f64,
+}
+
+const COLUMNS: &[Column] = &[
+    Column {
+        key: "wpsNo",
+        header: "WPS",
+        width: 130.0,
+    },
+    Column {
+        key: "revision",
+        header: "Rev",
+        width: 70.0,
+    },
+    Column {
+        key: "status",
+        header: "Status",
+        width: 110.0,
+    },
+    Column {
+        key: "title",
+        header: "Title",
+        width: 200.0,
+    },
+    Column {
+        key: "process",
+        header: "Process",
+        width: 130.0,
+    },
+    Column {
+        key: "discipline",
+        header: "Discipline",
+        width: 110.0,
+    },
+    Column {
+        key: "standardCode",
+        header: "Standard",
+        width: 120.0,
+    },
+    Column {
+        key: "position",
+        header: "Position",
+        width: 90.0,
+    },
+    Column {
+        key: "jointType",
+        header: "Joint type",
+        width: 110.0,
+    },
+    Column {
+        key: "baseMaterial",
+        header: "Base material",
+        width: 150.0,
+    },
+    Column {
+        key: "pNo",
+        header: "P-No",
+        width: 70.0,
+    },
+    Column {
+        key: "groupNo",
+        header: "Group No",
+        width: 80.0,
+    },
+    Column {
+        key: "thicknessRange",
+        header: "Thickness",
+        width: 110.0,
+    },
+    Column {
+        key: "odRange",
+        header: "OD range",
+        width: 100.0,
+    },
+    Column {
+        key: "backing",
+        header: "Backing",
+        width: 90.0,
+    },
+    Column {
+        key: "consumableRange",
+        header: "Consumable",
+        width: 120.0,
+    },
+    Column {
+        key: "preheat",
+        header: "Preheat",
+        width: 90.0,
+    },
+    Column {
+        key: "interpassTemperature",
+        header: "Interpass",
+        width: 100.0,
+    },
+    Column {
+        key: "pwht",
+        header: "PWHT",
+        width: 90.0,
+    },
+    Column {
+        key: "shieldingGas",
+        header: "Shielding gas",
+        width: 120.0,
+    },
+    Column {
+        key: "issuedDate",
+        header: "Issued",
+        width: 100.0,
+    },
+    Column {
+        key: "approvalDate",
+        header: "Approved",
+        width: 100.0,
+    },
+    Column {
+        key: "effectiveDate",
+        header: "Effective",
+        width: 100.0,
+    },
+    Column {
+        key: "issuer",
+        header: "Issuer",
+        width: 110.0,
+    },
+    Column {
+        key: "approver",
+        header: "Approver",
+        width: 110.0,
+    },
+    Column {
+        key: "notes",
+        header: "Remark",
+        width: 180.0,
+    },
+    Column {
+        key: "subcontractor",
+        header: "Subcontractor",
+        width: 120.0,
+    },
+    Column {
+        key: "files",
+        header: "Files",
+        width: 60.0,
+    },
+];
+
+/// Status and the file count are read-only: the first is moved by approve and
+/// obsolete, the second by attaching a file, never by typing.
+fn editable(key: &str) -> bool {
+    !matches!(key, "status" | "files")
+}
+
+/// The revision fields one edited cell carries, by column key.
+fn revision_fields(key: &str, value: &str) -> Result<WpsRevisionFields, String> {
+    fn date(value: &str, label: &str) -> Result<Option<NaiveDate>, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| format!("{label} must be a date (YYYY-MM-DD), got '{value}'."))
+    }
+    let text = Some(value.to_string());
+    Ok(match key {
+        "revision" => WpsRevisionFields {
+            revision: text,
+            ..Default::default()
+        },
+        "title" => WpsRevisionFields {
+            title: text,
+            ..Default::default()
+        },
+        "discipline" => WpsRevisionFields {
+            discipline: text,
+            ..Default::default()
+        },
+        "standardCode" => WpsRevisionFields {
+            standard_code: text,
+            ..Default::default()
+        },
+        "process" => WpsRevisionFields {
+            process: text,
+            ..Default::default()
+        },
+        "position" => WpsRevisionFields {
+            position: text,
+            ..Default::default()
+        },
+        "jointType" => WpsRevisionFields {
+            joint_type: text,
+            ..Default::default()
+        },
+        "baseMaterial" => WpsRevisionFields {
+            base_material: text,
+            ..Default::default()
+        },
+        "pNo" => WpsRevisionFields {
+            p_no: text,
+            ..Default::default()
+        },
+        "groupNo" => WpsRevisionFields {
+            group_no: text,
+            ..Default::default()
+        },
+        "thicknessRange" => WpsRevisionFields {
+            thickness_range: text,
+            ..Default::default()
+        },
+        "odRange" => WpsRevisionFields {
+            od_range: text,
+            ..Default::default()
+        },
+        "backing" => WpsRevisionFields {
+            backing: text,
+            ..Default::default()
+        },
+        "consumableRange" => WpsRevisionFields {
+            consumable_range: text,
+            ..Default::default()
+        },
+        "preheat" => WpsRevisionFields {
+            preheat: text,
+            ..Default::default()
+        },
+        "interpassTemperature" => WpsRevisionFields {
+            interpass_temperature: text,
+            ..Default::default()
+        },
+        "pwht" => WpsRevisionFields {
+            pwht: text,
+            ..Default::default()
+        },
+        "shieldingGas" => WpsRevisionFields {
+            shielding_gas: text,
+            ..Default::default()
+        },
+        "issuer" => WpsRevisionFields {
+            issuer: text,
+            ..Default::default()
+        },
+        "approver" => WpsRevisionFields {
+            approver: text,
+            ..Default::default()
+        },
+        "notes" => WpsRevisionFields {
+            notes: text,
+            ..Default::default()
+        },
+        "issuedDate" => WpsRevisionFields {
+            issued_date: date(value, "Issued")?,
+            ..Default::default()
+        },
+        "approvalDate" => WpsRevisionFields {
+            approval_date: date(value, "Approved")?,
+            ..Default::default()
+        },
+        "effectiveDate" => WpsRevisionFields {
+            effective_date: date(value, "Effective")?,
+            ..Default::default()
+        },
+        _ => return Err(format!("'{key}' is not a WPS field.")),
+    })
+}
+
+/// Queue one WPS write, send it, and reload the sheet.
+fn enqueue_write(
+    write: GridWrite,
+    request: Result<PendingRegisterWrite, serde_json::Error>,
+    success: &'static str,
+    saving: Signal<bool>,
+) {
+    let GridWrite {
+        client,
+        local,
+        on_error,
+        on_notice,
+        mut reload,
+        ..
+    } = write;
+    let mut saving = saving;
+    spawn(async move {
+        saving.set(true);
+        match request {
+            Ok(entry) => {
+                let key = entry.resource_key.clone();
+                if let Err(error) = local.enqueue(client.stamp_entry(entry.to_entry())).await {
+                    on_error.call(error.to_string());
+                } else if let Err(error) = client.drain_outbox(local.as_ref()).await {
+                    on_error.call(error.to_string());
+                } else {
+                    // `drain_outbox` returns Ok even when the server refused the
+                    // entry, so the queue is read back before any success is
+                    // announced: a refusal must not be reported as "Saved".
+                    let pending = local
+                        .pending_by_keys(std::slice::from_ref(&key))
+                        .await
+                        .unwrap_or_default();
+                    let keys = std::iter::once(key).collect();
+                    match grid::queue_outcome(&pending, &keys) {
+                        grid::QueueOutcome::Sent => on_notice.call(success.to_string()),
+                        grid::QueueOutcome::Waiting => on_notice.call(format!(
+                            "{success} It is saved on this computer and will be sent when the server is reachable."
+                        )),
+                        grid::QueueOutcome::Refused(message) => on_error.call(message),
+                    }
+                }
+            }
+            Err(error) => on_error.call(error.to_string()),
+        }
+        saving.set(false);
+        reload += 1;
     });
 }
 
-#[derive(Clone, PartialEq)]
-enum Editor {
-    Head(HeadDraft),
-    Revision(Box<RevisionDraft>),
-}
-
-#[derive(Clone, PartialEq)]
-struct HeadDraft {
-    id: Option<i64>,
-    version: i32,
-    wps_no: String,
-    subcontractor: String,
-}
-
-#[derive(Clone, PartialEq)]
-struct RevisionDraft {
-    document_id: i64,
-    id: Option<i64>,
-    version: i32,
-    /// The revision a NEW draft copies its untouched fields from.
-    source_id: Option<i64>,
-    revision: String,
-    title: String,
-    discipline: String,
-    standard_code: String,
-    process: String,
-    position: String,
-    joint_type: String,
-    base_material: String,
-    p_no: String,
-    group_no: String,
-    thickness_range: String,
-    od_range: String,
-    backing: String,
-    consumable_range: String,
-    preheat: String,
-    interpass_temperature: String,
-    pwht: String,
-    shielding_gas: String,
-    issued_date: String,
-    approval_date: String,
-    effective_date: String,
-    issuer: String,
-    approver: String,
-    notes: String,
-}
-
-fn text(value: Option<&String>) -> String {
-    value.cloned().unwrap_or_default()
-}
-
-fn date(value: Option<NaiveDate>) -> String {
-    value.map(|value| value.to_string()).unwrap_or_default()
-}
-
-impl RevisionDraft {
-    fn edit(document_id: i64, revision: &WpsRevisionDto) -> Self {
-        Self {
-            document_id,
-            id: Some(revision.id),
-            version: revision.version,
-            source_id: None,
-            revision: revision.revision.clone(),
-            title: revision.title.clone(),
-            discipline: text(revision.discipline.as_ref()),
-            standard_code: text(revision.standard_code.as_ref()),
-            process: text(revision.process.as_ref()),
-            position: text(revision.position.as_ref()),
-            joint_type: text(revision.joint_type.as_ref()),
-            base_material: text(revision.base_material.as_ref()),
-            p_no: text(revision.p_no.as_ref()),
-            group_no: text(revision.group_no.as_ref()),
-            thickness_range: text(revision.thickness_range.as_ref()),
-            od_range: text(revision.od_range.as_ref()),
-            backing: text(revision.backing.as_ref()),
-            consumable_range: text(revision.consumable_range.as_ref()),
-            preheat: text(revision.preheat.as_ref()),
-            interpass_temperature: text(revision.interpass_temperature.as_ref()),
-            pwht: text(revision.pwht.as_ref()),
-            shielding_gas: text(revision.shielding_gas.as_ref()),
-            issued_date: date(revision.issued_date),
-            approval_date: date(revision.approval_date),
-            effective_date: date(revision.effective_date),
-            issuer: text(revision.issuer.as_ref()),
-            approver: text(revision.approver.as_ref()),
-            notes: text(revision.notes.as_ref()),
-        }
+/// Commit the cell the keyboard is on, if it changed anything.
+fn commit_active(
+    write: GridWrite,
+    active: Signal<Option<ActiveCell>>,
+    draft: Signal<String>,
+    rows: Signal<Vec<WpsRow>>,
+    saving: Signal<bool>,
+) {
+    grid::fold_draft(active, draft);
+    let Some(cell) = active() else { return };
+    let mut active = active;
+    active.set(None);
+    if !cell.dirty() {
+        return;
     }
-
-    /// A NEW revision: the number starts empty, every other field copies the
-    /// revision supplied (or stays blank when the WPS has none yet).
-    fn fresh(document_id: i64, source: Option<&WpsRevisionDto>) -> Self {
-        match source {
-            None => Self {
-                document_id,
-                id: None,
-                version: 0,
-                source_id: None,
-                revision: String::new(),
-                title: String::new(),
-                discipline: String::new(),
-                standard_code: String::new(),
-                process: String::new(),
-                position: String::new(),
-                joint_type: String::new(),
-                base_material: String::new(),
-                p_no: String::new(),
-                group_no: String::new(),
-                thickness_range: String::new(),
-                od_range: String::new(),
-                backing: String::new(),
-                consumable_range: String::new(),
-                preheat: String::new(),
-                interpass_temperature: String::new(),
-                pwht: String::new(),
-                shielding_gas: String::new(),
-                issued_date: String::new(),
-                approval_date: String::new(),
-                effective_date: String::new(),
-                issuer: String::new(),
-                approver: String::new(),
-                notes: String::new(),
+    let Some(row) = rows().into_iter().find(|row| row.key() == cell.row) else {
+        return;
+    };
+    let project_code = write.project_code.clone();
+    let request = match cell.key.as_str() {
+        "wpsNo" | "subcontractor" => PendingRegisterWrite::update(
+            RegisterTarget::Wps,
+            Some(&project_code),
+            row.document_id,
+            &UpdateWpsDocumentRequest {
+                version: row.document_version,
+                wps_no: (cell.key == "wpsNo").then(|| cell.draft.clone()),
+                subcontractor: (cell.key == "subcontractor").then(|| cell.draft.clone()),
             },
-            Some(source) => {
-                let mut draft = Self::edit(document_id, source);
-                draft.id = None;
-                draft.version = 0;
-                draft.source_id = Some(source.id);
-                draft.revision = String::new();
-                draft
+        ),
+        key => match revision_fields(key, &cell.draft) {
+            Ok(fields) => PendingRegisterWrite::update(
+                RegisterTarget::WpsRevision,
+                Some(&project_code),
+                row.revision_id,
+                &UpdateWpsRevisionRequest {
+                    version: row.revision_version,
+                    fields,
+                },
+            ),
+            Err(message) => {
+                write.on_error.call(message);
+                return;
             }
-        }
-    }
-
-    fn to_fields(&self, on_error: EventHandler<String>) -> Option<WpsRevisionFields> {
-        fn parse(value: &str, label: &str) -> Result<Option<NaiveDate>, String> {
-            let value = value.trim();
-            if value.is_empty() {
-                return Ok(None);
-            }
-            NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .map(Some)
-                .map_err(|_| format!("{label} must be a date (YYYY-MM-DD), got '{value}'."))
-        }
-        let issued_date = match parse(&self.issued_date, "Issued date") {
-            Ok(value) => value,
-            Err(error) => {
-                on_error.call(error);
-                return None;
-            }
-        };
-        let approval_date = match parse(&self.approval_date, "Approval date") {
-            Ok(value) => value,
-            Err(error) => {
-                on_error.call(error);
-                return None;
-            }
-        };
-        let effective_date = match parse(&self.effective_date, "Effective date") {
-            Ok(value) => value,
-            Err(error) => {
-                on_error.call(error);
-                return None;
-            }
-        };
-        Some(WpsRevisionFields {
-            revision: Some(self.revision.clone()),
-            title: Some(self.title.clone()),
-            discipline: Some(self.discipline.clone()),
-            standard_code: Some(self.standard_code.clone()),
-            process: Some(self.process.clone()),
-            position: Some(self.position.clone()),
-            joint_type: Some(self.joint_type.clone()),
-            base_material: Some(self.base_material.clone()),
-            p_no: Some(self.p_no.clone()),
-            group_no: Some(self.group_no.clone()),
-            thickness_range: Some(self.thickness_range.clone()),
-            od_range: Some(self.od_range.clone()),
-            backing: Some(self.backing.clone()),
-            consumable_range: Some(self.consumable_range.clone()),
-            preheat: Some(self.preheat.clone()),
-            interpass_temperature: Some(self.interpass_temperature.clone()),
-            pwht: Some(self.pwht.clone()),
-            shielding_gas: Some(self.shielding_gas.clone()),
-            issued_date,
-            approval_date,
-            effective_date,
-            issuer: Some(self.issuer.clone()),
-            approver: Some(self.approver.clone()),
-            notes: Some(self.notes.clone()),
-        })
-    }
-}
-
-const TEXT_FIELDS: [(&str, &str); 18] = [
-    ("discipline", "Discipline"),
-    ("standard_code", "Standard"),
-    ("process", "Process (e.g. GTAW/FCAW)"),
-    ("position", "Position"),
-    ("joint_type", "Joint type"),
-    ("base_material", "Base material"),
-    ("p_no", "P-No"),
-    ("group_no", "Group No"),
-    ("thickness_range", "Thickness range"),
-    ("od_range", "OD range"),
-    ("backing", "Backing"),
-    ("consumable_range", "Consumable range"),
-    ("preheat", "Preheat"),
-    ("interpass_temperature", "Interpass temperature"),
-    ("pwht", "PWHT"),
-    ("shielding_gas", "Shielding gas"),
-    ("issuer", "Issuer"),
-    ("approver", "Approver"),
-];
-
-const DATE_FIELDS: [(&str, &str); 3] = [
-    ("issued_date", "Issued"),
-    ("approval_date", "Approved"),
-    ("effective_date", "Effective"),
-];
-
-fn field(draft: &RevisionDraft, key: &str) -> String {
-    match key {
-        "revision" => draft.revision.clone(),
-        "title" => draft.title.clone(),
-        "discipline" => draft.discipline.clone(),
-        "standard_code" => draft.standard_code.clone(),
-        "process" => draft.process.clone(),
-        "position" => draft.position.clone(),
-        "joint_type" => draft.joint_type.clone(),
-        "base_material" => draft.base_material.clone(),
-        "p_no" => draft.p_no.clone(),
-        "group_no" => draft.group_no.clone(),
-        "thickness_range" => draft.thickness_range.clone(),
-        "od_range" => draft.od_range.clone(),
-        "backing" => draft.backing.clone(),
-        "consumable_range" => draft.consumable_range.clone(),
-        "preheat" => draft.preheat.clone(),
-        "interpass_temperature" => draft.interpass_temperature.clone(),
-        "pwht" => draft.pwht.clone(),
-        "shielding_gas" => draft.shielding_gas.clone(),
-        "issued_date" => draft.issued_date.clone(),
-        "approval_date" => draft.approval_date.clone(),
-        "effective_date" => draft.effective_date.clone(),
-        "issuer" => draft.issuer.clone(),
-        "approver" => draft.approver.clone(),
-        "notes" => draft.notes.clone(),
-        _ => String::new(),
-    }
-}
-
-fn set_field(draft: &mut RevisionDraft, key: &str, value: String) {
-    match key {
-        "revision" => draft.revision = value,
-        "title" => draft.title = value,
-        "discipline" => draft.discipline = value,
-        "standard_code" => draft.standard_code = value,
-        "process" => draft.process = value,
-        "position" => draft.position = value,
-        "joint_type" => draft.joint_type = value,
-        "base_material" => draft.base_material = value,
-        "p_no" => draft.p_no = value,
-        "group_no" => draft.group_no = value,
-        "thickness_range" => draft.thickness_range = value,
-        "od_range" => draft.od_range = value,
-        "backing" => draft.backing = value,
-        "consumable_range" => draft.consumable_range = value,
-        "preheat" => draft.preheat = value,
-        "interpass_temperature" => draft.interpass_temperature = value,
-        "pwht" => draft.pwht = value,
-        "shielding_gas" => draft.shielding_gas = value,
-        "issued_date" => draft.issued_date = value,
-        "approval_date" => draft.approval_date = value,
-        "effective_date" => draft.effective_date = value,
-        "issuer" => draft.issuer = value,
-        "approver" => draft.approver = value,
-        "notes" => draft.notes = value,
-        _ => {}
-    }
+        },
+    };
+    enqueue_write(write, request, "Saved.", saving);
 }
 
 #[component]
@@ -390,31 +525,31 @@ pub fn Wps(
     #[props(!default)] on_error: EventHandler<String>,
     #[props(!default)] on_notice: EventHandler<String>,
 ) -> Element {
-    let mut rows = use_signal(Vec::<WpsListRow>::new);
-    let mut selected = use_signal(|| None::<WpsDocumentDto>);
-    let mut usage = use_signal(Vec::<WpsUsageJoint>::new);
-    let mut review_groups = use_signal(Vec::<WpsReviewGroup>::new);
-    let mut review_open = use_signal(|| false);
-    let mut chosen = use_signal(BTreeMap::<String, String>::new);
-    let mut editor = use_signal(|| None::<Editor>);
-    let saving = use_signal(|| false);
+    let mut rows = use_signal(Vec::<WpsRow>::new);
     let mut loading = use_signal(|| true);
     let mut reload = use_signal(|| 0u32);
-    let load_code = project_code.clone();
-    let folder = use_signal(|| ExportFolder(None));
-    let exporting = use_signal(|| false);
-    let mut importing = use_signal(|| false);
+    let mut active = use_signal(|| None::<ActiveCell>);
+    let mut draft = use_signal(String::new);
+    let saving = use_signal(|| false);
     let mut filter_q = use_signal(String::new);
     let mut filter_status = use_signal(String::new);
     let mut filter_process = use_signal(String::new);
     let mut filter_discipline = use_signal(String::new);
+    // The two small dialogs: a new head, and a new revision copied from a row.
+    let mut creating = use_signal(|| false);
+    let mut new_wps_no = use_signal(String::new);
+    let mut new_subcontractor = use_signal(String::new);
+    let mut cloning = use_signal(|| None::<WpsRow>);
+    let mut new_revision = use_signal(String::new);
+    let mut new_title = use_signal(String::new);
+    // The line whose "…" menu is open. The menu is a fixed panel outside the
+    // grid's scroll box, so it is never clipped by the table.
+    let mut menu_row = use_signal(|| None::<WpsRow>);
+    let folder = use_signal(|| ExportFolder(None));
+    let exporting = use_signal(|| false);
+    let mut importing = use_signal(|| false);
 
-    // Typing in a filter re-runs the effect on every keystroke. Firing a read
-    // per key would be two requests per letter, and two answers in flight can
-    // land out of order: the run for "WPS-" could overwrite the run for
-    // "WPS-1". Each run therefore arms a short timer and only the newest one
-    // may hit the server when it wakes.
-    let filter_tick = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u32)));
+    let load_code = project_code.clone();
     use_effect(move || {
         let _tick = reload();
         let code = load_code.clone();
@@ -428,17 +563,7 @@ pub fn Wps(
             ("process", filter_process()),
             ("discipline", filter_discipline()),
         ];
-        let mine = {
-            let next = filter_tick.get() + 1;
-            filter_tick.set(next);
-            next
-        };
-        let filter_tick = filter_tick.clone();
         spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if filter_tick.get() != mine {
-                return;
-            }
             loading.set(true);
             let mut path = format!(
                 "/api/v1/projects/{}/wps?page=1&pageSize=200",
@@ -449,86 +574,70 @@ pub fn Wps(
                     path.push_str(&format!("&{key}={}", urlencoding::encode(value.trim())));
                 }
             }
-            match client
+            let flat = match client
                 .cached_get::<PagedResult<WpsListRow>>(local.as_ref(), &path)
                 .await
             {
-                Ok(read) => rows.set(read.data.items),
-                Err(error) => on_error.call(error.to_string()),
-            }
-            // The review queue is a second read: a failure here must not hide
-            // the register, so it leaves the previous groups alone.
-            let review_path = format!("/api/v1/projects/{}/wps-review", urlencoding::encode(&code));
-            if let Ok(groups) = client.get::<Vec<WpsReviewGroup>>(&review_path).await {
-                review_groups.set(groups);
-            }
+                Ok(read) => {
+                    let mut flat = Vec::new();
+                    // One read per head: the list only carries the displayed
+                    // revision, and the sheet shows every revision of it.
+                    for head in read.data.items {
+                        match client.wps_document(head.id).await {
+                            Ok(document) => {
+                                let first = flat.len();
+                                if document.revisions.is_empty() {
+                                    flat.push(WpsRow::head_only(&document, true));
+                                } else {
+                                    for revision in &document.revisions {
+                                        flat.push(WpsRow::from_document(&document, revision));
+                                    }
+                                    if let Some(row) = flat.get_mut(first) {
+                                        row.head_first = true;
+                                    }
+                                }
+                            }
+                            Err(error) => on_error.call(error.to_string()),
+                        }
+                    }
+                    flat
+                }
+                Err(error) => {
+                    on_error.call(error.to_string());
+                    Vec::new()
+                }
+            };
+            rows.set(flat);
             loading.set(false);
         });
     });
 
-    let ui = WriteUi {
+    let write = GridWrite::new(
+        api.read().clone(),
+        store.read().clone(),
+        project_code.clone(),
         on_error,
         on_notice,
         reload,
-        selected,
-        usage,
-        editor,
-        saving,
-    };
+    );
 
-    let open = move |id: i64| {
-        let client = api.read().clone();
-        spawn(async move {
-            match client.wps_document(id).await {
-                Ok(document) => selected.set(Some(document)),
-                Err(error) => on_error.call(error.to_string()),
-            }
-            match client
-                .get::<Vec<WpsUsageJoint>>(&format!("/api/v1/wps/{id}/usage"))
-                .await
-            {
-                Ok(list) => usage.set(list),
-                Err(error) => on_error.call(error.to_string()),
-            }
-        });
-    };
-
-    let approved_options: Vec<(String, String)> = rows()
-        .iter()
-        .filter(|row| row.status.as_deref() == Some("Approved"))
-        .filter_map(|row| {
-            Some((
-                row.revision_id?.to_string(),
-                format!(
-                    "{} · Rev {}",
-                    row.wps_no,
-                    row.revision.clone().unwrap_or_default()
-                ),
-            ))
-        })
-        .collect();
-    let pending_review: i64 = review_groups().iter().map(|group| group.joint_count).sum();
+    let active_cell = active();
+    let active_row = active_cell.as_ref().map(|cell| cell.row.clone());
 
     rsx! {
         div { class: "page",
             PageHead {
                 title: "WPS".to_string(),
                 sub: Some(format!(
-                    "{project_code} · {} WPS · QC approves one revision per WPS",
+                    "{project_code} · {} revision line(s) · edit any cell",
                     rows().len()
                 )),
                 button {
-                    // The one action of this screen: everything else here is a
-                    // file or a refresh, and four identical buttons made none of
-                    // them read as the way in.
                     class: "btn primary",
                     onclick: move |_| {
-                        editor.set(Some(Editor::Head(HeadDraft {
-                            id: None,
-                            version: 0,
-                            wps_no: String::new(),
-                            subcontractor: String::new(),
-                        })));
+                        new_wps_no.set(String::new());
+                        new_subcontractor.set(String::new());
+                        creating.set(true);
                     },
                     "New WPS"
                 }
@@ -603,16 +712,9 @@ pub fn Wps(
                     },
                     "Export .xlsx"
                 }
-                button {
-                    class: "btn",
-                    onclick: move |_| reload += 1,
-                    "Refresh"
-                }
+                button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
             }
 
-            // `.toolbar` is the app's row for search boxes, selects and toggles:
-            // it gives every `.inp` one width rule and one height, so the three
-            // text filters cannot drift away from the select and the button.
             div { class: "toolbar",
                 input {
                     class: "inp",
@@ -654,142 +756,6 @@ pub fn Wps(
                 }
             }
 
-            if pending_review > 0 {
-                div { class: "banner", role: "status",
-                    span { class: "dot", "aria-hidden": "true" }
-                    span {
-                        if pending_review == 1 {
-                            "1 joint carries a WPS number that matches no approved WPS."
-                        } else {
-                            "{pending_review} joints carry a WPS number that matches no approved WPS."
-                        }
-                    }
-                    button {
-                        class: "btn sm",
-                        onclick: move |_| review_open.set(!review_open()),
-                        if review_open() { "Hide" } else { "Review" }
-                    }
-                }
-            }
-
-            if review_open() && !review_groups().is_empty() {
-                div { class: "card",
-                    header {
-                        h2 { "WPS review" }
-                        p { class: "hint",
-                            "Assign an approved revision to every joint waiting on a raw WPS number."
-                        }
-                    }
-                    // No .tbl-wrap here: its scroll box would clip the Select
-                    // popover on the last row, and four short columns never
-                    // need a scrollbar.
-                    table { class: "tbl",
-                        thead { tr {
-                            th { "WPS in weld map" }
-                                th { "Joints" }
-                                th { "Link to" }
-                                th { "" }
-                            } }
-                            tbody {
-                                for group in review_groups() {
-                                    tr { key: "{group.wps_no_raw}",
-                                        td { class: "mono", "{group.wps_no_raw}" }
-                                        td { class: "num", "{group.joint_count}" }
-                                        td {
-                                            // The app's own dropdown, not the
-                                            // platform one: same control as the
-                                            // status filter above, same 32px row
-                                            // height as the Assign beside it.
-                                            crate::ui::Select {
-                                                value: chosen().get(&group.wps_no_raw).cloned().unwrap_or_default(),
-                                                options: {
-                                                    let mut options = vec![(String::new(), "Choose a WPS…".to_string())];
-                                                    options.extend(approved_options.iter().cloned());
-                                                    options
-                                                },
-                                                on_change: {
-                                                    let raw = group.wps_no_raw.clone();
-                                                    move |value| {
-                                                        let mut next = chosen();
-                                                        next.insert(raw.clone(), value);
-                                                        chosen.set(next);
-                                                    }
-                                                },
-                                            }
-                                        }
-                                        td { class: "action-cell",
-                                            button {
-                                                class: "btn sm",
-                                                // Nothing to assign yet: a live
-                                                // button that can only produce an
-                                                // error toast teaches the wrong
-                                                // thing on the first click.
-                                                disabled: chosen().get(&group.wps_no_raw).is_none_or(|value| value.is_empty()),
-                                                onclick: {
-                                                    let raw = group.wps_no_raw.clone();
-                                                    let client = api.read().clone();
-                                                    let local = store.read().clone();
-                                                    let code = project_code.clone();
-                                                    move |_| {
-                                                        let Some(revision_id) = chosen()
-                                                            .get(&raw)
-                                                            .and_then(|value| value.parse::<i64>().ok())
-                                                        else {
-                                                            on_error.call("Choose a WPS revision first.".into());
-                                                            return;
-                                                        };
-                                                        let request = ResolveWpsReviewRequest {
-                                                            wps_no_raw: raw.clone(),
-                                                            revision_id,
-                                                        };
-                                                        let body = match serde_json::to_vec(&request) {
-                                                            Ok(body) => body,
-                                                            Err(error) => {
-                                                                on_error.call(error.to_string());
-                                                                return;
-                                                            }
-                                                        };
-                                                        let path = format!(
-                                                            "/api/v1/projects/{}/wps-review:resolve",
-                                                            urlencoding::encode(&code)
-                                                        );
-                                                        let client = client.clone();
-                                                        let local = local.clone();
-                                                        let code = code.clone();
-                                                        let raw = raw.clone();
-                                                        spawn(async move {
-                                                            match client
-                                                                .send_or_queue::<serde_json::Value>(
-                                                                    local.as_ref(),
-                                                                    "POST",
-                                                                    &path,
-                                                                    &body,
-                                                                    Some(&code),
-                                                                    None,
-                                                                )
-                                                                .await
-                                                            {
-                                                                Ok(_) => {
-                                                                    on_notice.call(format!(
-                                                                        "Linked the joints waiting for WPS {raw}."
-                                                                    ));
-                                                                    reload += 1;
-                                                                }
-                                                                Err(error) => on_error.call(error.to_string()),
-                                                            }
-                                                        });
-                                                    }
-                                                },
-                                                "Assign"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                }
-            }
-
             if loading() {
                 div { class: "card", SkeletonRows { rows: 6 } }
             } else if rows().is_empty() {
@@ -800,528 +766,140 @@ pub fn Wps(
                     }
                 }
             } else {
-                div { class: "card",
-                    div { class: "tbl-wrap",
-                        table { class: "tbl tbl-wide",
+                div { class: "card dc-grid-card",
+                    div {
+                        class: "dc-scroll",
+                        tabindex: "0",
+                        // Enter commits the cell and Escape drops it, exactly
+                        // like leaving the field with the mouse.
+                        onkeydown: {
+                            let write = write.clone();
+                            move |event: KeyboardEvent| match event.key() {
+                                Key::Enter => {
+                                    event.prevent_default();
+                                    commit_active(write.clone(), active, draft, rows, saving);
+                                }
+                                Key::Escape => active.set(None),
+                                _ => {}
+                            }
+                        },
+                        table { class: "tbl data-control-table wps-grid",
                             thead { tr {
-                                th { "WPS" }
-                                th { "Rev" }
-                                th { "Process" }
-                                th { "Discipline" }
-                                th { "Subcontractor" }
-                                th { "Status" }
-                                th { "Files" }
-                                th { "Remark" }
+                                for column in COLUMNS {
+                                    th {
+                                        key: "{column.key}",
+                                        scope: "col",
+                                        style: "width:{column.width}px;min-width:{column.width}px;max-width:{column.width}px",
+                                        "{column.header}"
+                                    }
+                                }
+                                th { class: "action-head", "Actions" }
                             } }
                             tbody {
                                 for row in rows() {
-                                    tr {
-                                        key: "{row.id}",
-                                        onclick: {
-                                            let id = row.id;
-                                            move |_| open(id)
-                                        },
-                                        td { class: "mono", "{row.wps_no}" }
-                                        td { {or_dash(row.revision.as_ref())} }
-                                        td { {or_dash(row.process.as_ref())} }
-                                        td { {or_dash(row.discipline.as_ref())} }
-                                        td { {or_dash(row.subcontractor.as_ref())} }
-                                        td {
-                                            Pill {
-                                                tone: status_tone(row.status.as_ref()).to_string(),
-                                                label: row.status.clone().unwrap_or_else(|| "No revision".into()),
-                                            }
-                                        }
-                                        td { class: "num", "{row.file_count}" }
-                                        td { {or_dash(row.remark.as_ref())} }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(document) = selected() {
-                WpsDetail {
-                    document,
-                    ui,
-                    api,
-                    store,
-                    project_code: project_code.clone(),
-                    usage: usage(),
-                    on_close: move |_| selected.set(None),
-                }
-            }
-
-            match editor() {
-                Some(Editor::Head(draft)) => rsx! {
-                    HeadEditor {
-                        key: "{draft.id:?}",
-                        initial: draft,
-                        saving: saving(),
-                        on_save: move |draft: HeadDraft| {
-                            let client = api.read().clone();
-                            let local = store.read().clone();
-                            let write = match draft.id {
-                                None => PendingRegisterWrite::create(
-                                    RegisterTarget::Wps,
-                                    Some(&project_code),
-                                    None,
-                                    &CreateWpsDocumentRequest {
-                                        wps_no: draft.wps_no.clone(),
-                                        subcontractor: non_empty(&draft.subcontractor),
-                                    },
-                                ),
-                                Some(id) => PendingRegisterWrite::update(
-                                    RegisterTarget::Wps,
-                                    Some(&project_code),
-                                    id,
-                                    &UpdateWpsDocumentRequest {
-                                        version: draft.version,
-                                        wps_no: Some(draft.wps_no.clone()),
-                                        subcontractor: Some(draft.subcontractor.clone()),
-                                    },
-                                ),
-                            };
-                            enqueue_write(client, local, write, ui, draft.id);
-                        },
-                        on_cancel: move |_| editor.set(None),
-                    }
-                },
-                Some(Editor::Revision(draft)) => rsx! {
-                    RevisionEditor {
-                        key: "{draft.id:?}-{draft.source_id:?}",
-                        initial: *draft,
-                        saving: saving(),
-                        on_save: move |draft: RevisionDraft| {
-                            let Some(fields) = draft.to_fields(on_error) else { return };
-                            let client = api.read().clone();
-                            let local = store.read().clone();
-                            let write = match draft.id {
-                                None => PendingRegisterWrite::create(
-                                    RegisterTarget::WpsRevision,
-                                    Some(&project_code),
-                                    Some(draft.document_id),
-                                    &CreateWpsRevisionRequest {
-                                        clone_from_revision_id: draft.source_id,
-                                        fields,
-                                    },
-                                ),
-                                Some(id) => PendingRegisterWrite::update(
-                                    RegisterTarget::WpsRevision,
-                                    Some(&project_code),
-                                    id,
-                                    &UpdateWpsRevisionRequest {
-                                        version: draft.version,
-                                        fields,
-                                    },
-                                ),
-                            };
-                            enqueue_write(client, local, write, ui, Some(draft.document_id));
-                        },
-                        on_cancel: move |_| editor.set(None),
-                    }
-                },
-                None => rsx! {},
-            }
-        }
-    }
-}
-
-fn non_empty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-/// Pick one file and upload it. File bytes are deliberately outside the
-/// outbox, so this is online-only and says so through the ordinary error path.
-fn attach_file(
-    client: Arc<WmsApi>,
-    local: Arc<SqliteStore>,
-    mut ui: WriteUi,
-    revision_id: i64,
-    kind: &'static str,
-) {
-    let dialog = if kind == "PrimaryPdf" {
-        rfd::FileDialog::new().add_filter("PDF", &["pdf"])
-    } else {
-        rfd::FileDialog::new()
-    };
-    let Some(picked) = dialog.pick_file() else {
-        return;
-    };
-    let Some(name) = picked
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(str::to_string)
-    else {
-        ui.on_error
-            .call("The selected file has no usable name.".into());
-        return;
-    };
-    let bytes = match std::fs::read(&picked) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            ui.on_error
-                .call(format!("The file could not be read: {error}"));
-            return;
-        }
-    };
-    spawn(async move {
-        let path = format!("/api/v1/wps/revisions/{revision_id}/files?kind={kind}");
-        match client
-            .upload_file::<WpsDocumentDto>(local.as_ref(), &path, &name, bytes)
-            .await
-        {
-            Ok(document) => {
-                ui.selected.set(Some(document));
-                ui.reload += 1;
-            }
-            Err(error) => ui.on_error.call(error.to_string()),
-        }
-    });
-}
-
-#[component]
-fn WpsDetail(
-    document: WpsDocumentDto,
-    ui: WriteUi,
-    api: ReadSignal<Arc<WmsApi>>,
-    store: ReadSignal<Arc<SqliteStore>>,
-    project_code: String,
-    usage: Vec<WpsUsageJoint>,
-    #[props(!default)] on_close: EventHandler<()>,
-) -> Element {
-    let revisions = document.revisions.clone();
-    let links = usage.clone();
-    let document_id = document.id;
-    let latest = revisions.iter().max_by_key(|revision| revision.id).cloned();
-    let head = document.clone();
-
-    rsx! {
-        div { class: "card",
-            header {
-                div {
-                    h2 { "{document.wps_no}" }
-                    p { class: "hint",
-                        {document.subcontractor.clone().unwrap_or_else(|| "Made in-house".into())}
-                    }
-                }
-                div { class: "filters",
-                    button {
-                        class: "btn sm",
-                        onclick: {
-                            let head = head.clone();
-                            move |_| {
-                                ui.editor.set(Some(Editor::Head(HeadDraft {
-                                    id: Some(head.id),
-                                    version: head.version,
-                                    wps_no: head.wps_no.clone(),
-                                    subcontractor: head.subcontractor.clone().unwrap_or_default(),
-                                })));
-                            }
-                        },
-                        "Edit WPS"
-                    }
-                    button {
-                        class: "btn sm",
-                        onclick: {
-                            let client = api.read().clone();
-                            let local = store.read().clone();
-                            let code = project_code.clone();
-                            move |_| {
-                                let write = PendingRegisterWrite::delete(
-                                    RegisterTarget::Wps,
-                                    Some(&code),
-                                    document_id,
-                                    head.version,
-                                );
-                                enqueue_write(client.clone(), local.clone(), write, ui, None);
-                            }
-                        },
-                        "Delete WPS"
-                    }
-                    button {
-                        class: "btn sm",
-                        onclick: move |_| {
-                            ui.editor.set(Some(Editor::Revision(Box::new(RevisionDraft::fresh(
-                                document_id,
-                                latest.as_ref(),
-                            )))));
-                        },
-                        "New revision"
-                    }
-                    button { class: "btn sm", onclick: move |_| on_close.call(()), "Close" }
-                }
-            }
-            div { class: "card-body", style: "display:flex;flex-direction:column;gap:16px",
-                if revisions.is_empty() {
-                    EmptyState {
-                        title: "No revision yet".to_string(),
-                        detail: Some("This WPS head has no live revision.".to_string()),
-                    }
-                }
-                for revision in revisions {
-                    RevisionCard {
-                        key: "{revision.id}",
-                        revision: revision.clone(),
-                        document_id,
-                        ui,
-                        api,
-                        store,
-                        project_code: project_code.clone(),
-                    }
-                }
-                div {
-                    p { class: "page-sub", "Where used ({links.len()})" }
-                    if links
-                        .iter()
-                        .any(|link| link.revision_status.as_deref() == Some("Obsolete"))
-                    {
-                        div { class: "banner", role: "status",
-                            span { class: "dot", "aria-hidden": "true" }
-                            span { "Some joints cite an Obsolete revision of this WPS." }
-                        }
-                    }
-                    if links.is_empty() {
-                        p { class: "page-sub", "No joint uses this WPS yet." }
-                    } else {
-                        table { class: "tbl",
-                            thead { tr {
-                                th { "Drawing" }
-                                th { "Joint" }
-                                th { "Rev" }
-                                th { "Status" }
-                            } }
-                            tbody {
-                                for link in links {
-                                    tr { key: "{link.drawing_no}/{link.joint_no}",
-                                        td { class: "mono", "{link.drawing_no}" }
-                                        td { class: "mono", "{link.joint_no}" }
-                                        td { {link.revision.clone().unwrap_or_else(|| "—".into())} }
-                                        td {
-                                            Pill {
-                                                tone: status_tone(link.revision_status.as_ref()).to_string(),
-                                                label: link.revision_status.clone().unwrap_or_else(|| "—".into()),
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn RevisionCard(
-    revision: WpsRevisionDto,
-    document_id: i64,
-    ui: WriteUi,
-    api: ReadSignal<Arc<WmsApi>>,
-    store: ReadSignal<Arc<SqliteStore>>,
-    project_code: String,
-) -> Element {
-    let files = revision.files.clone();
-    let row = revision.clone();
-    let code = project_code.clone();
-    let folder = use_signal(|| ExportFolder(None));
-    let exporting = use_signal(|| false);
-
-    rsx! {
-        div { style: "border:1px solid var(--border);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:12px",
-            div { class: "card-top",
-                div {
-                    span { class: "card-joint", "Rev {revision.revision}" }
-                    span { class: "card-sub", " {revision.title}" }
-                }
-                div { class: "filters",
-                    Pill {
-                        tone: status_tone(Some(&revision.status)).to_string(),
-                        label: revision.status.clone(),
-                    }
-                    if revision.status == "Draft" {
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let row = row.clone();
-                                move |_| ui.editor.set(Some(Editor::Revision(Box::new(RevisionDraft::edit(document_id, &row)))))
-                            },
-                            "Edit"
-                        }
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let row = row.clone();
-                                let client = api.read().clone();
-                                let local = store.read().clone();
-                                let code = code.clone();
-                                move |_| {
-                                    let write = PendingRegisterWrite::action(
-                                        RegisterTarget::WpsRevision,
-                                        Some(&code),
-                                        row.id,
-                                        "approve",
-                                        &WpsRevisionActionRequest { version: row.version },
-                                    );
-                                    enqueue_write(client.clone(), local.clone(), write, ui, Some(document_id));
-                                }
-                            },
-                            "Approve"
-                        }
-                    }
-                    if revision.status == "Approved" {
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let row = row.clone();
-                                let client = api.read().clone();
-                                let local = store.read().clone();
-                                let code = code.clone();
-                                move |_| {
-                                    let write = PendingRegisterWrite::action(
-                                        RegisterTarget::WpsRevision,
-                                        Some(&code),
-                                        row.id,
-                                        "obsolete",
-                                        &WpsRevisionActionRequest { version: row.version },
-                                    );
-                                    enqueue_write(client.clone(), local.clone(), write, ui, Some(document_id));
-                                }
-                            },
-                            "Obsolete"
-                        }
-                    }
-                    if revision.status != "Approved" {
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let row = row.clone();
-                                let client = api.read().clone();
-                                let local = store.read().clone();
-                                let code = code.clone();
-                                move |_| {
-                                    let write = PendingRegisterWrite::delete(
-                                        RegisterTarget::WpsRevision,
-                                        Some(&code),
-                                        row.id,
-                                        row.version,
-                                    );
-                                    enqueue_write(client.clone(), local.clone(), write, ui, Some(document_id));
-                                }
-                            },
-                            "Delete"
-                        }
-                    }
-                }
-            }
-            div { class: "grid2",
-                Field { label: "Process", value: revision.process.clone() }
-                Field { label: "Discipline", value: revision.discipline.clone() }
-                Field { label: "Standard", value: revision.standard_code.clone() }
-                Field { label: "Position", value: revision.position.clone() }
-                Field { label: "Joint type", value: revision.joint_type.clone() }
-                Field { label: "Base material", value: revision.base_material.clone() }
-                Field { label: "P-No", value: revision.p_no.clone() }
-                Field { label: "Group No", value: revision.group_no.clone() }
-                Field { label: "Thickness range", value: revision.thickness_range.clone() }
-                Field { label: "OD range", value: revision.od_range.clone() }
-                Field { label: "Consumable range", value: revision.consumable_range.clone() }
-                Field { label: "Backing", value: revision.backing.clone() }
-                Field { label: "Preheat", value: revision.preheat.clone() }
-                Field { label: "Interpass", value: revision.interpass_temperature.clone() }
-                Field { label: "PWHT", value: revision.pwht.clone() }
-                Field { label: "Shielding gas", value: revision.shielding_gas.clone() }
-                Field { label: "Issued", value: Some(date_text(revision.issued_date)) }
-                Field { label: "Approved", value: Some(date_text(revision.approval_date)) }
-                Field { label: "Effective", value: Some(date_text(revision.effective_date)) }
-                Field { label: "Issuer", value: revision.issuer.clone() }
-                Field { label: "Approver", value: revision.approver.clone() }
-                Field { label: "Remark", value: revision.notes.clone() }
-            }
-            div {
-                div { class: "filters",
-                    p { class: "page-sub", "Files ({files.len()})" }
-                    if !files.iter().any(|file| file.kind == "PrimaryPdf") {
-                        button {
-                            class: "btn sm",
-                            onclick: {
-                                let client = api.read().clone();
-                                let local = store.read().clone();
-                                let revision_id = revision.id;
-                                move |_| attach_file(client.clone(), local.clone(), ui, revision_id, "PrimaryPdf")
-                            },
-                            "Attach PDF"
-                        }
-                    }
-                    button {
-                        class: "btn sm",
-                        onclick: {
-                            let client = api.read().clone();
-                            let local = store.read().clone();
-                            let revision_id = revision.id;
-                            move |_| attach_file(client.clone(), local.clone(), ui, revision_id, "Supporting")
-                        },
-                        "Attach file"
-                    }
-                }
-                if files.is_empty() {
-                    p { class: "page-sub", "No file attached." }
-                } else {
-                    table { class: "tbl",
-                        thead { tr {
-                            th { "Kind" }
-                            th { "Name" }
-                            th { "Size" }
-                            th { "SHA-256" }
-                            th { "" }
-                        } }
-                        tbody {
-                            for file in files {
-                                tr { key: "{file.id}",
-                                    td { "{file.kind}" }
-                                    td { "{file.original_name}" }
-                                    td { class: "num", "{file.size_bytes}" }
-                                    td { class: "mono", "{file.sha256}" }
-                                    td { class: "action-cell",
-                                        button {
-                                            class: "btn sm",
-                                            onclick: {
-                                                let client = api.read().clone();
-                                                let path = format!("/api/v1/wps/files/{}/content", file.id);
-                                                move |_| crate::files::save_download(
-                                                    client.clone(),
-                                                    path.clone(),
-                                                    folder,
-                                                    exporting,
-                                                    ui.on_notice,
-                                                    ui.on_error,
-                                                )
-                                            },
-                                            "Download"
-                                        }
-                                        button {
-                                            class: "btn sm",
-                                            onclick: {
-                                                let client = api.read().clone();
-                                                let local = store.read().clone();
-                                                let code = code.clone();
-                                                let file_id = file.id;
-                                                move |_| {
-                                                    let write = PendingRegisterWrite::delete(
-                                                        RegisterTarget::WpsFile,
-                                                        Some(&code),
-                                                        file_id,
-                                                        0,
-                                                    );
-                                                    enqueue_write(client.clone(), local.clone(), write, ui, Some(document_id));
+                                    {
+                                        let row_key = row.key();
+                                        let row_for_cells = row.clone();
+                                        rsx! {
+                                            tr {
+                                                key: "{row_key}",
+                                                class: if active_row.as_deref() == Some(row_key.as_str()) { "dc-active-row" } else { "" },
+                                                for column in COLUMNS {
+                                                    {
+                                                        let key = column.key.to_string();
+                                                        let value = row_for_cells.text(column.key);
+                                                        let is_active = active_cell
+                                                            .as_ref()
+                                                            .is_some_and(|cell| cell.row == row_key && cell.key == key);
+                                                        let is_editing = is_active
+                                                            && active_cell.as_ref().is_some_and(|cell| cell.editing);
+                                                        let input_value = if is_editing {
+                                                            active_cell.as_ref().map(|cell| cell.draft.clone()).unwrap_or_default()
+                                                        } else {
+                                                            value.clone()
+                                                        };
+                                                        let row_for_click = row_for_cells.clone();
+                                                        let key_for_click = key.clone();
+                                                        let value_for_click = value.clone();
+                                                        // Without a revision only the head's own cells are editable.
+                                                        let can_edit = editable(column.key)
+                                                            && (row_for_cells.has_revision()
+                                                                || matches!(column.key, "wpsNo" | "subcontractor"));
+                                                        rsx! {
+                                                            td {
+                                                                key: "{key}",
+                                                                class: "wps-td",
+                                                                style: "width:{column.width}px;min-width:{column.width}px;max-width:{column.width}px",
+                                                                if column.key == "status" {
+                                                                    div { class: "dc-cell ro", role: "gridcell",
+                                                                        Pill {
+                                                                            tone: status_tone(&row_for_cells.status).to_string(),
+                                                                            label: row_for_cells.status.clone(),
+                                                                        }
+                                                                    }
+                                                                } else if is_active {
+                                                                    grid::ActiveCellInput {
+                                                                        value: input_value,
+                                                                        can_edit,
+                                                                        editing: is_editing,
+                                                                        title: value.clone(),
+                                                                        draft,
+                                                                        on_click: move |_| {
+                                                                            if !can_edit {
+                                                                                return;
+                                                                            }
+                                                                            if let Some(cell) = active.write().as_mut() {
+                                                                                cell.editing = true;
+                                                                            }
+                                                                        },
+                                                                        on_input: move |typed: String| {
+                                                                            if !can_edit {
+                                                                                return;
+                                                                            }
+                                                                            draft.set(typed);
+                                                                            if let Some(cell) = active.write().as_mut() {
+                                                                                cell.editing = true;
+                                                                            }
+                                                                        },
+                                                                        on_blur: {
+                                                                            let write = write.clone();
+                                                                            move |_| commit_active(write.clone(), active, draft, rows, saving)
+                                                                        },
+                                                                    }
+                                                                } else {
+                                                                    div {
+                                                                        class: if can_edit { "dc-cell editable" } else { "dc-cell ro" },
+                                                                        role: "gridcell",
+                                                                        tabindex: "-1",
+                                                                        onclick: move |_| {
+                                                                            active.set(Some(ActiveCell {
+                                                                                row: row_for_click.key(),
+                                                                                key: key_for_click.clone(),
+                                                                                draft: value_for_click.clone(),
+                                                                                original: value_for_click.clone(),
+                                                                                editing: true,
+                                                                            }));
+                                                                            draft.set(value_for_click.clone());
+                                                                        },
+                                                                        "{value}"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
-                                            },
-                                            "Remove"
+                                                td { class: "action-cell",
+                                                    button {
+                                                        class: "btn sm",
+                                                        title: "Actions for this line",
+                                                        onclick: {
+                                                            let row = row_for_cells.clone();
+                                                            move |_| menu_row.set(Some(row.clone()))
+                                                        },
+                                                        "…"
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1330,163 +908,266 @@ fn RevisionCard(
                     }
                 }
             }
-        }
-    }
-}
 
-#[component]
-fn HeadEditor(
-    initial: HeadDraft,
-    saving: bool,
-    #[props(!default)] on_save: EventHandler<HeadDraft>,
-    #[props(!default)] on_cancel: EventHandler<()>,
-) -> Element {
-    let mut draft = use_signal(|| initial);
-    rsx! {
-        div { class: "card",
-            header { h2 { if draft().id.is_some() { "Edit WPS" } else { "New WPS" } } }
-            div { class: "card-body",
-                div { class: "grid2",
-                    div { class: "field",
-                        label { "WPS number *" }
-                        input {
-                            class: "inp",
-                            value: draft().wps_no,
-                            oninput: move |event| {
-                                let mut next = draft();
-                                next.wps_no = event.value();
-                                draft.set(next);
-                            },
+            // Everything a line can do, in one place, outside the table: the
+            // grid keeps a single "…" per row instead of a strip of buttons
+            // that covered the columns under it.
+            if let Some(row) = menu_row() {
+                div { class: "dc-picker-panel",
+                    div { class: "dc-picker-head",
+                        strong {
+                            "{row.wps_no} · Rev "
+                            {row.values.get("revision").cloned().unwrap_or_default()}
                         }
+                        button { class: "btn sm", onclick: move |_| menu_row.set(None), "Close" }
                     }
-                    div { class: "field",
-                        label { "Subcontractor" }
-                        input {
-                            class: "inp",
-                            value: draft().subcontractor,
-                            oninput: move |event| {
-                                let mut next = draft();
-                                next.subcontractor = event.value();
-                                draft.set(next);
-                            },
+                    div { style: "display:flex;flex-direction:column;gap:6px",
+                        if row.has_revision() {
+                            if row.status == "Draft" {
+                                button {
+                                    class: "btn",
+                                    disabled: saving(),
+                                    onclick: {
+                                        let write = write.clone();
+                                        let row = row.clone();
+                                        move |_| {
+                                            menu_row.set(None);
+                                            enqueue_write(
+                                                write.clone(),
+                                                PendingRegisterWrite::action(
+                                                    RegisterTarget::WpsRevision,
+                                                    Some(&write.project_code),
+                                                    row.revision_id,
+                                                    "approve",
+                                                    &WpsRevisionActionRequest { version: row.revision_version },
+                                                ),
+                                                "Approved.",
+                                                saving,
+                                            )
+                                        }
+                                    },
+                                    "Approve revision"
+                                }
+                            } else if row.status == "Approved" {
+                                button {
+                                    class: "btn",
+                                    disabled: saving(),
+                                    onclick: {
+                                        let write = write.clone();
+                                        let row = row.clone();
+                                        move |_| {
+                                            menu_row.set(None);
+                                            enqueue_write(
+                                                write.clone(),
+                                                PendingRegisterWrite::action(
+                                                    RegisterTarget::WpsRevision,
+                                                    Some(&write.project_code),
+                                                    row.revision_id,
+                                                    "obsolete",
+                                                    &WpsRevisionActionRequest { version: row.revision_version },
+                                                ),
+                                                "Obsoleted.",
+                                                saving,
+                                            )
+                                        }
+                                    },
+                                    "Obsolete revision"
+                                }
+                            } else {
+                                button {
+                                    class: "btn",
+                                    disabled: saving(),
+                                    onclick: {
+                                        let write = write.clone();
+                                        let row = row.clone();
+                                        move |_| {
+                                            menu_row.set(None);
+                                            enqueue_write(
+                                                write.clone(),
+                                                PendingRegisterWrite::delete(
+                                                    RegisterTarget::WpsRevision,
+                                                    Some(&write.project_code),
+                                                    row.revision_id,
+                                                    row.revision_version,
+                                                ),
+                                                "Deleted.",
+                                                saving,
+                                            )
+                                        }
+                                    },
+                                    "Delete revision"
+                                }
+                            }
                         }
-                    }
-                }
-                div { class: "filters", style: "margin-top:12px",
-                    button {
-                        class: "btn",
-                        disabled: saving,
-                        onclick: move |_| on_save.call(draft()),
-                        if saving { "Saving…" } else { "Save WPS" }
-                    }
-                    button { class: "btn", onclick: move |_| on_cancel.call(()), "Cancel" }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn RevisionEditor(
-    initial: RevisionDraft,
-    saving: bool,
-    #[props(!default)] on_save: EventHandler<RevisionDraft>,
-    #[props(!default)] on_cancel: EventHandler<()>,
-) -> Element {
-    let mut draft = use_signal(|| initial);
-    rsx! {
-        div { class: "card",
-            header { h2 { if draft().id.is_some() { "Edit revision" } else { "New revision" } } }
-            div { class: "card-body",
-                div { class: "grid2",
-                    div { class: "field",
-                        label { "Revision *" }
-                        input {
-                            class: "inp",
-                            value: draft().revision,
-                            oninput: move |event| {
-                                let mut next = draft();
-                                next.revision = event.value();
-                                draft.set(next);
+                        button {
+                            class: "btn",
+                            onclick: {
+                                let row = row.clone();
+                                move |_| {
+                                    menu_row.set(None);
+                                    new_revision.set(String::new());
+                                    new_title.set(row.values.get("title").cloned().unwrap_or_default());
+                                    cloning.set(Some(row.clone()));
+                                }
                             },
+                            "New revision from this line"
                         }
-                    }
-                    div { class: "field",
-                        label { "Title *" }
-                        input {
-                            class: "inp",
-                            value: draft().title,
-                            oninput: move |event| {
-                                let mut next = draft();
-                                next.title = event.value();
-                                draft.set(next);
-                            },
-                        }
-                    }
-                    for (key, label) in TEXT_FIELDS {
-                        div { class: "field", key: "{key}",
-                            label { "{label}" }
-                            input {
-                                class: "inp",
-                                value: field(&draft(), key),
-                                oninput: move |event| {
-                                    let mut next = draft();
-                                    set_field(&mut next, key, event.value());
-                                    draft.set(next);
+                        if row.head_first {
+                            button {
+                                class: "btn danger",
+                                disabled: saving(),
+                                onclick: {
+                                    let write = write.clone();
+                                    let row = row.clone();
+                                    move |_| {
+                                        menu_row.set(None);
+                                        enqueue_write(
+                                            write.clone(),
+                                            PendingRegisterWrite::delete(
+                                                RegisterTarget::Wps,
+                                                Some(&write.project_code),
+                                                row.document_id,
+                                                row.document_version,
+                                            ),
+                                            "WPS deleted.",
+                                            saving,
+                                        )
+                                    }
                                 },
+                                "Delete this WPS"
                             }
                         }
                     }
-                    for (key, label) in DATE_FIELDS {
-                        div { class: "field", key: "{key}",
-                            label { "{label}" }
-                            // The app's own calendar: a native date input shows
-                            // mm/dd/yyyy or dd/mm/yyyy depending on the machine,
-                            // and the API only ever takes yyyy-mm-dd.
-                            crate::ui::DateField {
-                                value: field(&draft(), key),
-                                on_change: move |value: String| {
-                                    let mut next = draft();
-                                    set_field(&mut next, key, value);
-                                    draft.set(next);
+                }
+            }
+
+            if creating() {
+                div {
+                    class: "scrim",
+                    onclick: move |_| creating.set(false),
+                    div { class: "dialog", onclick: move |event| event.stop_propagation(),
+                        header { h2 { "New WPS" } }
+                        div { class: "dialog-body",
+                            div { class: "field",
+                                label { "WPS number *" }
+                                input {
+                                    class: "inp",
+                                    value: new_wps_no(),
+                                    oninput: move |event| new_wps_no.set(event.value()),
+                                }
+                            }
+                            div { class: "field",
+                                label { "Subcontractor" }
+                                input {
+                                    class: "inp",
+                                    value: new_subcontractor(),
+                                    oninput: move |event| new_subcontractor.set(event.value()),
+                                }
+                            }
+                        }
+                        div { class: "dialog-actions",
+                            button { class: "btn", onclick: move |_| creating.set(false), "Cancel" }
+                            button {
+                                class: "btn primary",
+                                disabled: new_wps_no().trim().is_empty() || saving(),
+                                onclick: {
+                                    let write = write.clone();
+                                    move |_| {
+                                        let subcontractor = new_subcontractor().trim().to_string();
+                                        enqueue_write(
+                                            write.clone(),
+                                            PendingRegisterWrite::create(
+                                                RegisterTarget::Wps,
+                                                Some(&write.project_code),
+                                                None,
+                                                &CreateWpsDocumentRequest {
+                                                    wps_no: new_wps_no().trim().to_string(),
+                                                    subcontractor: (!subcontractor.is_empty()).then_some(subcontractor),
+                                                },
+                                            ),
+                                            "WPS created.",
+                                            saving,
+                                        );
+                                        creating.set(false);
+                                    }
                                 },
+                                "Create WPS"
                             }
                         }
                     }
                 }
-                div { class: "field", style: "margin-top:12px",
-                    label { "Remark" }
-                    textarea {
-                        class: "inp",
-                        rows: "2",
-                        value: draft().notes,
-                        oninput: move |event| {
-                            let mut next = draft();
-                            next.notes = event.value();
-                            draft.set(next);
-                        },
+            }
+
+            if let Some(row) = cloning() {
+                div {
+                    class: "scrim",
+                    onclick: move |_| cloning.set(None),
+                    div { class: "dialog", onclick: move |event| event.stop_propagation(),
+                        header { h2 { "New revision of {row.wps_no}" } }
+                        div { class: "dialog-body",
+                            p { class: "page-sub",
+                                if row.has_revision() {
+                                    "Every field is copied from Rev {row.values.get(\"revision\").cloned().unwrap_or_default()}; the new revision starts as a Draft."
+                                } else {
+                                    "This WPS has no revision yet; the new one starts as a Draft."
+                                }
+                            }
+                            div { class: "field",
+                                label { "Revision *" }
+                                input {
+                                    class: "inp",
+                                    value: new_revision(),
+                                    oninput: move |event| new_revision.set(event.value()),
+                                }
+                            }
+                            // Title is required by the server for every revision,
+                            // so a head with no revision to copy from has to ask
+                            // for it here instead of failing after the fact.
+                            div { class: "field",
+                                label { "Title *" }
+                                input {
+                                    class: "inp",
+                                    value: new_title(),
+                                    oninput: move |event| new_title.set(event.value()),
+                                }
+                            }
+                        }
+                        div { class: "dialog-actions",
+                            button { class: "btn", onclick: move |_| cloning.set(None), "Cancel" }
+                            button {
+                                class: "btn primary",
+                                disabled: new_revision().trim().is_empty() || new_title().trim().is_empty() || saving(),
+                                onclick: {
+                                    let write = write.clone();
+                                    move |_| {
+                                        let Some(row) = cloning() else { return };
+                                        enqueue_write(
+                                            write.clone(),
+                                            PendingRegisterWrite::create(
+                                                RegisterTarget::WpsRevision,
+                                                Some(&write.project_code),
+                                                Some(row.document_id),
+                                                &CreateWpsRevisionRequest {
+                                                    clone_from_revision_id: row.has_revision().then_some(row.revision_id),
+                                                    fields: WpsRevisionFields {
+                                                        revision: Some(new_revision().trim().to_string()),
+                                                        title: Some(new_title().trim().to_string()),
+                                                        ..Default::default()
+                                                    },
+                                                },
+                                            ),
+                                            "Revision created.",
+                                            saving,
+                                        );
+                                        cloning.set(None);
+                                    }
+                                },
+                                "Create revision"
+                            }
+                        }
                     }
-                }
-                div { class: "filters", style: "margin-top:12px",
-                    button {
-                        class: "btn",
-                        disabled: saving,
-                        onclick: move |_| on_save.call(draft()),
-                        if saving { "Saving…" } else { "Save revision" }
-                    }
-                    button { class: "btn", onclick: move |_| on_cancel.call(()), "Cancel" }
                 }
             }
-        }
-    }
-}
-
-#[component]
-fn Field(label: String, value: Option<String>) -> Element {
-    rsx! {
-        div { class: "field",
-            span { class: "field-label", "{label}" }
-            span { {or_dash(value.as_ref())} }
         }
     }
 }

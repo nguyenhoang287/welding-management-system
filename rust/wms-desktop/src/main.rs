@@ -1048,6 +1048,10 @@ fn main() {
         .with_cfg(
             dioxus::desktop::Config::new()
                 .with_custom_head(css)
+                // No native menu bar: the Window/Edit/Help strip is Dioxus's
+                // default, and nothing in it is this app's (the grid has its own
+                // keyboard handling for copy/paste).
+                .with_menu(None)
                 .with_windows_browser_args(
                     std::env::var("WMS_DEVTOOLS_PORT")
                         .ok()

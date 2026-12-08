@@ -44,7 +44,8 @@ impl SummaryQuery {
 
     fn size(&self) -> usize {
         let size = self.page_size.unwrap_or(200);
-        if size <= 0 {
+        // 0 means "no limit", as on every other list; negative keeps the default.
+        if size < 0 {
             200
         } else {
             size.min(1000) as usize
@@ -489,8 +490,12 @@ pub async fn list(
 ) -> ApiResult<crate::routes::PagedBody<WeldSummaryRowDto>> {
     let all = collect(pool, project, query).await?;
     let total = all.len() as i64;
-    let start = (query.page() - 1) * query.size();
-    let items = all.into_iter().skip(start).take(query.size()).collect();
+    let items = if query.size() == 0 {
+        all
+    } else {
+        let start = (query.page() - 1) * query.size();
+        all.into_iter().skip(start).take(query.size()).collect()
+    };
     Ok(crate::routes::PagedBody::new(
         items,
         total,

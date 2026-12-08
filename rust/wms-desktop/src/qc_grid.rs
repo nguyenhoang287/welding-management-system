@@ -29,7 +29,13 @@ use wms_sync::{CachedResponse, SyncStore, cache_keys};
 
 use crate::ui::{EmptyState, Forbidden, PageHead, SkeletonRows};
 
-const PAGE_SIZE: i32 = 200;
+/// Rows per page unless the person asks for everything (0 = no limit).
+const DEFAULT_PAGE_SIZE: i32 = 100;
+/// The sheet's row height is fixed by CSS (`.data-control-table td`), so the
+/// visible window is arithmetic and every row costs the same.
+const ROW_HEIGHT: f64 = 28.0;
+/// Rows kept above and below the viewport so a fast scroll never shows a gap.
+const ROW_OVERSCAN: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QcGridKind {
@@ -196,6 +202,9 @@ pub fn QcGrid(
     let mut drawing = use_signal(String::new);
     let mut status = use_signal(|| "All".to_string());
     let mut page = use_signal(|| 1i32);
+    // 0 asks the server for every row. The choice lives in the toolbar, not in
+    // the pager, because the pager is hidden when there is only one page.
+    let mut page_size = use_signal(|| DEFAULT_PAGE_SIZE);
     let mut hidden = use_signal(BTreeSet::<String>::new);
     let mut picker_open = use_signal(|| false);
     let mut active = use_signal(|| None::<ActiveCell>);
@@ -205,12 +214,18 @@ pub fn QcGrid(
     let mut draft = use_signal(String::new);
     let mut anchor = use_signal(|| None::<CellRef>);
     let mut reload = use_signal(|| 0u32);
+    // Only the rows the viewport can show are rendered (grid::row_window): the
+    // full sheet is tens of thousands of cells and half a second per page
+    // change, and two dozen rows fit on screen. These two decide the window.
+    let mut scroll_top = use_signal(|| 0f64);
+    let mut viewport_h = use_signal(|| 1000f64);
 
     let loader_code = project_code.clone();
     use_effect(move || {
         let _tick = reload();
         let _parent_refresh = external_reload.map(|signal| signal());
         let current_page = page();
+        let current_page_size = page_size();
         let term = search_applied();
         let drawing_no = drawing();
         let chosen_status = status();
@@ -241,10 +256,12 @@ pub fn QcGrid(
             );
             let key = cache_keys::key_for(
                 &path,
-                Some(&format!("page={current_page}&pageSize={PAGE_SIZE}{query}")),
+                Some(&format!(
+                    "page={current_page}&pageSize={current_page_size}{query}"
+                )),
             );
             let result = client
-                .qc_grid(&code, kind.route(), current_page, PAGE_SIZE, &query)
+                .qc_grid(&code, kind.route(), current_page, current_page_size, &query)
                 .await;
             // A newer filter/page already started: this answer is stale and
             // must not touch rows, cache or the loading flag.
@@ -317,7 +334,7 @@ pub fn QcGrid(
     let user_hidden = hidden();
     let columns = visible_columns(kind, &user_hidden);
     let current_page = page();
-    let page_count = ((total() + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+    let page_count = crate::ui::page_count_for(total(), page_size());
     let status_options = vec![
         ("All".to_string(), "All".to_string()),
         ("Completed".to_string(), "Completed".to_string()),
@@ -325,6 +342,18 @@ pub fn QcGrid(
     ];
     let failure_now = failure();
     let rows_now = rows();
+    // A memo, not a plain expression: a scroll event changes `scroll_top` many
+    // times per second, and the page must repaint only when the window itself
+    // moves to another row.
+    let row_window = use_memo(move || {
+        crate::grid::row_window(
+            scroll_top(),
+            viewport_h(),
+            rows().len(),
+            ROW_HEIGHT,
+            ROW_OVERSCAN,
+        )
+    });
     let client = api.read().clone();
     let local = store.read().clone();
     let code = project_code.clone();
@@ -335,6 +364,25 @@ pub fn QcGrid(
         (Some(anchor), Some(focus)) => selection_bounds(anchor, focus, &rows_now, &columns),
         _ => None,
     };
+    let (window_start, window_end) = {
+        let (start, end) = row_window();
+        // The cell being edited must exist even when the viewport has scrolled
+        // away from it, or its input disappears mid-keystroke.
+        match active_cell
+            .as_ref()
+            .and_then(|cell| rows_now.iter().position(|row| row_key(row) == cell.row))
+        {
+            Some(index) => (start.min(index), end.max(index + 1)),
+            None => (start, end),
+        }
+    };
+    let rows_len = rows_now.len();
+    let trailing = ((rows_len.saturating_sub(window_end)) as f64 * ROW_HEIGHT) as i64;
+    let frozen_count = columns
+        .iter()
+        .filter(|column| is_frozen(kind, column.key))
+        .count();
+    let scrolling_count = columns.len() - frozen_count;
 
     // One keyboard owner for the whole sheet. The selected input keeps focus;
     // its keydown bubbles here, so moving a cell does not rebuild 104 handlers.
@@ -763,7 +811,22 @@ pub fn QcGrid(
                     page.set(1);
                 }
             }
-            span { class: "result-note num", "Page {current_page} of {page_count}" }
+            // How many rows one page holds. "All rows" sends pageSize=0, which
+            // the server reads as no limit.
+            crate::ui::Select {
+                value: page_size().to_string(),
+                options: vec![
+                    (DEFAULT_PAGE_SIZE.to_string(), "100 / page".to_string()),
+                    ("0".to_string(), "All rows".to_string()),
+                ],
+                on_change: move |next: String| {
+                    active.set(None);
+                    page_size.set(next.parse().unwrap_or(DEFAULT_PAGE_SIZE));
+                    page.set(1);
+                }
+            }
+            // No page note here: the pager at the bottom of the grid already
+            // states the page, and two copies of it read like two facts.
         }
 
 
@@ -790,7 +853,28 @@ pub fn QcGrid(
                     class: "dc-scroll",
                     tabindex: "0",
                     onkeydown: keyboard,
-                    div { class: "dc-grid-inner",
+                    // The window follows the scrollbar; the height is re-read
+                    // here as well as on mount so a resized window still fills.
+                    onmounted: move |event| {
+                        let mounted = event.data();
+                        spawn(async move {
+                            if let Ok(rect) = mounted.get_client_rect().await {
+                                viewport_h.set(rect.height());
+                            }
+                        });
+                    },
+                    onscroll: move |event| {
+                        let data = event.data();
+                        scroll_top.set(data.scroll_top());
+                        let height = f64::from(data.client_height());
+                        if (viewport_h() - height).abs() > 0.5 {
+                            viewport_h.set(height);
+                        }
+                    },
+                    // The rows below the window are this padding: the container is
+                    // the scroll content, so the scrollbar keeps the height of the
+                    // full sheet while the tables only hold the window.
+                    div { class: "dc-grid-inner", style: "padding-bottom:{trailing}px",
                         // Frozen pane. Sticky is on this DIV, not on table cells:
                         // a 104-column table with separate borders cannot keep
                         // header cells and body cells pinned in step.
@@ -823,7 +907,12 @@ pub fn QcGrid(
                                     }
                                 }
                                 tbody {
-                                    for (row_index, row) in rows_now.iter().enumerate() {
+                                    // The rows above the window are one empty cell whose
+                                    // height is exactly what those rows would take.
+                                    if window_start > 0 {
+                                        tr { td { class: "dc-spacer", colspan: "{frozen_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                                    }
+                                    for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
                                         {
                                             let row_id = row_key(row);
                                             let row_active = active_cell
@@ -1021,7 +1110,12 @@ pub fn QcGrid(
                                     }
                                 }
                         tbody {
-                            for (row_index, row) in rows_now.iter().enumerate() {
+                            // Same window as the frozen pane, or the two tables
+                            // would not share a row line.
+                            if window_start > 0 {
+                                tr { td { class: "dc-spacer", colspan: "{scrolling_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                            }
+                            for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
                                 {
                                     let row_id = row_key(row);
                                     let row_active = active_cell
@@ -1194,25 +1288,29 @@ pub fn QcGrid(
             }
             }
 
-            div { class: "dc-pager",
-                button {
-                    class: "btn",
-                    disabled: current_page <= 1,
-                    onclick: move |_| {
-                        active.set(None);
-                        page -= 1;
-                    },
-                    "Previous"
-                }
-                span { class: "muted num", "Page {current_page} of {page_count} · {total()} joints" }
-                button {
-                    class: "btn",
-                    disabled: current_page >= page_count,
-                    onclick: move |_| {
-                        active.set(None);
-                        page += 1;
-                    },
-                    "Next"
+            // See the same bar in data_control.rs: it is the small size, and it
+            // is not drawn at all when there is only one page.
+            if page_count > 1 {
+                div { class: "dc-pager",
+                    button {
+                        class: "btn sm",
+                        disabled: current_page <= 1,
+                        onclick: move |_| {
+                            active.set(None);
+                            page -= 1;
+                        },
+                        "Previous"
+                    }
+                    span { class: "muted num", "Page {current_page} of {page_count} · {total()} joints" }
+                    button {
+                        class: "btn sm",
+                        disabled: current_page >= page_count,
+                        onclick: move |_| {
+                            active.set(None);
+                            page += 1;
+                        },
+                        "Next"
+                    }
                 }
             }
         }

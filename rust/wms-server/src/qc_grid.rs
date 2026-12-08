@@ -120,8 +120,12 @@ pub async fn list(
     let total = rows.len() as i64;
     let page = query.page();
     let size = query.size();
-    let start = (page - 1) * size;
-    let items = rows.into_iter().skip(start).take(size).collect();
+    let items = if size == 0 {
+        rows
+    } else {
+        let start = (page - 1) * size;
+        rows.into_iter().skip(start).take(size).collect()
+    };
     Ok(PagedBody::new(items, total, page as i32, size as i32))
 }
 

@@ -933,9 +933,51 @@ pub(crate) fn fill_down(
     );
 }
 
+/// The rows of a long table that have to exist in the DOM: everything the
+/// viewport can show, plus `overscan` rows on each side so a fast scroll never
+/// reveals an empty band.
+///
+/// A 232-row sheet of 104 columns is ~50k cells; building them all costs half a
+/// second per page change, and only ~25 rows are ever visible. The rows outside
+/// the window are replaced by two spacer rows that keep the scroll height
+/// exactly what it was.
+pub fn row_window(
+    scroll_top: f64,
+    viewport_height: f64,
+    row_count: usize,
+    row_height: f64,
+    overscan: usize,
+) -> (usize, usize) {
+    if row_count == 0 || row_height <= 0.0 {
+        return (0, row_count);
+    }
+    let first = (scroll_top.max(0.0) / row_height).floor() as usize;
+    // `+ 1` covers a viewport that ends mid-row.
+    let visible = (viewport_height.max(0.0) / row_height).ceil() as usize + 1;
+    let start = first.saturating_sub(overscan).min(row_count);
+    let end = first
+        .saturating_add(visible)
+        .saturating_add(overscan)
+        .min(row_count);
+    (start, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_row_window_covers_the_viewport_and_clamps_to_the_sheet() {
+        // Top of a 232-row sheet, 560px of viewport, 28px rows, 6 rows of margin.
+        assert_eq!(row_window(0.0, 560.0, 232, 28.0, 6), (0, 27));
+        // Scrolled into the middle: the window follows, never empty.
+        assert_eq!(row_window(2_800.0, 560.0, 232, 28.0, 6), (94, 127));
+        // Near the bottom it stops at the last row instead of running past it.
+        assert_eq!(row_window(6_400.0, 560.0, 232, 28.0, 6), (222, 232));
+        // Nothing to show, and a degenerate height, keep the whole list.
+        assert_eq!(row_window(0.0, 560.0, 0, 28.0, 6), (0, 0));
+        assert_eq!(row_window(100.0, 560.0, 40, 0.0, 6), (0, 40));
+    }
 
     fn editing_cell(draft: &str) -> ActiveCell {
         ActiveCell {

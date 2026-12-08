@@ -51,7 +51,9 @@ impl DataControlQuery {
 
     pub fn size(&self) -> usize {
         let size = self.page_size.unwrap_or(200);
-        if size <= 0 {
+        // 0 means "no limit", the escape every other list in this server
+        // documents; a negative size is a typo and keeps the default.
+        if size < 0 {
             200
         } else {
             size.min(1000) as usize
@@ -69,8 +71,12 @@ pub async fn list(
     let total = rows.len() as i64;
     let page = query.page();
     let size = query.size();
-    let start = (page - 1) * size;
-    let items = rows.into_iter().skip(start).take(size).collect();
+    let items = if size == 0 {
+        rows
+    } else {
+        let start = (page - 1) * size;
+        rows.into_iter().skip(start).take(size).collect()
+    };
     Ok(crate::routes::PagedBody::new(
         items,
         total,
@@ -1257,6 +1263,20 @@ pub(crate) async fn upsert_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_page_size_asks_for_every_row() {
+        // 0 is the "no limit" escape the desktop sends for "All rows"; a
+        // negative size is a typo and keeps the default.
+        let all: DataControlQuery =
+            serde_json::from_value(serde_json::json!({ "pageSize": 0 })).unwrap();
+        assert_eq!(all.size(), 0);
+        let default: DataControlQuery = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(default.size(), 200);
+        let typo: DataControlQuery =
+            serde_json::from_value(serde_json::json!({ "pageSize": -5 })).unwrap();
+        assert_eq!(typo.size(), 200);
+    }
 
     #[test]
     fn result_codes_use_the_workbook_vocabulary() {

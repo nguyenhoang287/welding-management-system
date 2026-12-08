@@ -336,10 +336,12 @@ pub fn SyncBanner(
         ));
     }
     if blocked > 0 {
-        parts.push(format!(
-            "{blocked} change{} need your attention.",
-            if blocked == 1 { "" } else { "s" }
-        ));
+        // One change "needs"; several "need". The old line said "1 change need".
+        parts.push(if blocked == 1 {
+            "1 change needs your attention.".to_string()
+        } else {
+            format!("{blocked} changes need your attention.")
+        });
     }
     let text = parts.join(" ");
     let tone = if blocked > 0 {
@@ -390,6 +392,34 @@ pub fn counted(n: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{n} {noun}s")
+    }
+}
+
+/// Pages a paged result needs. A size of 0 is the "everything" request the
+/// server reads as no limit, and it is always exactly one page; an unknown
+/// total is one page too, never zero.
+pub fn page_count_for(total: i32, size: i32) -> i32 {
+    if size <= 0 {
+        1
+    } else {
+        ((total + size - 1) / size).max(1)
+    }
+}
+
+#[cfg(test)]
+mod counting_tests {
+    use super::{counted, page_count_for};
+
+    #[test]
+    fn counts_read_as_words_and_everything_is_one_page() {
+        assert_eq!(counted(0, "row"), "0 rows");
+        assert_eq!(counted(1, "joint"), "1 joint");
+        assert_eq!(counted(20, "joint"), "20 joints");
+        assert_eq!(page_count_for(0, 100), 1);
+        assert_eq!(page_count_for(32, 100), 1);
+        assert_eq!(page_count_for(101, 100), 2);
+        assert_eq!(page_count_for(200, 100), 2);
+        assert_eq!(page_count_for(1500, 0), 1);
     }
 }
 

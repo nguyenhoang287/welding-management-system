@@ -69,8 +69,8 @@ idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi scr
 server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
 phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (07/12/2026): workspace **675 PASS / 0 fail** (wms-server 202, wms-core 187,
-wms-desktop 105, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
+Gate gần nhất (07/12/2026): workspace **678 PASS / 0 fail** (wms-server 203, wms-core 187,
+wms-desktop 107, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
 wms-storage 13, wms-smoke 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
 `wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
 (98 path / 132 operation) PASS ngày 05/12/2026. Cập nhật SỐ LIỆU test ở cả
@@ -191,6 +191,8 @@ README và AGENTS.md khi thay đổi.
 
 ## Đọc tài liệu trước khi sửa vùng nhạy cảm
 
+- Làm màn mới / sửa giao diện desktop: `docs/desktop-ui-rules.md` (control của app, bảng,
+  lưới lớn, lớp nổi, chữ, cổng kiểm trước khi giao).
 - API/endpoint: `docs/api-contract.md` (thêm endpoint ⇒ sửa bảng tổng hợp §6 và bảng trạng thái
   "Đã phục vụ / Contract-only" NGAY TRONG CÙNG COMMIT; số liệu phải đo được bằng
   `verify-api.py`, không ước lượng); QC §3.3b + §1.7; dashboard §3.10 + D21.

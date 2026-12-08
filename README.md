@@ -19,7 +19,7 @@ overwritten in place.
 | **Manager** | Rust · admin panel, SQLite (`admin.db`) or PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0039`, 66 tables (65 business + ledger) |
-| **Quality** | **675 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
+| **Quality** | **678 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
 
 ## What it covers
 
@@ -182,6 +182,7 @@ advisories, licences and sources.
 |---|---|
 | API contract and endpoint table | `docs/api-contract.md` |
 | Roles, permissions and the admin panel | `docs/admin-panel.md` |
+| UI rules for a new desktop screen | `docs/desktop-ui-rules.md` |
 | Filling in the manager's Settings screen | `docs/manager-settings-guide.md` |
 | Desktop sync, cache and change feed | `docs/desktop-sync-plan.md` |
 | Cutover matrix and P5 evidence | `docs/rust-cutover-matrix.md`, `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
