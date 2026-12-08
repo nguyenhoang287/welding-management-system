@@ -31,11 +31,6 @@ use crate::ui::{EmptyState, Forbidden, PageHead, SkeletonRows};
 
 /// Rows per page unless the person asks for everything (0 = no limit).
 const DEFAULT_PAGE_SIZE: i32 = 100;
-/// The sheet's row height is fixed by CSS (`.data-control-table td`), so the
-/// visible window is arithmetic and every row costs the same.
-const ROW_HEIGHT: f64 = 28.0;
-/// Rows kept above and below the viewport so a fast scroll never shows a gap.
-const ROW_OVERSCAN: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QcGridKind {
@@ -108,9 +103,9 @@ enum Failure {
 
 use crate::grid;
 use crate::grid::{
-    ActiveCell, ActiveCellInput, CellRef, GridWrite, active_at, cell_class, cell_patch,
-    commit_and_move, copy_selection, fold_draft, move_selection, queue_patches, row_key,
-    selection_bounds,
+    ActiveCell, ActiveCellInput, CellRef, GridWrite, ROW_HEIGHT, ROW_OVERSCAN, active_at,
+    cell_class, cell_patch, commit_and_move, copy_selection, fold_draft, move_selection,
+    queue_patches, row_key, selection_bounds,
 };
 
 fn width_style(column: ColumnSpec) -> String {

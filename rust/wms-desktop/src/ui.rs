@@ -164,6 +164,7 @@ pub fn Shell(
             | Route::VisualReport
             | Route::NdtRequests
             | Route::WeldSummary
+            | Route::Production
     );
     let page_class = if grid_page { "page page-grid" } else { "page" };
 

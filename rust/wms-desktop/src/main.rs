@@ -31,7 +31,6 @@ use wms_api::WmsApi;
 use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 
-mod board;
 mod clipboard;
 mod dashboard;
 mod data_control;
@@ -45,6 +44,7 @@ mod pending;
 #[allow(dead_code)]
 mod pending_writes;
 mod production;
+mod production_sheet;
 mod qc;
 mod qc_grid;
 mod qc_pending;

@@ -123,18 +123,38 @@ pub(crate) struct CellRef {
     pub(crate) key: String,
 }
 
+/// What the shared selection rules need from a column: a stable key.
+///
+/// <para>Data Control and the QC workbooks pass the static catalogue
+/// (`ColumnSpec`, keys are `&'static str`). The Weld Map's columns are a project
+/// setting, so its keys are runtime `String`s and it brings its own column type.
+/// Without this trait the Excel rules would have to be copied per key type.</para>
+pub(crate) trait SheetColumn {
+    fn key(&self) -> &str;
+}
+
+impl SheetColumn for ColumnSpec {
+    fn key(&self) -> &str {
+        self.key
+    }
+}
+
 /// Inclusive rectangle of a selection in visible-grid indices. Both corners
 /// must still be on this page; a stale corner simply means no range.
-pub(crate) fn selection_bounds(
+pub(crate) fn selection_bounds<R: SheetRow, C: SheetColumn>(
     anchor: &CellRef,
     focus: &ActiveCell,
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+    rows: &[R],
+    columns: &[C],
 ) -> Option<(usize, usize, usize, usize)> {
     let anchor_row = rows.iter().position(|row| row_key(row) == anchor.row)?;
     let focus_row = rows.iter().position(|row| row_key(row) == focus.row)?;
-    let anchor_column = columns.iter().position(|column| column.key == anchor.key)?;
-    let focus_column = columns.iter().position(|column| column.key == focus.key)?;
+    let anchor_column = columns
+        .iter()
+        .position(|column| column.key() == anchor.key)?;
+    let focus_column = columns
+        .iter()
+        .position(|column| column.key() == focus.key)?;
     Some((
         anchor_row.min(focus_row),
         anchor_row.max(focus_row),
@@ -145,9 +165,9 @@ pub(crate) fn selection_bounds(
 
 /// A range as Excel writes it: tabs between columns, newlines between rows and
 /// quoted fields when a value contains a tab, a newline or a quote.
-pub(crate) fn selection_tsv(
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+pub(crate) fn selection_tsv<R: SheetRow, C: SheetColumn>(
+    rows: &[R],
+    columns: &[C],
     bounds: (usize, usize, usize, usize),
 ) -> String {
     let (row_start, row_end, column_start, column_end) = bounds;
@@ -162,13 +182,13 @@ pub(crate) fn selection_tsv(
             if index > column_start {
                 out.push('\t');
             }
-            let value = row.values.get(column.key).map(String::as_str).unwrap_or("");
+            let value = row.text(column.key());
             if value.chars().any(|c| matches!(c, '\t' | '\n' | '\r' | '"')) {
                 out.push('"');
                 out.push_str(&value.replace('"', "\"\""));
                 out.push('"');
             } else {
-                out.push_str(value);
+                out.push_str(&value);
             }
         }
         out.push('\n');
@@ -354,23 +374,52 @@ pub(crate) fn visible_columns(
         .collect()
 }
 
-pub(crate) fn row_key(row: &DataControlRowDto) -> String {
-    format!("{}/{}", row.drawing_no, row.joint_no)
+/// What the shared selection rules need from a row: a stable key and the text
+/// one column shows. Data Control's row is the original implementation; a
+/// read-only sheet (Production) brings its own row type without copying the
+/// Excel rules.
+pub(crate) trait SheetRow {
+    fn key(&self) -> String;
+    fn text(&self, column: &str) -> String;
 }
 
-pub(crate) fn active_at(
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+impl SheetRow for DataControlRowDto {
+    fn key(&self) -> String {
+        format!("{}/{}", self.drawing_no, self.joint_no)
+    }
+
+    fn text(&self, column: &str) -> String {
+        self.values.get(column).cloned().unwrap_or_default()
+    }
+}
+
+impl<T: SheetRow> SheetRow for &T {
+    fn key(&self) -> String {
+        (*self).key()
+    }
+
+    fn text(&self, column: &str) -> String {
+        (*self).text(column)
+    }
+}
+
+pub(crate) fn row_key<R: SheetRow>(row: &R) -> String {
+    row.key()
+}
+
+pub(crate) fn active_at<R: SheetRow, C: SheetColumn>(
+    rows: &[R],
+    columns: &[C],
     row: usize,
     column: usize,
     editing: bool,
 ) -> Option<ActiveCell> {
     let row = rows.get(row)?;
     let column = columns.get(column)?;
-    let value = row.values.get(column.key).cloned().unwrap_or_default();
+    let value = row.text(column.key());
     Some(ActiveCell {
-        row: row_key(row),
-        key: column.key.to_string(),
+        row: row.key(),
+        key: column.key().to_string(),
         draft: value.clone(),
         original: value,
         editing,
@@ -379,15 +428,15 @@ pub(crate) fn active_at(
 
 /// One step of arrow navigation. The target is clamped, not wrapped: an arrow
 /// at the edge of the sheet stays put exactly like Excel.
-pub(crate) fn move_selection(
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+pub(crate) fn move_selection<R: SheetRow, C: SheetColumn>(
+    rows: &[R],
+    columns: &[C],
     cell: &ActiveCell,
     delta_row: i32,
     delta_column: i32,
 ) -> Option<ActiveCell> {
     let row = rows.iter().position(|row| row_key(row) == cell.row)?;
-    let column = columns.iter().position(|column| column.key == cell.key)?;
+    let column = columns.iter().position(|column| column.key() == cell.key)?;
     let next_row = (row as i32 + delta_row).clamp(0, rows.len() as i32 - 1) as usize;
     let next_column = (column as i32 + delta_column).clamp(0, columns.len() as i32 - 1) as usize;
     active_at(rows, columns, next_row, next_column, false)
@@ -395,15 +444,15 @@ pub(crate) fn move_selection(
 
 /// Tab skips columns the server refuses. Enter still moves one row down the
 /// same column, because every row has the same editable columns.
-pub(crate) fn tab_target(
+pub(crate) fn tab_target<R: SheetRow, C: SheetColumn>(
     editable: &dyn Fn(&str) -> bool,
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+    rows: &[R],
+    columns: &[C],
     cell: &ActiveCell,
     forward: bool,
 ) -> Option<ActiveCell> {
     let row = rows.iter().position(|row| row_key(row) == cell.row)?;
-    let column = columns.iter().position(|column| column.key == cell.key)?;
+    let column = columns.iter().position(|column| column.key() == cell.key)?;
     let mut row = row;
     let mut column = column;
     for _ in 0..(rows.len().saturating_mul(columns.len()).max(1)) {
@@ -425,7 +474,7 @@ pub(crate) fn tab_target(
         } else {
             column -= 1;
         }
-        if editable(columns[column].key) {
+        if editable(columns[column].key()) {
             return active_at(rows, columns, row, column, false);
         }
     }
@@ -875,9 +924,9 @@ pub(crate) fn paste_from_clipboard(
 
 /// Ctrl+C replaces the browser context menu's Copy. A copy always produces
 /// TSV, so a range pasted into Excel lands in the same cells it came from.
-pub(crate) fn copy_selection(
-    rows: &[DataControlRowDto],
-    columns: &[ColumnSpec],
+pub(crate) fn copy_selection<R: SheetRow, C: SheetColumn>(
+    rows: &[R],
+    columns: &[C],
     anchor: &CellRef,
     cell: &ActiveCell,
     on_error: EventHandler<String>,
@@ -932,6 +981,12 @@ pub(crate) fn fill_down(
         format!("Filled {written} cell(s) from the cell above."),
     );
 }
+
+/// The sheet's row height is fixed by CSS (`.data-control-table td`), so the
+/// visible window is arithmetic and every row costs the same.
+pub(crate) const ROW_HEIGHT: f64 = 28.0;
+/// Rows kept above and below the viewport so a fast scroll never shows a gap.
+pub(crate) const ROW_OVERSCAN: usize = 8;
 
 /// The rows of a long table that have to exist in the DOM: everything the
 /// viewport can show, plus `overscan` rows on each side so a fast scroll never

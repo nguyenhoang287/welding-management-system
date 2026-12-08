@@ -5,6 +5,7 @@ use chrono::NaiveDate;
 use dioxus::prelude::*;
 use wms_api::{ApiFailure, WmsApi};
 use wms_contract::PagedResult;
+use wms_contract::columns::ColumnSpec;
 use wms_contract::qc::{
     AddDefectRequest, ApproveJobRequest, CheckQualificationRequest, CreateInspectionRequest,
     CreateJobApprovalRequest, CreateRepairRequest, DefectDto, HoldDto, InspectionDto,
@@ -14,6 +15,7 @@ use wms_contract::qc::{
 use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 
+use crate::grid::{self, ActiveCell, ActiveCellInput, CellRef};
 use crate::qc_pending::PendingQcWrite;
 
 /// The server's own default page size. A page this size still carries `total`,
@@ -71,6 +73,687 @@ fn result_label(result: InspectionResult) -> &'static str {
     }
 }
 
+// ------------------------------------------------------------- QC sheets ---
+//
+// The inspection-attempts and hold-events registers are read-only Excel-style
+// sheets: the same two-pane layout, row windowing and keyboard model as the QC
+// workbooks (`qc_grid.rs`) and the Production register. QC evidence is
+// append-only, so every cell here is a read-only view and the only writes stay
+// on explicit buttons (set hold, release hold).
+
+/// One row of the inspection-attempts sheet.
+#[derive(Debug, Clone, PartialEq)]
+struct InspectionSheetRow {
+    id: i64,
+    method: InspectionMethod,
+    drawing: String,
+    joint: String,
+    result: InspectionResult,
+    report_no: String,
+    repair_id: String,
+}
+
+impl InspectionSheetRow {
+    fn from_dto(row: &InspectionDto) -> Self {
+        Self {
+            id: row.id,
+            method: row.method,
+            drawing: row.weld_map_drawing_no.clone(),
+            joint: row.joint_no.clone(),
+            result: row.result,
+            report_no: row.report_no.clone().unwrap_or_else(|| "—".into()),
+            repair_id: row
+                .repair_id
+                .map(|id| format!("#{id}"))
+                .unwrap_or_else(|| "—".into()),
+        }
+    }
+
+    /// The tone of a cell that carries a verdict. Colour is never the only
+    /// signal: the cell text is the result word itself.
+    fn tone(&self, column: &str) -> Option<&'static str> {
+        (column == "result").then(|| result_tone(self.result))
+    }
+}
+
+impl grid::SheetRow for InspectionSheetRow {
+    fn key(&self) -> String {
+        inspection_key(self.id)
+    }
+
+    fn text(&self, column: &str) -> String {
+        match column {
+            "drawingNo" => self.drawing.clone(),
+            "jointNo" => self.joint.clone(),
+            "method" => self.method.label().to_string(),
+            "result" => result_label(self.result).to_string(),
+            "reportNo" => self.report_no.clone(),
+            "repairId" => self.repair_id.clone(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// The row key of an attempt, namespaced so a selection can never be confused
+/// with a hold row that happens to share the numeric id.
+fn inspection_key(id: i64) -> String {
+    format!("attempt-{id}")
+}
+
+fn inspection_sheet_rows(rows: &[InspectionDto]) -> Vec<InspectionSheetRow> {
+    rows.iter().map(InspectionSheetRow::from_dto).collect()
+}
+
+/// One row of the hold-events sheet.
+#[derive(Debug, Clone, PartialEq)]
+struct HoldSheetRow {
+    id: i64,
+    action: String,
+    target: String,
+    reason: String,
+    actor: String,
+    /// Maker-checker: the person who raised a hold may not release it.
+    /// Decided once, when the page is projected, so the cell renderer stays a
+    /// pure read and the rule is testable without a window.
+    can_release: bool,
+}
+
+impl HoldSheetRow {
+    fn tone(&self, column: &str) -> Option<&'static str> {
+        (column == "action").then(|| if self.action == "Set" { "warn" } else { "ok" })
+    }
+}
+
+impl grid::SheetRow for HoldSheetRow {
+    fn key(&self) -> String {
+        hold_key(self.id)
+    }
+
+    fn text(&self, column: &str) -> String {
+        match column {
+            "target" => self.target.clone(),
+            "action" => self.action.clone(),
+            "reason" => self.reason.clone(),
+            "actor" => self.actor.clone(),
+            _ => String::new(),
+        }
+    }
+}
+
+fn hold_key(id: i64) -> String {
+    format!("hold-{id}")
+}
+
+fn hold_sheet_rows(rows: &[HoldDto], user_id: i64) -> Vec<HoldSheetRow> {
+    rows.iter()
+        .map(|row| HoldSheetRow {
+            id: row.id,
+            action: row.action.clone(),
+            target: row
+                .spool_code
+                .clone()
+                .or_else(|| row.weld_map_drawing_no.clone())
+                .unwrap_or_else(|| "—".into()),
+            reason: row.reason.clone(),
+            actor: row.actor_name.clone().unwrap_or_else(|| "—".into()),
+            // The server enforces maker-checker too; hiding the button is the
+            // UI half of the same rule, so a self-release is never offered.
+            can_release: row.action == "Set" && row.actor_id != Some(user_id),
+        })
+        .collect()
+}
+
+/// The inspection-attempts catalogue. The headers are the words the old table
+/// used, so nothing has to be relearned; the widths are Excel units.
+const INSPECTION_SHEET_COLUMNS: [ColumnSpec; 6] = [
+    ColumnSpec {
+        key: "drawingNo",
+        header: "Drawing",
+        group: "Attempt",
+        width: 30.0,
+    },
+    ColumnSpec {
+        key: "jointNo",
+        header: "Joint",
+        group: "Attempt",
+        width: 11.0,
+    },
+    ColumnSpec {
+        key: "method",
+        header: "Method",
+        group: "Inspection",
+        width: 10.0,
+    },
+    ColumnSpec {
+        key: "result",
+        header: "Result",
+        group: "Inspection",
+        width: 10.0,
+    },
+    ColumnSpec {
+        key: "reportNo",
+        header: "Report",
+        group: "Inspection",
+        width: 16.0,
+    },
+    ColumnSpec {
+        key: "repairId",
+        header: "Repair",
+        group: "Inspection",
+        // "#123456" plus the cell padding still fits: a truncated id would be
+        // an id nobody can read.
+        width: 10.0,
+    },
+];
+
+/// The hold-events catalogue. Target leads because it is the frozen identity:
+/// an action without its target is just a word. The last column is the Release
+/// button, not data, so its header stays empty exactly as it was.
+const HOLD_SHEET_COLUMNS: [ColumnSpec; 5] = [
+    ColumnSpec {
+        key: "target",
+        header: "Target",
+        group: "Hold",
+        width: 16.0,
+    },
+    ColumnSpec {
+        key: "action",
+        header: "Action",
+        group: "Hold",
+        width: 9.0,
+    },
+    ColumnSpec {
+        key: "reason",
+        header: "Reason",
+        group: "Hold",
+        width: 34.0,
+    },
+    ColumnSpec {
+        key: "actor",
+        header: "Actor",
+        group: "Hold",
+        width: 16.0,
+    },
+    ColumnSpec {
+        key: "release",
+        header: "",
+        group: "Hold",
+        // Wide enough for the Release button: the column is an action, not a
+        // value, and a clipped button is not clickable.
+        width: 12.0,
+    },
+];
+
+/// Drawing and joint together are an attempt's identity: one without the other
+/// names no joint.
+fn inspection_frozen(key: &str) -> bool {
+    matches!(key, "drawingNo" | "jointNo")
+}
+
+fn hold_frozen(key: &str) -> bool {
+    key == "target"
+}
+
+/// What one keypress means for the cursor of a read-only sheet. Both sheets
+/// share every movement rule; what Enter does is the caller's business.
+#[derive(Debug, PartialEq)]
+enum SheetNav {
+    Move(Option<ActiveCell>),
+    Copy,
+    Clear,
+    Activate,
+    Ignore,
+}
+
+fn sheet_nav<R: grid::SheetRow>(
+    rows: &[R],
+    columns: &[ColumnSpec],
+    cell: &ActiveCell,
+    key: &Key,
+    ctrl: bool,
+    shift: bool,
+) -> SheetNav {
+    if ctrl {
+        return match key {
+            Key::Character(text) if text.eq_ignore_ascii_case("c") => SheetNav::Copy,
+            _ => SheetNav::Ignore,
+        };
+    }
+    match key {
+        Key::Escape => SheetNav::Clear,
+        Key::Enter => SheetNav::Activate,
+        Key::Tab => SheetNav::Move(grid::tab_target(&|_| true, rows, columns, cell, !shift)),
+        Key::ArrowDown => SheetNav::Move(grid::move_selection(rows, columns, cell, 1, 0)),
+        Key::ArrowUp => SheetNav::Move(grid::move_selection(rows, columns, cell, -1, 0)),
+        Key::ArrowLeft => SheetNav::Move(grid::move_selection(rows, columns, cell, 0, -1)),
+        Key::ArrowRight => SheetNav::Move(grid::move_selection(rows, columns, cell, 0, 1)),
+        Key::Home => SheetNav::Move(row_edge(rows, columns, cell, false)),
+        Key::End => SheetNav::Move(row_edge(rows, columns, cell, true)),
+        _ => SheetNav::Ignore,
+    }
+}
+
+/// Home/End: the first/last column of the CURRENT row, like Excel.
+fn row_edge<R: grid::SheetRow>(
+    rows: &[R],
+    columns: &[ColumnSpec],
+    cell: &ActiveCell,
+    last: bool,
+) -> Option<ActiveCell> {
+    let row = rows.iter().position(|row| grid::row_key(row) == cell.row)?;
+    let column = if last {
+        columns.len().saturating_sub(1)
+    } else {
+        0
+    };
+    grid::active_at(rows, columns, row, column, false)
+}
+
+/// The keys that start a selection on a sheet nobody has clicked yet.
+fn starts_selection(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight | Key::Tab
+    )
+}
+
+/// Widen a row window so the active cell is always rendered, even when the
+/// viewport has scrolled away from it: an unmounted input loses the keystroke
+/// being typed into it.
+fn window_with_active<R: grid::SheetRow>(
+    window: (usize, usize),
+    rows: &[R],
+    active: Option<&ActiveCell>,
+) -> (usize, usize) {
+    let (start, end) = window;
+    match active.and_then(|cell| rows.iter().position(|row| grid::row_key(row) == cell.row)) {
+        Some(index) => (start.min(index), end.max(index + 1)),
+        None => (start, end),
+    }
+}
+
+/// Everything one sheet's cells need from the screen around it.
+struct SheetView {
+    active_cell: Option<ActiveCell>,
+    active: Signal<Option<ActiveCell>>,
+    anchor: Signal<Option<CellRef>>,
+    /// Text being typed. Nothing on these sheets is editable, so it never
+    /// changes; `ActiveCellInput` still requires one to exist.
+    draft: Signal<String>,
+    scroll_top: Signal<f64>,
+    viewport_h: Signal<f64>,
+    window_start: usize,
+    window_end: usize,
+}
+
+/// What a sheet's cells and keyboard DO, kept apart from what they show.
+struct SheetActions<R> {
+    on_keydown: EventHandler<KeyboardEvent>,
+    on_row_activate: EventHandler<String>,
+    /// The one column that is an action instead of data, when there is one.
+    cell_action: Option<SheetAction<R>>,
+}
+
+/// A column whose cell is a button. It stays outside the keyboard catalogue:
+/// a write must never be one keystroke away.
+struct SheetAction<R> {
+    key: &'static str,
+    enabled: fn(&R) -> bool,
+    on_click: EventHandler<String>,
+}
+
+/// One sheet: a frozen identity pane plus a scrolling pane, both windowed to
+/// the rows the viewport can show.
+fn sheet_scroll<R: grid::SheetRow>(
+    rows: &[R],
+    columns: &[ColumnSpec],
+    frozen: fn(&str) -> bool,
+    tone: fn(&R, &str) -> Option<&'static str>,
+    view: &SheetView,
+    actions: SheetActions<R>,
+) -> Element {
+    // The action column is LAST, so a text column's index in the selectable
+    // catalogue is also its index in the rendered table. The selection rules
+    // never see the action column: a write must not be one keystroke away.
+    let selectable_len = if actions.cell_action.is_some() {
+        columns.len().saturating_sub(1)
+    } else {
+        columns.len()
+    };
+    let selectable = &columns[..selectable_len];
+    let anchor = (view.anchor)();
+    let selection = match (&anchor, &view.active_cell) {
+        (Some(anchor), Some(focus)) => grid::selection_bounds(anchor, focus, rows, selectable),
+        _ => None,
+    };
+    let active_key = view.active_cell.as_ref().map(|cell| cell.key.as_str());
+    let frozen_count = columns.iter().filter(|column| frozen(column.key)).count();
+    let scrolling_count = columns.len() - frozen_count;
+    let trailing = ((rows.len().saturating_sub(view.window_end)) as f64 * grid::ROW_HEIGHT) as i64;
+    let window_start = view.window_start;
+    let window_end = view.window_end;
+    let on_keydown = actions.on_keydown;
+    let on_row_activate = actions.on_row_activate;
+    let cell_action = actions.cell_action;
+    let mut scroll_top = view.scroll_top;
+    let mut viewport_h = view.viewport_h;
+
+    rsx! {
+        div {
+            class: "dc-scroll",
+            tabindex: "0",
+            onkeydown: move |event| on_keydown.call(event),
+            // The window follows the scrollbar; the height is re-read here as
+            // well as on mount so a resized window still fills.
+            onmounted: move |event| {
+                let mounted = event.data();
+                spawn(async move {
+                    if let Ok(rect) = mounted.get_client_rect().await {
+                        viewport_h.set(rect.height());
+                    }
+                });
+            },
+            onscroll: move |event| {
+                let data = event.data();
+                scroll_top.set(data.scroll_top());
+                let height = f64::from(data.client_height());
+                if (viewport_h() - height).abs() > 0.5 {
+                    viewport_h.set(height);
+                }
+            },
+            // The rows below the window are this padding: the container is the
+            // scroll content, so the scrollbar keeps the height of the full
+            // sheet while the tables only hold the window.
+            div { class: "dc-grid-inner", style: "padding-bottom:{trailing}px",
+                div { class: "dc-left",
+                    table { class: "tbl data-control-table dc-left-table",
+                        thead {
+                            tr {
+                                for column in columns.iter().filter(|column| frozen(column.key)) {
+                                    { head_cell(*column, active_key) }
+                                }
+                            }
+                        }
+                        tbody {
+                            // The rows above the window are one empty cell whose
+                            // height is exactly what those rows would take.
+                            if window_start > 0 {
+                                tr {
+                                    td {
+                                        class: "dc-spacer",
+                                        colspan: "{frozen_count}",
+                                        style: "height:{window_start as f64 * grid::ROW_HEIGHT}px",
+                                    }
+                                }
+                            }
+                            for (row_index, row) in rows.iter().enumerate().skip(window_start).take(window_end.saturating_sub(window_start)) {
+                                {
+                                    let row_id = grid::row_key(row);
+                                    let row_active = view.active_cell.as_ref().is_some_and(|cell| cell.row == row_id);
+                                    let activate = row_id.clone();
+                                    rsx! {
+                                        tr {
+                                            key: "{row_id}",
+                                            class: if row_active { "dc-active-row" } else { "" },
+                                            ondoubleclick: move |_| on_row_activate.call(activate.clone()),
+                                            for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| frozen(column.key)) {
+                                                {
+                                                    let action = cell_action.as_ref().filter(|action| action.key == column.key);
+                                                    rsx! {
+                                                        if let Some(action) = action {
+                                                            { action_cell(row, *column, action) }
+                                                        } else {
+                                                            { sheet_cell(row, *column, row_index, column_index, view, selection, tone(row, column.key)) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "dc-right",
+                    table { class: "tbl data-control-table dc-right-table",
+                        thead {
+                            tr {
+                                for column in columns.iter().filter(|column| !frozen(column.key)) {
+                                    { head_cell(*column, active_key) }
+                                }
+                            }
+                        }
+                        tbody {
+                            // Same window as the frozen pane, or the two tables
+                            // would not share a row line.
+                            if window_start > 0 {
+                                tr {
+                                    td {
+                                        class: "dc-spacer",
+                                        colspan: "{scrolling_count}",
+                                        style: "height:{window_start as f64 * grid::ROW_HEIGHT}px",
+                                    }
+                                }
+                            }
+                            for (row_index, row) in rows.iter().enumerate().skip(window_start).take(window_end.saturating_sub(window_start)) {
+                                {
+                                    let row_id = grid::row_key(row);
+                                    let row_active = view.active_cell.as_ref().is_some_and(|cell| cell.row == row_id);
+                                    let activate = row_id.clone();
+                                    rsx! {
+                                        tr {
+                                            key: "{row_id}",
+                                            class: if row_active { "dc-active-row" } else { "" },
+                                            ondoubleclick: move |_| on_row_activate.call(activate.clone()),
+                                            for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| !frozen(column.key)) {
+                                                {
+                                                    let action = cell_action.as_ref().filter(|action| action.key == column.key);
+                                                    rsx! {
+                                                        if let Some(action) = action {
+                                                            { action_cell(row, *column, action) }
+                                                        } else {
+                                                            { sheet_cell(row, *column, row_index, column_index, view, selection, tone(row, column.key)) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn head_cell(column: ColumnSpec, active_key: Option<&str>) -> Element {
+    let mut head_class = grid::cell_class(column).to_string();
+    if active_key == Some(column.key) {
+        head_class.push_str(" dc-active-col");
+    }
+    rsx! {
+        th {
+            key: "{column.key}",
+            scope: "col",
+            class: "{head_class}",
+            style: grid::width_style(column, false),
+            title: "{column.header}",
+            "{column.header}"
+        }
+    }
+}
+
+/// One read-only text cell. The selected cell becomes the sheet's single
+/// (readonly) input so the keyboard keeps focus on the cell it is moving,
+/// exactly like the QC workbooks.
+fn sheet_cell<R: grid::SheetRow>(
+    row: &R,
+    column: ColumnSpec,
+    row_index: usize,
+    column_index: usize,
+    view: &SheetView,
+    selection: Option<(usize, usize, usize, usize)>,
+    tone: Option<&'static str>,
+) -> Element {
+    let row_id = grid::row_key(row);
+    let key = column.key.to_string();
+    let value = row.text(column.key);
+    let is_active = view
+        .active_cell
+        .as_ref()
+        .is_some_and(|cell| cell.row == row_id && cell.key == key);
+    let in_range = selection.is_some_and(|(first_row, last_row, first_column, last_column)| {
+        row_index >= first_row
+            && row_index <= last_row
+            && column_index >= first_column
+            && column_index <= last_column
+    });
+    let mut cell_class = grid::cell_class(column).to_string();
+    if in_range {
+        cell_class.push_str(" dc-selected");
+    }
+    let inner_class = match tone {
+        Some(tone) => format!("dc-cell ro tone-{tone}"),
+        None => "dc-cell ro".to_string(),
+    };
+    let mut active = view.active;
+    let mut anchor = view.anchor;
+    let click_row = row_id.clone();
+    let click_key = key.clone();
+    let click_value = value.clone();
+    let title = value.clone();
+    rsx! {
+        td {
+            key: "{key}",
+            class: "{cell_class}",
+            style: grid::width_style(column, false),
+            if is_active {
+                ActiveCellInput {
+                    value: value.clone(),
+                    can_edit: false,
+                    editing: false,
+                    title,
+                    draft: view.draft,
+                    on_input: move |_| {},
+                    on_click: move |_| {},
+                    on_blur: move |_| {},
+                }
+            } else {
+                div {
+                    class: "{inner_class}",
+                    role: "gridcell",
+                    tabindex: "-1",
+                    title: "{title}",
+                    onclick: move |event: MouseEvent| {
+                        // Shift+click extends the range; a plain click starts a new one.
+                        if !event.modifiers().shift() || anchor().is_none() {
+                            anchor.set(Some(CellRef {
+                                row: click_row.clone(),
+                                key: click_key.clone(),
+                            }));
+                        }
+                        active.set(Some(ActiveCell {
+                            row: click_row.clone(),
+                            key: click_key.clone(),
+                            draft: click_value.clone(),
+                            original: click_value.clone(),
+                            editing: false,
+                        }));
+                    },
+                    "{value}"
+                }
+            }
+        }
+    }
+}
+
+/// The action cell: a button for the rows the rules allow, a dash otherwise.
+/// It is never the active cell, so it can never be triggered by a key.
+fn action_cell<R: grid::SheetRow>(row: &R, column: ColumnSpec, action: &SheetAction<R>) -> Element {
+    let row_id = grid::row_key(row);
+    let enabled = (action.enabled)(row);
+    let on_click = action.on_click;
+    rsx! {
+        td {
+            key: "{column.key}",
+            style: grid::width_style(column, false),
+            if enabled {
+                button {
+                    class: "btn sm",
+                    // .btn.sm is 32px tall while a sheet row is exactly
+                    // grid::ROW_HEIGHT (28px): a taller button would stretch one
+                    // row and the two panes would stop sharing row lines.
+                    style: "height:24px;padding:0 8px",
+                    onclick: move |_| on_click.call(row_id.clone()),
+                    "Release"
+                }
+            } else {
+                span { class: "dc-cell ro", "—" }
+            }
+        }
+    }
+}
+
+/// Every attempt-scoped draft on the screen, so selecting a row resets exactly
+/// the same fields wherever it is picked (Enter, double-click).
+#[derive(Clone, Copy)]
+struct AttemptForm {
+    selected: Signal<Option<i64>>,
+    drawing: Signal<String>,
+    joint: Signal<String>,
+    report: Signal<String>,
+    standard: Signal<String>,
+    clause: Signal<String>,
+    verdict: Signal<InspectionResult>,
+    result_date: Signal<String>,
+    result_date_error: Signal<Option<String>>,
+    defect_type: Signal<String>,
+    defect_location: Signal<String>,
+    defect_length: Signal<String>,
+    defect_unit: Signal<String>,
+    defect_errors: Signal<BTreeMap<String, String>>,
+    repair_method: Signal<InspectionMethod>,
+}
+
+impl AttemptForm {
+    /// What picking an attempt means: remember it, seed the New inspection form
+    /// with its joint, drop the drafts that belonged to the previous attempt (a
+    /// carried report number can collide with another joint's unique key), and
+    /// seed the repair form with the method that was inspected.
+    fn select(&mut self, row: &InspectionSheetRow) {
+        self.selected.set(Some(row.id));
+        self.drawing.set(row.drawing.clone());
+        self.joint.set(row.joint.clone());
+        self.reset_attempt_drafts();
+        self.repair_method.set(row.method);
+    }
+
+    /// Clear the selection: the attempt drafts go, the joint fields stay
+    /// because the New inspection form is still about them.
+    fn clear(&mut self) {
+        self.selected.set(None);
+        self.reset_attempt_drafts();
+    }
+
+    fn reset_attempt_drafts(&mut self) {
+        self.report.set(String::new());
+        self.standard.set(String::new());
+        self.clause.set(String::new());
+        self.verdict.set(InspectionResult::Accept);
+        self.result_date.set(today());
+        self.result_date_error.set(None);
+        self.defect_type.set(String::new());
+        self.defect_location.set(String::new());
+        self.defect_length.set(String::new());
+        self.defect_unit.set(String::new());
+        self.defect_errors.set(BTreeMap::new());
+    }
+}
+
 #[component]
 pub fn Quality(
     project_code: String,
@@ -94,7 +777,7 @@ pub fn Quality(
     let mut inspections_offline = use_signal(|| false);
     let mut holds_offline = use_signal(|| false);
     let mut summary = use_signal(|| None::<JointQcSummaryDto>);
-    let mut selected = use_signal(|| None::<i64>);
+    let selected = use_signal(|| None::<i64>);
     // Which attempt the `defects`/`summary` signals currently describe. Without
     // it, a row picked after another would show the previous joint's evidence
     // until the fetch came back, and clearing the selection had nothing to compare.
@@ -148,6 +831,39 @@ pub fn Quality(
     // screen is stale. A counter instead of a bool because two writes in a row
     // must each trigger a reload, not coalesce into one.
     let mut reload = use_signal(|| 0u32);
+
+    // --- The two read-only QC sheets --------------------------------------
+    // One cursor, one Shift+click corner and one scroll position per sheet.
+    // The draft signal is shared and never changes: nothing in either sheet is
+    // editable, but ActiveCellInput needs a draft to exist.
+    let mut inspection_active = use_signal(|| None::<ActiveCell>);
+    let mut inspection_anchor = use_signal(|| None::<CellRef>);
+    let inspection_scroll_top = use_signal(|| 0f64);
+    let inspection_viewport_h = use_signal(|| 1000f64);
+    let mut hold_active = use_signal(|| None::<ActiveCell>);
+    let mut hold_anchor = use_signal(|| None::<CellRef>);
+    let hold_scroll_top = use_signal(|| 0f64);
+    let hold_viewport_h = use_signal(|| 1000f64);
+    let draft = use_signal(String::new);
+    // One value per attempt-scoped draft: selecting a row resets the same
+    // fields whether it was picked by Enter or by double-click.
+    let attempt_form = AttemptForm {
+        selected,
+        drawing,
+        joint,
+        report,
+        standard,
+        clause,
+        verdict,
+        result_date,
+        result_date_error,
+        defect_type,
+        defect_location,
+        defect_length,
+        defect_unit,
+        defect_errors,
+        repair_method,
+    };
 
     let api_value = api.read().clone();
     let store_value = store.read().clone();
@@ -332,6 +1048,287 @@ pub fn Quality(
     // The joint a defect or repair belongs to is the one on the SELECTED attempt,
     // never the New inspection form's type-ahead fields: a shared key made two
     // joints share one queue slot, so a blocked write on one stopped the other.
+
+    // --- The two read-only sheets: rows, windows and keyboards -------------
+    let inspection_rows = inspection_sheet_rows(&inspection_list);
+    let hold_rows = hold_sheet_rows(&hold_list, user_id);
+
+    // Only the rows the viewport can show are rendered (grid::row_window). A
+    // memo keeps a scroll that stays inside the same rows from repainting the
+    // sheet, which is what makes a 200-attempt page cheap.
+    let inspection_window = use_memo(move || {
+        grid::row_window(
+            inspection_scroll_top(),
+            inspection_viewport_h(),
+            inspections.read().len(),
+            grid::ROW_HEIGHT,
+            grid::ROW_OVERSCAN,
+        )
+    });
+    let hold_window = use_memo(move || {
+        grid::row_window(
+            hold_scroll_top(),
+            hold_viewport_h(),
+            holds.read().len(),
+            grid::ROW_HEIGHT,
+            grid::ROW_OVERSCAN,
+        )
+    });
+
+    // A page change can drop the row a cursor or a Shift+click corner points at.
+    // Keeping the key would make every later arrow key silently do nothing.
+    use_effect(move || {
+        let active = inspection_active();
+        let anchor = inspection_anchor();
+        let ids: Vec<String> = inspections
+            .read()
+            .iter()
+            .map(|row| inspection_key(row.id))
+            .collect();
+        if let Some(cell) = active
+            && !ids.contains(&cell.row)
+        {
+            inspection_active.set(None);
+        }
+        if let Some(corner) = anchor
+            && !ids.contains(&corner.row)
+        {
+            inspection_anchor.set(None);
+        }
+    });
+    use_effect(move || {
+        let active = hold_active();
+        let anchor = hold_anchor();
+        let ids: Vec<String> = holds.read().iter().map(|row| hold_key(row.id)).collect();
+        if let Some(cell) = active
+            && !ids.contains(&cell.row)
+        {
+            hold_active.set(None);
+        }
+        if let Some(corner) = anchor
+            && !ids.contains(&corner.row)
+        {
+            hold_anchor.set(None);
+        }
+    });
+
+    // The Release column is outside the keyboard catalogue: a write must not be
+    // one keystroke away, so the cursor never lands on it.
+    let hold_selectable = &HOLD_SHEET_COLUMNS[..HOLD_SHEET_COLUMNS.len() - 1];
+
+    // One keyboard owner per sheet. The selected cell keeps focus (its input is
+    // the only focused element), so moving does not rebuild a handler per cell.
+    let inspection_keyboard = EventHandler::new({
+        let rows = inspection_rows.clone();
+        let mut active = inspection_active;
+        let mut anchor = inspection_anchor;
+        let mut form = attempt_form;
+        move |event: KeyboardEvent| {
+            if event.modifiers().alt() || event.modifiers().meta() {
+                return;
+            }
+            let key = event.key();
+            let Some(cell) = active() else {
+                if starts_selection(&key) {
+                    event.prevent_default();
+                    if let Some(first) =
+                        grid::active_at(&rows, &INSPECTION_SHEET_COLUMNS, 0, 0, false)
+                    {
+                        active.set(Some(first));
+                    }
+                }
+                return;
+            };
+            match sheet_nav(
+                &rows,
+                &INSPECTION_SHEET_COLUMNS,
+                &cell,
+                &key,
+                event.modifiers().ctrl(),
+                event.modifiers().shift(),
+            ) {
+                SheetNav::Ignore => {}
+                SheetNav::Move(next) => {
+                    event.prevent_default();
+                    if let Some(next) = next {
+                        active.set(Some(next));
+                    }
+                }
+                SheetNav::Copy => {
+                    event.prevent_default();
+                    // A single cell has no range; use the cell itself as both
+                    // corners so copy works without a Shift+click.
+                    let corner = anchor().unwrap_or(CellRef {
+                        row: cell.row.clone(),
+                        key: cell.key.clone(),
+                    });
+                    grid::copy_selection(
+                        &rows,
+                        &INSPECTION_SHEET_COLUMNS,
+                        &corner,
+                        &cell,
+                        on_error,
+                        on_notice,
+                    );
+                }
+                SheetNav::Clear => {
+                    event.prevent_default();
+                    active.set(None);
+                    anchor.set(None);
+                }
+                SheetNav::Activate => {
+                    event.prevent_default();
+                    if let Some(row) = rows.iter().find(|row| grid::row_key(row) == cell.row) {
+                        form.select(row);
+                    }
+                }
+            }
+        }
+    });
+
+    let hold_keyboard = EventHandler::new({
+        let rows = hold_rows.clone();
+        let mut active = hold_active;
+        let mut anchor = hold_anchor;
+        move |event: KeyboardEvent| {
+            if event.modifiers().alt() || event.modifiers().meta() {
+                return;
+            }
+            let key = event.key();
+            let Some(cell) = active() else {
+                if starts_selection(&key) {
+                    event.prevent_default();
+                    if let Some(first) = grid::active_at(&rows, hold_selectable, 0, 0, false) {
+                        active.set(Some(first));
+                    }
+                }
+                return;
+            };
+            match sheet_nav(
+                &rows,
+                hold_selectable,
+                &cell,
+                &key,
+                event.modifiers().ctrl(),
+                event.modifiers().shift(),
+            ) {
+                SheetNav::Ignore => {}
+                SheetNav::Move(next) => {
+                    event.prevent_default();
+                    if let Some(next) = next {
+                        active.set(Some(next));
+                    }
+                }
+                SheetNav::Copy => {
+                    event.prevent_default();
+                    let corner = anchor().unwrap_or(CellRef {
+                        row: cell.row.clone(),
+                        key: cell.key.clone(),
+                    });
+                    grid::copy_selection(
+                        &rows,
+                        hold_selectable,
+                        &corner,
+                        &cell,
+                        on_error,
+                        on_notice,
+                    );
+                }
+                SheetNav::Clear => {
+                    event.prevent_default();
+                    active.set(None);
+                    anchor.set(None);
+                }
+                // Enter never releases a hold: the Release button is the only
+                // way to write one, so a keystroke cannot close a hold.
+                SheetNav::Activate => event.prevent_default(),
+            }
+        }
+    });
+
+    let inspection_active_now = inspection_active();
+    let hold_active_now = hold_active();
+    let (inspection_window_start, inspection_window_end) = window_with_active(
+        inspection_window(),
+        &inspection_rows,
+        inspection_active_now.as_ref(),
+    );
+    let (hold_window_start, hold_window_end) =
+        window_with_active(hold_window(), &hold_rows, hold_active_now.as_ref());
+
+    let inspection_view = SheetView {
+        active_cell: inspection_active_now,
+        active: inspection_active,
+        anchor: inspection_anchor,
+        draft,
+        scroll_top: inspection_scroll_top,
+        viewport_h: inspection_viewport_h,
+        window_start: inspection_window_start,
+        window_end: inspection_window_end,
+    };
+    let hold_view = SheetView {
+        active_cell: hold_active_now,
+        active: hold_active,
+        anchor: hold_anchor,
+        draft,
+        scroll_top: hold_scroll_top,
+        viewport_h: hold_viewport_h,
+        window_start: hold_window_start,
+        window_end: hold_window_end,
+    };
+
+    // Enter and double-click both select an attempt; the old Select button did
+    // the same work, so it lives here once instead of in two handlers.
+    let activate_attempt = EventHandler::new(move |row_key: String| {
+        let found = inspections
+            .read()
+            .iter()
+            .find(|row| inspection_key(row.id) == row_key)
+            .map(InspectionSheetRow::from_dto);
+        let Some(row) = found else {
+            return;
+        };
+        let mut form = attempt_form;
+        form.select(&row);
+    });
+    // A release is a real write: it names the hold it closes, so a retry can
+    // never release a second one.
+    let release_hold = EventHandler::new(move |row_key: String| {
+        let Some(hold_id) = holds
+            .read()
+            .iter()
+            .find(|hold| hold_key(hold.id) == row_key)
+            .map(|hold| hold.id)
+        else {
+            return;
+        };
+        let request = ReleaseHoldRequest {
+            hold_id,
+            reason: Some("Released from the desktop".into()),
+        };
+        enqueue(
+            api.read().clone(),
+            store.read().clone(),
+            PendingQcWrite::release(project(), request),
+            on_error,
+            reload,
+        );
+    });
+
+    let inspection_actions: SheetActions<InspectionSheetRow> = SheetActions {
+        on_keydown: inspection_keyboard,
+        on_row_activate: activate_attempt,
+        cell_action: None,
+    };
+    let hold_actions: SheetActions<HoldSheetRow> = SheetActions {
+        on_keydown: hold_keyboard,
+        on_row_activate: EventHandler::default(),
+        cell_action: Some(SheetAction {
+            key: "release",
+            enabled: |row: &HoldSheetRow| row.can_release,
+            on_click: release_hold,
+        }),
+    };
 
     rsx! {
         div { class: "page",
@@ -528,50 +1525,21 @@ pub fn Quality(
             }
         }
 
-        div { class: "card",
-            header { h2 { "Inspection attempts" } }
-            div { class: "tbl-wrap",
-                table { class: "tbl",
-                    thead { tr { th{"Drawing"} th{"Joint"} th{"Method"} th{"Result"} th{"Report"} th{"Repair"} th{""} } }
-                    tbody {
-                        for row in inspection_list.iter().cloned() {
-                            tr { key:"{row.id}",
-                                td { class: "mono", "{row.weld_map_drawing_no}" }
-                                td { class: "mono", "{row.joint_no}" }
-                                td { "{row.method.label()}" }
-                                td { crate::ui::Pill { tone: result_tone(row.result).to_string(), label: result_label(row.result).to_string() } }
-                                td { class: "mono", {row.report_no.clone().unwrap_or_else(|| "—".into())} }
-                                td { class: "mono", {row.repair_id.map(|id| format!("#{id}")).unwrap_or_else(|| "—".into())} }
-                                td { class: "r",
-                                    button { class: "btn sm", onclick:move|_|{
-                                        selected.set(Some(row.id));
-                                        drawing.set(row.weld_map_drawing_no.clone());
-                                        joint.set(row.joint_no.clone());
-                                        // Result and defect drafts belong to one attempt.
-                                        // Carrying a report number to another joint can
-                                        // collide with its unique report key.
-                                        report.set(String::new());
-                                        standard.set(String::new());
-                                        clause.set(String::new());
-                                        verdict.set(InspectionResult::Accept);
-                                        result_date.set(today());
-                                        result_date_error.set(None);
-                                        defect_type.set(String::new());
-                                        defect_location.set(String::new());
-                                        defect_length.set(String::new());
-                                        defect_unit.set(String::new());
-                                        defect_errors.set(BTreeMap::new());
-                                        // A re-exam usually repeats the method that failed,
-                                        // so the row seeds the repair form — the user can
-                                        // still choose any method the repair requires.
-                                        repair_method.set(row.method);
-                                    }, "Select" }
-                                }
-                            }
-                        }
-                    }
-                }
+        div { class: "card dc-grid-card",
+            header {
+                h2 { "Inspection attempts" }
+                // The Select button is gone: row activation is the way in now,
+                // and the sheet says so instead of leaving it to be guessed.
+                span { class: "hint", "Enter or double-click a row to select the attempt" }
             }
+            { sheet_scroll(
+                &inspection_rows,
+                &INSPECTION_SHEET_COLUMNS,
+                inspection_frozen,
+                |row: &InspectionSheetRow, column: &str| row.tone(column),
+                &inspection_view,
+                inspection_actions,
+            ) }
             div { class: "filters", style:"justify-content:space-between;align-items:center;padding:8px 12px",
                 span { class: "page-sub",
                     "Showing {inspection_shown} of {inspection_count} inspections · page {inspection_page_no}"
@@ -580,8 +1548,16 @@ pub fn Quality(
                     }
                 }
                 div { class: "filters",
-                    button { class: "btn sm", disabled: inspection_page_no <= 1, onclick: move |_| inspection_page -= 1, "Previous" }
-                    button { class: "btn sm", disabled: inspection_page_no * QC_PAGE_SIZE >= inspection_count, onclick: move |_| inspection_page += 1, "Next" }
+                    button { class: "btn sm", disabled: inspection_page_no <= 1, onclick: move |_| {
+                        inspection_active.set(None);
+                        inspection_anchor.set(None);
+                        inspection_page -= 1;
+                    }, "Previous" }
+                    button { class: "btn sm", disabled: inspection_page_no * QC_PAGE_SIZE >= inspection_count, onclick: move |_| {
+                        inspection_active.set(None);
+                        inspection_anchor.set(None);
+                        inspection_page += 1;
+                    }, "Next" }
                 }
             }
         }
@@ -605,18 +1581,8 @@ pub fn Quality(
                         class: "btn ghost sm",
                         style: "margin-left: auto",
                         onclick: move |_| {
-                            selected.set(None);
-                            report.set(String::new());
-                            standard.set(String::new());
-                            clause.set(String::new());
-                            verdict.set(InspectionResult::Accept);
-                            result_date.set(today());
-                            result_date_error.set(None);
-                            defect_type.set(String::new());
-                            defect_location.set(String::new());
-                            defect_length.set(String::new());
-                            defect_unit.set(String::new());
-                            defect_errors.set(BTreeMap::new());
+                            let mut form = attempt_form;
+                            form.clear();
                         },
                         "Clear selection"
                     }
@@ -1043,7 +2009,7 @@ pub fn Quality(
             }
         }
 
-        div { class: "card",
+        div { class: "card dc-grid-card",
             header {
                 h2 { "Hold events" }
                 span { class: "hint", "A hold stops work on a spool until somebody releases it" }
@@ -1083,58 +2049,14 @@ pub fn Quality(
                         "Set spool hold"
                     }
                 }
-                div { class: "tbl-wrap",
-                    table { class: "tbl",
-                        thead { tr {
-                            th { "Action" }
-                            th { "Target" }
-                            th { "Reason" }
-                            th { "Actor" }
-                            th { "" }
-                        } }
-                        tbody {
-                            for hold in hold_list.iter().cloned() {
-                                tr { key: "{hold.id}",
-                                    td {
-                                        crate::ui::Pill {
-                                            tone: if hold.action == "Set" { "warn".to_string() } else { "ok".to_string() },
-                                            label: hold.action.clone(),
-                                        }
-                                    }
-                                    td { class: "mono",
-                                        {hold.spool_code.clone().or_else(|| hold.weld_map_drawing_no.clone()).unwrap_or_else(|| "—".into())}
-                                    }
-                                    td { {hold.reason.clone()} }
-                                    td { {hold.actor_name.clone().unwrap_or_else(|| "—".into())} }
-                                    td { class: "r",
-                                        if hold.action == "Set" && hold.actor_id != Some(user_id) {
-                                            // Maker-checker: the person who raised the hold may
-                                            // not release it, so the button is absent rather
-                                            // than present-and-refused.
-                                            button {
-                                                class: "btn sm",
-                                                onclick: move |_| {
-                                                    let request = ReleaseHoldRequest {
-                                                        hold_id: hold.id,
-                                                        reason: Some("Released from the desktop".into()),
-                                                    };
-                                                    enqueue(
-                                                        api.read().clone(),
-                                                        store.read().clone(),
-                                                        PendingQcWrite::release(project(), request),
-                                                        on_error,
-                                                        reload,
-                                                    );
-                                                },
-                                                "Release"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                { sheet_scroll(
+                    &hold_rows,
+                    &HOLD_SHEET_COLUMNS,
+                    hold_frozen,
+                    |row: &HoldSheetRow, column: &str| row.tone(column),
+                    &hold_view,
+                    hold_actions,
+                ) }
                 div { class: "filters", style:"justify-content:space-between;align-items:center;padding:8px 12px",
                     span { class: "page-sub",
                         "Showing {hold_shown} of {hold_count} hold events · page {hold_page_no}"
@@ -1143,8 +2065,16 @@ pub fn Quality(
                         }
                     }
                     div { class: "filters",
-                        button { class: "btn sm", disabled: hold_page_no <= 1, onclick: move |_| hold_page -= 1, "Previous" }
-                        button { class: "btn sm", disabled: hold_page_no * QC_PAGE_SIZE >= hold_count, onclick: move |_| hold_page += 1, "Next" }
+                        button { class: "btn sm", disabled: hold_page_no <= 1, onclick: move |_| {
+                            hold_active.set(None);
+                            hold_anchor.set(None);
+                            hold_page -= 1;
+                        }, "Previous" }
+                        button { class: "btn sm", disabled: hold_page_no * QC_PAGE_SIZE >= hold_count, onclick: move |_| {
+                            hold_active.set(None);
+                            hold_anchor.set(None);
+                            hold_page += 1;
+                        }, "Next" }
                     }
                 }
             }
@@ -1565,6 +2495,7 @@ fn nonempty(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid::SheetRow;
 
     #[test]
     fn a_bad_date_blocks_the_inspection_instead_of_becoming_today() {
@@ -1755,5 +2686,311 @@ mod tests {
             );
         }
         assert_eq!(QC_REPORT_FORMATS[0], "xlsx");
+    }
+
+    // ---------------------------------------------------------- QC sheets --
+
+    fn attempt(id: i64, drawing: &str, joint: &str) -> InspectionDto {
+        InspectionDto {
+            id,
+            weld_map_drawing_no: drawing.into(),
+            joint_no: joint.into(),
+            method: InspectionMethod::RT,
+            request_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            request_no: None,
+            coverage_percent: None,
+            result: InspectionResult::Pending,
+            inspection_date: None,
+            report_no: None,
+            acceptance_standard: None,
+            acceptance_clause: None,
+            inspector: None,
+            notes: None,
+            result_inspection_id: None,
+            repair_id: None,
+            created_by: None,
+            created_by_name: None,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn attempt_rows(count: i64) -> Vec<InspectionSheetRow> {
+        let dtos: Vec<InspectionDto> = (1..=count)
+            .map(|id| attempt(id, "WM-1", &format!("J-{id}")))
+            .collect();
+        inspection_sheet_rows(&dtos)
+    }
+
+    fn hold_event(id: i64, action: &str, actor_id: Option<i64>) -> HoldDto {
+        HoldDto {
+            id,
+            target_type: "Spool".into(),
+            spool_code: Some("SP-1".into()),
+            weld_map_drawing_no: None,
+            joint_no: None,
+            hold_id: None,
+            action: action.into(),
+            reason: "Fit-up mismatch".into(),
+            actor_id,
+            actor_name: Some("QC One".into()),
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn an_attempt_row_projects_every_register_field() {
+        let mut dto = attempt(7, "WM-1", "J-1");
+        dto.method = InspectionMethod::UT;
+        dto.result = InspectionResult::Reject;
+        dto.report_no = Some("UT-1".into());
+        dto.repair_id = Some(12);
+        let rows = inspection_sheet_rows(&[dto]);
+        let row = &rows[0];
+
+        // The key is the attempt id, namespaced: a hold row can share the id.
+        assert_eq!(row.key(), "attempt-7");
+        assert_eq!(row.text("drawingNo"), "WM-1");
+        assert_eq!(row.text("jointNo"), "J-1");
+        assert_eq!(row.text("method"), "UT");
+        assert_eq!(row.text("result"), "Reject");
+        assert_eq!(row.text("reportNo"), "UT-1");
+        assert_eq!(row.text("repairId"), "#12");
+        // The verdict tone follows the result, and only the result has one.
+        assert_eq!(row.tone("result"), Some("bad"));
+        assert_eq!(row.tone("drawingNo"), None);
+    }
+
+    #[test]
+    fn a_missing_report_or_repair_reads_as_a_dash() {
+        // The old table printed "—" for both; an empty cell would read as
+        // "not loaded" instead of "none".
+        let rows = inspection_sheet_rows(&[attempt(1, "WM-1", "J-1")]);
+        assert_eq!(rows[0].text("reportNo"), "—");
+        assert_eq!(rows[0].text("repairId"), "—");
+    }
+
+    #[test]
+    fn every_inspection_column_is_projected_and_unique() {
+        let mut dto = attempt(1, "WM-1", "J-1");
+        dto.report_no = Some("RT-1".into());
+        dto.repair_id = Some(2);
+        let row = InspectionSheetRow::from_dto(&dto);
+        let mut keys = std::collections::BTreeSet::new();
+        for column in INSPECTION_SHEET_COLUMNS {
+            assert!(keys.insert(column.key), "duplicate column {}", column.key);
+            assert!(
+                !row.text(column.key).is_empty(),
+                "column {} has no projection",
+                column.key
+            );
+        }
+    }
+
+    #[test]
+    fn the_sheet_headers_are_the_words_the_table_used() {
+        let inspections: Vec<&str> = INSPECTION_SHEET_COLUMNS
+            .iter()
+            .map(|column| column.header)
+            .collect();
+        // The old trailing "Select" column is gone: row activation replaced it.
+        assert_eq!(
+            inspections,
+            vec!["Drawing", "Joint", "Method", "Result", "Report", "Repair"]
+        );
+        let holds: Vec<&str> = HOLD_SHEET_COLUMNS
+            .iter()
+            .map(|column| column.header)
+            .collect();
+        assert_eq!(holds, vec!["Target", "Action", "Reason", "Actor", ""]);
+    }
+
+    #[test]
+    fn the_inspection_sheet_pins_drawing_and_joint() {
+        let frozen: Vec<&str> = INSPECTION_SHEET_COLUMNS
+            .iter()
+            .map(|column| column.key)
+            .filter(|key| inspection_frozen(key))
+            .collect();
+        assert_eq!(frozen, vec!["drawingNo", "jointNo"]);
+    }
+
+    #[test]
+    fn the_hold_sheet_pins_the_target_and_keeps_the_action_column_last() {
+        let frozen: Vec<&str> = HOLD_SHEET_COLUMNS
+            .iter()
+            .map(|column| column.key)
+            .filter(|key| hold_frozen(key))
+            .collect();
+        assert_eq!(frozen, vec!["target"]);
+        // The Release button is an action, not data: last column, and outside
+        // the catalogue the keyboard walks.
+        assert_eq!(
+            HOLD_SHEET_COLUMNS.last().map(|column| column.key),
+            Some("release")
+        );
+    }
+
+    #[test]
+    fn a_hold_can_only_be_released_by_somebody_else() {
+        // Maker-checker: the person who raised a hold may not release it.
+        let rows = hold_sheet_rows(
+            &[
+                hold_event(1, "Set", Some(9)),
+                hold_event(2, "Set", Some(4)),
+                hold_event(3, "Released", Some(4)),
+            ],
+            4,
+        );
+        assert!(rows[0].can_release);
+        assert!(
+            !rows[1].can_release,
+            "the maker cannot release their own hold"
+        );
+        assert!(!rows[2].can_release, "a released hold is already closed");
+        assert_eq!(rows[0].key(), "hold-1");
+        assert_eq!(rows[0].text("target"), "SP-1");
+        assert_eq!(rows[0].tone("action"), Some("warn"));
+        assert_eq!(rows[2].tone("action"), Some("ok"));
+    }
+
+    #[test]
+    fn a_hold_without_a_spool_or_actor_falls_back_to_the_drawing_and_a_dash() {
+        let mut dto = hold_event(1, "Set", Some(1));
+        dto.spool_code = None;
+        dto.weld_map_drawing_no = Some("WM-9".into());
+        dto.actor_name = None;
+        let rows = hold_sheet_rows(&[dto], 1);
+        assert_eq!(rows[0].text("target"), "WM-9");
+        assert_eq!(rows[0].text("actor"), "—");
+    }
+
+    #[test]
+    fn every_hold_column_is_projected_and_unique() {
+        let rows = hold_sheet_rows(&[hold_event(1, "Set", Some(2))], 1);
+        let row = &rows[0];
+        let mut keys = std::collections::BTreeSet::new();
+        for column in HOLD_SHEET_COLUMNS {
+            assert!(keys.insert(column.key), "duplicate column {}", column.key);
+            // The release column is an action, not data.
+            if column.key != "release" {
+                assert!(
+                    !row.text(column.key).is_empty(),
+                    "column {} has no projection",
+                    column.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_moves_like_excel_over_a_read_only_sheet() {
+        let rows = attempt_rows(3);
+        let columns = &INSPECTION_SHEET_COLUMNS;
+        let start = grid::active_at(&rows, columns, 0, 0, false).unwrap();
+
+        assert_eq!(
+            sheet_nav(&rows, columns, &start, &Key::ArrowDown, false, false),
+            SheetNav::Move(grid::active_at(&rows, columns, 1, 0, false))
+        );
+        assert_eq!(
+            sheet_nav(&rows, columns, &start, &Key::ArrowRight, false, false),
+            SheetNav::Move(grid::active_at(&rows, columns, 0, 1, false))
+        );
+        // An arrow at the edge clamps instead of wrapping.
+        assert_eq!(
+            sheet_nav(&rows, columns, &start, &Key::ArrowUp, false, false),
+            SheetNav::Move(Some(start.clone()))
+        );
+        // Home/End stay on the current row.
+        let middle = grid::active_at(&rows, columns, 1, 3, false).unwrap();
+        assert_eq!(
+            sheet_nav(&rows, columns, &middle, &Key::End, false, false),
+            SheetNav::Move(grid::active_at(
+                &rows,
+                columns,
+                1,
+                INSPECTION_SHEET_COLUMNS.len() - 1,
+                false
+            ))
+        );
+        assert_eq!(
+            sheet_nav(&rows, columns, &middle, &Key::Home, false, false),
+            SheetNav::Move(grid::active_at(&rows, columns, 1, 0, false))
+        );
+        assert_eq!(
+            sheet_nav(&rows, columns, &start, &Key::Escape, false, false),
+            SheetNav::Clear
+        );
+        assert_eq!(
+            sheet_nav(&rows, columns, &start, &Key::Enter, false, false),
+            SheetNav::Activate
+        );
+        assert_eq!(
+            sheet_nav(
+                &rows,
+                columns,
+                &start,
+                &Key::Character("c".into()),
+                true,
+                false
+            ),
+            SheetNav::Copy
+        );
+        // Ctrl+V goes nowhere: nothing on the sheet is editable.
+        assert_eq!(
+            sheet_nav(
+                &rows,
+                columns,
+                &start,
+                &Key::Character("v".into()),
+                true,
+                false
+            ),
+            SheetNav::Ignore
+        );
+    }
+
+    #[test]
+    fn tab_walks_to_the_next_cell_and_wraps_to_the_next_row() {
+        let rows = attempt_rows(3);
+        let columns = &INSPECTION_SHEET_COLUMNS;
+        let last = grid::active_at(&rows, columns, 0, columns.len() - 1, false).unwrap();
+        assert_eq!(
+            sheet_nav(&rows, columns, &last, &Key::Tab, false, false),
+            SheetNav::Move(grid::active_at(&rows, columns, 1, 0, false))
+        );
+        let first_of_second = grid::active_at(&rows, columns, 1, 0, false).unwrap();
+        assert_eq!(
+            sheet_nav(&rows, columns, &first_of_second, &Key::Tab, false, true),
+            SheetNav::Move(grid::active_at(&rows, columns, 0, columns.len() - 1, false))
+        );
+    }
+
+    #[test]
+    fn the_row_window_widens_to_keep_the_active_cell_rendered() {
+        let rows = attempt_rows(6);
+        let active = grid::active_at(&rows, &INSPECTION_SHEET_COLUMNS, 2, 1, false).unwrap();
+        // Above the window: the start moves up to it.
+        assert_eq!(window_with_active((4, 6), &rows, Some(&active)), (2, 6));
+        // Below the window: the end moves down past it.
+        assert_eq!(window_with_active((0, 2), &rows, Some(&active)), (0, 3));
+        // No active cell: the window is exactly what the viewport asked for.
+        assert_eq!(window_with_active((0, 2), &rows, None), (0, 2));
+    }
+
+    #[test]
+    fn a_range_of_attempts_copies_as_excel_tsv() {
+        let rows = attempt_rows(2);
+        let columns = &INSPECTION_SHEET_COLUMNS;
+        let anchor = CellRef {
+            row: rows[0].key(),
+            key: "jointNo".into(),
+        };
+        let focus = grid::active_at(&rows, columns, 1, 2, false).unwrap();
+        let bounds = grid::selection_bounds(&anchor, &focus, &rows, columns).unwrap();
+        assert_eq!(
+            grid::selection_tsv(&rows, columns, bounds),
+            "J-1\tRT\nJ-2\tRT\n"
+        );
     }
 }

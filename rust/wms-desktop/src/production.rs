@@ -1,4 +1,4 @@
-//! Production: the six-step pipeline per joint, and recording the next step.
+//! Production: the pipeline per joint, and recording the next step.
 //!
 //! <para>This is the screen people sit on all day, so the register is the
 //! register: dense rows, a search box first, and the current step readable while
@@ -6,11 +6,13 @@
 //! passed) and never stored, so the client never decides what a joint's status is
 //! — it only says what the server computed.</para>
 //!
-//! <para>Recording a step goes through the outbox, never straight to the API: a
-//! pass typed while the network drops must reach the server later, exactly once.
-//! The row on screen is updated optimistically with the SAME domain rule the
-//! server uses, so the screen and the server cannot disagree about what comes
-//! next.</para>
+//! <para>The register is an Excel-style sheet (`production_sheet`): one joint per
+//! line, one column per step, the same keyboard/selection rules as Data Control.
+//! Writing a step still goes through the dialog (and the outbox, never straight
+//! to the API): a pass typed while the network drops must reach the server later,
+//! exactly once. The row on screen is updated optimistically with the SAME domain
+//! rule the server uses, so the screen and the server cannot disagree about what
+//! comes next.</para>
 //!
 //! <para>The dialog offers every step the joint has already REACHED, not just the
 //! one it sits on: a weld that passed visual is found cracked at NDT, and the
@@ -18,7 +20,7 @@
 //! of the pipeline stays unoffered — nothing that has not been reached can have a
 //! verdict.</para>
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dioxus::prelude::*;
@@ -30,8 +32,12 @@ use wms_contract::{
 use wms_storage::SqliteStore;
 use wms_sync::{OutboxStatus, SyncStore};
 
-use crate::board::{self, CardView};
+use crate::grid::{
+    self, ActiveCell, ActiveCellInput, CellRef, ROW_HEIGHT, ROW_OVERSCAN, SheetRow, active_at,
+    copy_selection, move_selection, tab_target,
+};
 use crate::pending::{PendingStageWrite, apply_optimistically};
+use crate::production_sheet::{self, ProductionRow};
 use crate::ui::{self, EmptyState, Forbidden, PageHead, SkeletonRows};
 use crate::weld_map_filter::{
     ColumnFilter, ColumnFilters, DisplayColumn, FilterValue, active_filter_count, default_columns,
@@ -64,45 +70,14 @@ impl Filter {
         }
     }
 
-    fn matches(self, row: &JointProductionDto) -> bool {
+    fn matches(self, row: &JointProductionDto, today: chrono::NaiveDate) -> bool {
         match self {
             Filter::All => true,
             Filter::NeedsAction => !row.all_passed && !row.any_failed,
             Filter::Failed => row.any_failed,
-            Filter::Stalled => is_stalled(row),
+            Filter::Stalled => production_sheet::is_stalled(row, today),
         }
     }
-}
-
-/// Seven days without a recorded event. The same threshold the server's dashboard
-/// uses (`JointStageRules.IsStalled`); written here only so the chip can filter a
-/// page already in hand without another round trip.
-const STALLED_DAYS: i64 = 7;
-
-fn is_stalled(row: &JointProductionDto) -> bool {
-    if row.all_passed || row.any_failed {
-        return false;
-    }
-    // No activity date at all means nothing has ever been recorded, which is the
-    // whole map being new rather than one joint being stuck.
-    let Some(last) = row.last_activity_date else {
-        return false;
-    };
-    // A work date belongs to the wall clock at the site, not to UTC: comparing
-    // the register against yesterday's UTC date would call a joint stalled a day
-    // early (or late) on a shift that crosses midnight.
-    stalled_on(last, crate::today::local_today())
-}
-
-/// The threshold itself, pure so it can be tested without a clock.
-///
-/// <para>`>=` and not `>`: the server's rule
-/// (`JointStageRules.IsStalled`) counts a joint stalled ON the seventh quiet day,
-/// and the dashboard tile the person just looked at says so. A client that waited
-/// one more day would leave a joint listed as stuck on the server and "In
-/// progress" here — the two screens disagreeing about the same row.</para>
-fn stalled_on(last_activity: chrono::NaiveDate, today: chrono::NaiveDate) -> bool {
-    (today - last_activity).num_days() >= STALLED_DAYS
 }
 
 /// The GET address both the loader and the write share, so the cache key a read
@@ -356,6 +331,20 @@ pub fn Production(
     // Import is a write, so it needs a second of "in flight" state: without it a
     // 4 000-row workbook looks exactly like a click that did nothing.
     let importing = use_signal(|| false);
+    // Which columns the person hid. The two identity columns are not in the list:
+    // a step cell without its drawing and joint is just a word.
+    let mut hidden = use_signal(BTreeSet::<String>::new);
+    let mut picker_open = use_signal(|| false);
+    // Excel-style selection: one active cell, plus the fixed corner of a
+    // Shift+click range that Ctrl+C copies.
+    let mut active = use_signal(|| None::<ActiveCell>);
+    let mut anchor = use_signal(|| None::<CellRef>);
+    // The active cell is the one input on the sheet. Nothing here is editable,
+    // so this draft never changes; the component still needs one to exist.
+    let draft = use_signal(String::new);
+    // Only the rows the viewport can show are rendered (grid::row_window).
+    let mut scroll_top = use_signal(|| 0f64);
+    let mut viewport_h = use_signal(|| 1000f64);
 
     let api_value = api.read().clone();
     let store_value = store.read().clone();
@@ -438,291 +427,590 @@ pub fn Production(
         });
     });
 
-    let query = search().trim().to_lowercase();
-    let active = filter();
-    let all = rows.read().clone();
-    let visible: Vec<JointProductionDto> = all
-        .iter()
-        .filter(|row| active.matches(row))
-        .filter(|row| {
-            query.is_empty()
-                || row.weld_map_drawing_no.to_lowercase().contains(&query)
-                || row.joint_no.to_lowercase().contains(&query)
-                || row
-                    .wps_no
-                    .as_deref()
-                    .map(|wps| wps.to_lowercase().contains(&query))
-                    .unwrap_or(false)
-        })
-        .cloned()
-        .collect();
+    // A reload can drop the row the active cell points at. Keeping a key that is
+    // no longer loaded would make every later arrow key silently do nothing.
+    use_effect(move || {
+        let present = active().as_ref().is_some_and(|cell| {
+            rows()
+                .iter()
+                .any(|row| production_sheet::joint_key(row) == cell.row)
+        });
+        if active().is_some() && !present {
+            active.set(None);
+        }
+    });
+    // Same for the fixed corner of a Shift+click range: dropping the range is
+    // kinder than silently copying a different rectangle.
+    use_effect(move || {
+        let present = anchor().as_ref().is_some_and(|corner| {
+            rows()
+                .iter()
+                .any(|row| production_sheet::joint_key(row) == corner.row)
+        });
+        if anchor().is_some() && !present {
+            anchor.set(None);
+        }
+    });
 
-    let count = |wanted: Filter| all.iter().filter(|row| wanted.matches(row)).count();
-    let loaded = all.len();
+    // The visible sheet: filter chips and the search box first, then one line per
+    // joint. A memo so a scroll that stays inside the same rows does not rebuild
+    // it, and so the projection is done once per filter change.
+    let sheet_rows = use_memo(move || {
+        let today = crate::today::local_today();
+        let query = search().trim().to_lowercase();
+        let chosen = filter();
+        let visible: Vec<JointProductionDto> = rows()
+            .into_iter()
+            .filter(|row| chosen.matches(row, today))
+            .filter(|row| {
+                query.is_empty()
+                    || row.weld_map_drawing_no.to_lowercase().contains(&query)
+                    || row.joint_no.to_lowercase().contains(&query)
+                    || row
+                        .wps_no
+                        .as_deref()
+                        .map(|wps| wps.to_lowercase().contains(&query))
+                        .unwrap_or(false)
+            })
+            .collect();
+        production_sheet::project(&visible, today)
+    });
+    let row_window = use_memo(move || {
+        crate::grid::row_window(
+            scroll_top(),
+            viewport_h(),
+            sheet_rows.read().len(),
+            ROW_HEIGHT,
+            ROW_OVERSCAN,
+        )
+    });
+
+    let today = crate::today::local_today();
+    let count = |wanted: Filter| {
+        rows.read()
+            .iter()
+            .filter(|row| wanted.matches(row, today))
+            .count()
+    };
+    let loaded = rows.read().len();
     let total = server_total().max(loaded as i32);
     let truncated = (total as usize) > loaded;
-    let showing = visible.len();
     // Read once, outside the closures: a failed LOAD must never be rendered as an
     // empty project, whatever `total` happens to be.
     let failure = load_failure();
 
-    // The board is a different question from the register: WHERE each joint is,
-    // grouped by drawing. Both the card and the cell come from the SAME derived
-    // flow the server and the record dialog use, so an optimistic write cannot
-    // leave the card in a column the ledger disagrees with.
-    let (lanes, counts) = board::build_lanes(
-        &visible,
-        |row| &row.weld_map_drawing_no,
-        |row| &row.joint_no,
-        |row| {
-            if row.all_passed {
-                board::STAGES.len()
-            } else {
-                row.current_stage
-                    .and_then(|stage| {
-                        board::STAGES
-                            .iter()
-                            .position(|candidate| *candidate == stage)
-                    })
-                    .unwrap_or(0)
+    let columns = grid::visible_columns(&production_sheet::COLUMNS, &hidden());
+    let active_cell = active();
+    let active_key = active_cell.as_ref().map(|cell| cell.key.as_str());
+    let anchor_cell = anchor();
+    let rows_now = sheet_rows();
+    let selection = match (&anchor_cell, &active_cell) {
+        (Some(corner), Some(focus)) => grid::selection_bounds(corner, focus, &rows_now, &columns),
+        _ => None,
+    };
+    let (window_start, window_end) = {
+        let (start, end) = row_window();
+        // The cell being selected must exist even when the viewport has scrolled
+        // away from it, or its input disappears mid-keystroke.
+        match active_cell.as_ref().and_then(|cell| {
+            rows_now
+                .iter()
+                .position(|row| grid::row_key(row) == cell.row)
+        }) {
+            Some(index) => (start.min(index), end.max(index + 1)),
+            None => (start, end),
+        }
+    };
+    let rows_len = rows_now.len();
+    let showing = rows_len;
+    let trailing = ((rows_len.saturating_sub(window_end)) as f64 * ROW_HEIGHT) as i64;
+    let frozen_count = columns
+        .iter()
+        .filter(|column| production_sheet::is_frozen(column.key))
+        .count();
+    let scrolling_count = columns.len() - frozen_count;
+    let cells = CellContext {
+        active_cell: active_cell.clone(),
+        selection,
+        active,
+        anchor,
+        draft,
+    };
+
+    // One keyboard owner for the whole sheet, the same rules as the QC
+    // workbooks: arrows move, Tab walks, Home/End jump within the row, Ctrl+C
+    // copies the range and Enter opens the step dialog for the active row.
+    let keyboard = {
+        let mut active = active;
+        move |event: KeyboardEvent| {
+            let all = sheet_rows();
+            let columns = grid::visible_columns(&production_sheet::COLUMNS, &hidden());
+            // With nothing selected yet the first arrow picks the first cell,
+            // like a freshly opened Excel sheet.
+            let Some(cell) = active() else {
+                if matches!(
+                    event.key(),
+                    Key::ArrowDown | Key::ArrowUp | Key::ArrowRight | Key::ArrowLeft | Key::Tab
+                ) {
+                    event.prevent_default();
+                    if let Some(first) = active_at(&all, &columns, 0, 0, false) {
+                        active.set(Some(first));
+                    }
+                }
+                return;
+            };
+            if event.modifiers().ctrl() {
+                match event.key() {
+                    Key::Character(text) if text.eq_ignore_ascii_case("c") => {
+                        event.prevent_default();
+                        // A single cell has no range; use the cell itself as
+                        // both corners so copy works without a Shift+click.
+                        let corner = anchor().unwrap_or(CellRef {
+                            row: cell.row.clone(),
+                            key: cell.key.clone(),
+                        });
+                        copy_selection(&all, &columns, &corner, &cell, on_error, on_notice);
+                    }
+                    _ => {}
+                }
+                return;
             }
-        },
-        |row| {
-            let flow = wms_core::derive_flow_states(&row.stages);
-            let (state, tone) = if row.all_passed {
-                ("Done", "ok")
-            } else if row.any_failed {
-                ("Failed", "bad")
-            } else if is_stalled(row) {
-                ("Stalled", "warn")
-            } else if flow.current_stage.is_some_and(|stage| {
-                row.stages
-                    .iter()
-                    .any(|item| item.stage == stage && item.status == JointStageStatus::Submitted)
-            }) {
-                ("Submitted", "info")
-            } else {
-                ("In progress", "info")
-            };
-            let holder = match flow.holder {
-                Some(wms_core::StageOwner::Construction) => "Construction",
-                Some(wms_core::StageOwner::Qc) => "QC",
-                None => "Done",
-            };
-            let sub = row
-                .wps_no
-                .clone()
-                .or_else(|| row.piece_mark_no.clone())
-                .unwrap_or_default();
-            let action = if row.all_passed {
-                "Record failure".to_string()
-            } else if let Some(stage) = row.current_stage {
-                format!("Record {}", crate::stage_label(stage))
-            } else {
-                String::new()
-            };
-            CardView {
-                key: format!("{}/{}", row.weld_map_drawing_no, row.joint_no),
-                joint: row.joint_no.clone(),
-                sub,
-                state: state.to_string(),
-                tone: tone.to_string(),
-                holder: holder.to_string(),
-                activity: activity_label(row.last_activity_date),
-                rework: flow.rework,
-                badge: String::new(),
-                action,
+            if event.modifiers().alt() || event.modifiers().meta() {
+                return;
             }
-        },
-    );
-    let open = move |key: String| {
-        if let Some(row) = rows
-            .read()
-            .iter()
-            .find(|row| format!("{}/{}", row.weld_map_drawing_no, row.joint_no) == key)
-            .cloned()
-        {
-            recording.set(Some(row));
+            match event.key() {
+                Key::Escape => {
+                    event.prevent_default();
+                    active.set(None);
+                    anchor.set(None);
+                }
+                Key::Enter => {
+                    event.prevent_default();
+                    if let Some(row) = all.iter().find(|row| grid::row_key(row) == cell.row) {
+                        recording.set(Some(row.dto.clone()));
+                    }
+                }
+                Key::Tab => {
+                    event.prevent_default();
+                    let next =
+                        tab_target(&|_| true, &all, &columns, &cell, !event.modifiers().shift());
+                    if let Some(next) = next {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowDown => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 1, 0) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowUp => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, -1, 0) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowLeft => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 0, -1) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowRight => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 0, 1) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::Home => {
+                    event.prevent_default();
+                    if let Some(row) = all.iter().position(|row| grid::row_key(row) == cell.row)
+                        && let Some(next) = active_at(&all, &columns, row, 0, false)
+                    {
+                        active.set(Some(next));
+                    }
+                }
+                Key::End => {
+                    event.prevent_default();
+                    if let Some(row) = all.iter().position(|row| grid::row_key(row) == cell.row)
+                        && let Some(next) =
+                            active_at(&all, &columns, row, columns.len().saturating_sub(1), false)
+                    {
+                        active.set(Some(next));
+                    }
+                }
+                _ => {}
+            }
         }
     };
 
     rsx! {
-        PageHead {
-            title: "Weld Production Control".to_string(),
-            sub: Some(format!(
-                "{total} joints · the current step is the first one not passed"
-            )),
-            button {
-                class: "btn",
-                onclick: move |_| reload += 1,
-                "Refresh"
-            }
-            button {
-                class: "btn",
-                onclick: move |_| on_open_evidence.call(()),
-                "QC evidence"
-            }
-            button {
-                class: "btn",
-                onclick: move |_| on_open_ndt.call(()),
-                "NDT requests"
-            }
-            button {
-                class: "btn primary",
-                disabled: importing(),
-                onclick: {
-                    let code = code.clone();
-                    move |_| import_weld_map(
-                        api.read().clone(),
-                        store.read().clone(),
-                        code.clone(),
-                        on_notice,
-                        on_error,
-                        reload,
-                        importing,
-                    )
-                },
-                if importing() { "Importing…" } else { "Import weld map" }
-            }
-        }
-
-        if offline() {
-            div { class: "banner", role: "status",
-                span { class: "dot", "aria-hidden": "true" }
-                span { "No server connection: this is the last page read on this computer." }
-                span { class: "spacer" }
-                button { class: "btn ghost sm", onclick: move |_| reload += 1, "Try again" }
-            }
-        }
-
-        if truncated {
-            // Saying the number out loud rather than silently counting 1000: a
-            // register that hides its own tail makes "no such joint" a lie.
-            div { class: "banner", role: "status",
-                span { class: "dot", "aria-hidden": "true" }
-                span {
-                    "This project has {total} joints; this screen loads the first {loaded}. "
-                    "Search and the filter chips only see those {loaded}."
+        div { class: "dc-page",
+            PageHead {
+                title: "Weld Production Control".to_string(),
+                sub: Some(format!(
+                    "{total} joints · {} columns · Excel-style register",
+                    production_sheet::COLUMNS.len()
+                )),
+                compact: true,
+                button {
+                    class: "btn primary",
+                    disabled: active().is_none(),
+                    onclick: move |_| {
+                        let Some(cell) = active() else { return };
+                        if let Some(row) = sheet_rows().into_iter().find(|row| grid::row_key(row) == cell.row) {
+                            recording.set(Some(row.dto.clone()));
+                        }
+                    },
+                    "Record step"
+                }
+                button {
+                    class: "btn",
+                    onclick: move |_| reload += 1,
+                    "Refresh"
+                }
+                button {
+                    class: "btn",
+                    onclick: move |_| on_open_evidence.call(()),
+                    "QC evidence"
+                }
+                button {
+                    class: "btn",
+                    onclick: move |_| on_open_ndt.call(()),
+                    "NDT requests"
+                }
+                button {
+                    class: "btn",
+                    "aria-expanded": if picker_open() { "true" } else { "false" },
+                    onclick: move |_| picker_open.set(!picker_open()),
+                    "Columns"
+                }
+                button {
+                    class: "btn",
+                    disabled: importing(),
+                    onclick: {
+                        let code = code.clone();
+                        move |_| import_weld_map(
+                            api.read().clone(),
+                            store.read().clone(),
+                            code.clone(),
+                            on_notice,
+                            on_error,
+                            reload,
+                            importing,
+                        )
+                    },
+                    if importing() { "Importing…" } else { "Import weld map" }
                 }
             }
-        }
 
-        // The toolbar is a tool for a register that loaded. Beside a refusal it
-        // would frame "you may not see this" with a search box over nothing.
-        if failure.is_none() {
-            section { class: "card",
-                div { class: "card-body", style: "padding-bottom: 12px",
-                    div { class: "filters",
-                        div { class: "search-wrap",
-                            ui::Icon { name: "search".to_string() }
-                            input {
-                                class: "inp",
-                                placeholder: "Drawing or joint number",
-                                value: "{search}",
-                                oninput: move |event| search.set(event.value()),
+            if picker_open() {
+                div { class: "dc-picker-panel",
+                    div { class: "dc-picker-head",
+                        strong { "Columns" }
+                        button {
+                            class: "btn ghost sm",
+                            onclick: move |_| hidden.set(BTreeSet::new()),
+                            "Show all"
+                        }
+                    }
+                    div { class: "dc-picker-grid",
+                        for column in production_sheet::COLUMNS.iter() {
+                            {
+                                let fixed = production_sheet::is_frozen(column.key);
+                                let checked = fixed || !hidden().contains(column.key);
+                                rsx! {
+                                    label { key: "{column.key}", class: "dc-pick",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked,
+                                            disabled: fixed,
+                                            onchange: move |_| {
+                                                if fixed { return; }
+                                                let mut set = hidden.write();
+                                                if !set.remove(column.key) {
+                                                    set.insert(column.key.to_string());
+                                                    if active().as_ref().is_some_and(|cell| cell.key == column.key) {
+                                                        active.set(None);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        span { "{column.header}" }
+                                    }
+                                }
                             }
                         }
-                        for chip in [Filter::All, Filter::NeedsAction, Filter::Failed, Filter::Stalled] {
-                            button {
-                                key: "{chip.label()}",
-                                class: "chip",
-                                "aria-pressed": if active == chip { "true" } else { "false" },
-                                onclick: move |_| filter.set(chip),
-                                "{chip.label()} {count(chip)}"
-                            }
-                        }
-                        span { class: "result-note num", "Showing {showing} of {total}" }
                     }
                 }
             }
-        }
 
-        if loading() {
-            div { class: "card", SkeletonRows { rows: 8 } }
-        } else if let Some(failed) = failure {
-            // The server answered and said no. An empty table here would claim the
-            // project has no joints — a statement the server never made.
-            if failed == LoadFailure::Forbidden {
-                Forbidden {
-                    title: "Production is for project members with production access.".to_string(),
-                    detail: Some(
-                        "Ask an administrator if you need to see or record this project's steps.".to_string()
-                    ),
+            div { class: "toolbar",
+                div { class: "search-wrap",
+                    ui::Icon { name: "search".to_string() }
+                    input {
+                        class: "inp",
+                        placeholder: "Drawing, joint, WPS",
+                        value: "{search}",
+                        oninput: move |event| {
+                            active.set(None);
+                            anchor.set(None);
+                            search.set(event.value());
+                        },
+                    }
                 }
-            } else {
+                for chip in [Filter::All, Filter::NeedsAction, Filter::Failed, Filter::Stalled] {
+                    button {
+                        key: "{chip.label()}",
+                        class: "chip",
+                        "aria-pressed": if filter() == chip { "true" } else { "false" },
+                        onclick: move |_| {
+                            active.set(None);
+                            anchor.set(None);
+                            filter.set(chip);
+                        },
+                        "{chip.label()} {count(chip)}"
+                    }
+                }
+                span { class: "result-note num", "Showing {showing} of {total}" }
+            }
+
+            if offline() {
+                div { class: "banner", role: "status",
+                    span { class: "dot", "aria-hidden": "true" }
+                    span { "No server connection: this is the last page read on this computer." }
+                    span { class: "spacer" }
+                    button { class: "btn ghost sm", onclick: move |_| reload += 1, "Try again" }
+                }
+            }
+
+            if truncated {
+                // Saying the number out loud rather than silently counting 1000: a
+                // register that hides its own tail makes "no such joint" a lie.
+                div { class: "banner", role: "status",
+                    span { class: "dot", "aria-hidden": "true" }
+                    span {
+                        "This project has {total} joints; this screen loads the first {loaded}. "
+                        "Search and the filter chips only see those {loaded}."
+                    }
+                }
+            }
+
+            if loading() {
+                div { class: "card", SkeletonRows { rows: 8 } }
+            } else if let Some(failed) = failure {
+                // The server answered and said no. An empty table here would claim
+                // the project has no joints — a statement the server never made.
+                if failed == LoadFailure::Forbidden {
+                    Forbidden {
+                        title: "Production is for project members with production access.".to_string(),
+                        detail: Some(
+                            "Ask an administrator if you need to see or record this project's steps.".to_string()
+                        ),
+                    }
+                } else {
+                    div { class: "card",
+                        EmptyState {
+                            title: "The pipeline could not be loaded".to_string(),
+                            detail: Some(
+                                "The server answered with an error, so this is not an empty project. Try again, and if it keeps failing tell an administrator.".to_string()
+                            ),
+                            action: rsx! {
+                                button {
+                                    class: "btn primary",
+                                    style: "margin-top: 8px",
+                                    onclick: move |_| reload += 1,
+                                    "Try again"
+                                }
+                            },
+                        }
+                    }
+                }
+            } else if total == 0 {
                 div { class: "card",
                     EmptyState {
-                        title: "The pipeline could not be loaded".to_string(),
+                        title: "No joint on this project's weld map yet".to_string(),
                         detail: Some(
-                            "The server answered with an error, so this is not an empty project. Try again, and if it keeps failing tell an administrator.".to_string()
+                            "Production is counted per joint, so the register starts once the weld map is imported. The workbook goes straight to the server — it cannot wait in the queue.".to_string()
                         ),
                         action: rsx! {
                             button {
                                 class: "btn primary",
                                 style: "margin-top: 8px",
-                                onclick: move |_| reload += 1,
-                                "Try again"
+                                disabled: importing(),
+                                onclick: {
+                                    let code = code.clone();
+                                    move |_| import_weld_map(
+                                        api.read().clone(),
+                                        store.read().clone(),
+                                        code.clone(),
+                                        on_notice,
+                                        on_error,
+                                        reload,
+                                        importing,
+                                    )
+                                },
+                                if importing() { "Importing…" } else { "Import weld map" }
                             }
                         },
                     }
                 }
-            }
-        } else if total == 0 {
-            div { class: "card",
-                EmptyState {
-                    title: "No joint on this project's weld map yet".to_string(),
-                    detail: Some(
-                        "Production is counted per joint, so the pipeline starts once the weld map is imported. The workbook goes straight to the server — it cannot wait in the queue.".to_string()
-                    ),
-                    action: rsx! {
-                        button {
-                            class: "btn primary",
-                            style: "margin-top: 8px",
-                            disabled: importing(),
-                            onclick: {
-                                let code = code.clone();
-                                move |_| import_weld_map(
-                                    api.read().clone(),
-                                    store.read().clone(),
-                                    code.clone(),
-                                    on_notice,
-                                    on_error,
-                                    reload,
-                                    importing,
-                                )
-                            },
-                            if importing() { "Importing…" } else { "Import weld map" }
-                        }
-                    },
+            } else if showing == 0 {
+                div { class: "card",
+                    EmptyState {
+                        title: format!("No joint matches \"{}\"", search().trim()),
+                        detail: Some(format!(
+                            "Clear the search to see all {total} joints, or choose another filter."
+                        )),
+                        action: rsx! {
+                            button {
+                                class: "btn",
+                                style: "margin-top: 8px",
+                                onclick: move |_| {
+                                    search.set(String::new());
+                                    filter.set(Filter::All);
+                                },
+                                "Clear search"
+                            }
+                        },
+                    }
                 }
-            }
-        } else if visible.is_empty() {
-            div { class: "card",
-                EmptyState {
-                    title: format!("No joint matches \"{}\"", search().trim()),
-                    detail: Some(format!(
-                        "Clear the search to see all {total} joints, or choose another filter."
-                    )),
-                    action: rsx! {
-                        button {
-                            class: "btn",
-                            style: "margin-top: 8px",
-                            onclick: move |_| {
-                                search.set(String::new());
-                                filter.set(Filter::All);
-                            },
-                            "Clear search"
+            } else {
+                div { class: "card dc-grid-card",
+                    div {
+                        class: "dc-scroll",
+                        tabindex: "0",
+                        onkeydown: keyboard,
+                        // The window follows the scrollbar; the height is re-read
+                        // here as well as on mount so a resized window still fills.
+                        onmounted: move |event| {
+                            let mounted = event.data();
+                            spawn(async move {
+                                if let Ok(rect) = mounted.get_client_rect().await {
+                                    viewport_h.set(rect.height());
+                                }
+                            });
+                        },
+                        onscroll: move |event| {
+                            let data = event.data();
+                            scroll_top.set(data.scroll_top());
+                            let height = f64::from(data.client_height());
+                            if (viewport_h() - height).abs() > 0.5 {
+                                viewport_h.set(height);
+                            }
+                        },
+                        // The rows below the window are this padding: the container
+                        // is the scroll content, so the scrollbar keeps the height of
+                        // the full sheet while the tables only hold the window.
+                        div { class: "dc-grid-inner", style: "padding-bottom:{trailing}px",
+                            // Frozen pane. Sticky is on this DIV, not on table cells:
+                            // a wide table with separate borders cannot keep header
+                            // cells and body cells pinned in step.
+                            div { class: "dc-left",
+                                table { class: "tbl data-control-table dc-left-table",
+                                    thead {
+                                        tr {
+                                            for column in columns.iter().filter(|column| production_sheet::is_frozen(column.key)) {
+                                                {
+                                                    let mut head_class = grid::cell_class(*column).to_string();
+                                                    if active_key == Some(column.key) {
+                                                        head_class.push_str(" dc-active-col");
+                                                    }
+                                                    rsx! {
+                                                        th {
+                                                            key: "{column.key}",
+                                                            scope: "col",
+                                                            class: "{head_class}",
+                                                            title: "{column.header}",
+                                                            "{column.header}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tbody {
+                                        // The rows above the window are one empty cell whose
+                                        // height is exactly what those rows would take.
+                                        if window_start > 0 {
+                                            tr { td { class: "dc-spacer", colspan: "{frozen_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                                        }
+                                        for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
+                                            {
+                                                let row_id = grid::row_key(row);
+                                                let row_active = active_cell
+                                                    .as_ref()
+                                                    .is_some_and(|cell| cell.row == row_id);
+                                                let dto = row.dto.clone();
+                                                rsx! {
+                                                    tr {
+                                                        key: "{row_id}",
+                                                        class: if row_active { "dc-active-row" } else { "" },
+                                                        ondoubleclick: move |_| recording.set(Some(dto.clone())),
+                                                        for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| production_sheet::is_frozen(column.key)) {
+                                                            { cells.cell(row, *column, row_index, column_index) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "dc-right",
+                                table { class: "tbl data-control-table dc-right-table",
+                                    thead {
+                                        tr {
+                                            for column in columns.iter().filter(|column| !production_sheet::is_frozen(column.key)) {
+                                                {
+                                                    let mut head_class = grid::cell_class(*column).to_string();
+                                                    if active_key == Some(column.key) {
+                                                        head_class.push_str(" dc-active-col");
+                                                    }
+                                                    rsx! {
+                                                        th {
+                                                            key: "{column.key}",
+                                                            scope: "col",
+                                                            class: "{head_class}",
+                                                            style: grid::width_style(*column, false),
+                                                            title: "{column.header}",
+                                                            "{column.header}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tbody {
+                                        // Same window as the frozen pane, or the two tables
+                                        // would not share a row line.
+                                        if window_start > 0 {
+                                            tr { td { class: "dc-spacer", colspan: "{scrolling_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                                        }
+                                        for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
+                                            {
+                                                let row_id = grid::row_key(row);
+                                                let row_active = active_cell
+                                                    .as_ref()
+                                                    .is_some_and(|cell| cell.row == row_id);
+                                                let dto = row.dto.clone();
+                                                rsx! {
+                                                    tr {
+                                                        key: "{row_id}",
+                                                        class: if row_active { "dc-active-row" } else { "" },
+                                                        ondoubleclick: move |_| recording.set(Some(dto.clone())),
+                                                        for (column_index, column) in columns.iter().enumerate().filter(|(_, column)| !production_sheet::is_frozen(column.key)) {
+                                                            { cells.cell(row, *column, row_index, column_index) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    },
-                }
-            }
-        } else {
-            div { class: "card",
-                board::StageBoard {
-                    lanes,
-                    counts,
-                    on_card: open,
-                    on_action: open,
+                    }
                 }
             }
         }
@@ -762,16 +1050,99 @@ pub fn Production(
     }
 }
 
-fn activity_label(date: Option<chrono::NaiveDate>) -> String {
-    let Some(date) = date else {
-        return "—".to_string();
-    };
-    let days = (crate::today::local_today() - date).num_days();
-    match days {
-        0 => "today".to_string(),
-        1 => "yesterday".to_string(),
-        n if n > 0 => format!("{n} d ago"),
-        _ => date.to_string(),
+/// What every cell needs from the sheet around it. Passed as one value so the
+/// cell markup is written once and used by both the frozen and the scrolling
+/// pane.
+struct CellContext {
+    active_cell: Option<ActiveCell>,
+    selection: Option<(usize, usize, usize, usize)>,
+    active: Signal<Option<ActiveCell>>,
+    anchor: Signal<Option<CellRef>>,
+    draft: Signal<String>,
+}
+
+impl CellContext {
+    /// One read-only cell. The selected cell is rendered as the sheet's single
+    /// input (readonly) exactly like the QC workbooks, so the keyboard keeps
+    /// focus on the cell it is moving.
+    fn cell(
+        &self,
+        row: &ProductionRow,
+        column: wms_contract::columns::ColumnSpec,
+        row_index: usize,
+        column_index: usize,
+    ) -> Element {
+        let row_id = grid::row_key(row);
+        let key = column.key.to_string();
+        let value = row.text(column.key);
+        let is_active = self
+            .active_cell
+            .as_ref()
+            .is_some_and(|cell| cell.row == row_id && cell.key == key);
+        let in_range =
+            self.selection
+                .is_some_and(|(first_row, last_row, first_column, last_column)| {
+                    row_index >= first_row
+                        && row_index <= last_row
+                        && column_index >= first_column
+                        && column_index <= last_column
+                });
+        let mut inner_class = "dc-cell".to_string();
+        if let Some(tone) = row.tone(column.key) {
+            inner_class.push_str(&format!(" tone-{tone}"));
+        }
+        let mut cell_class = grid::cell_class(column).to_string();
+        if in_range {
+            cell_class.push_str(" dc-selected");
+        }
+        let mut active = self.active;
+        let mut anchor = self.anchor;
+        let click_value = value.clone();
+        let click_row = row_id.clone();
+        let click_key = key.clone();
+        rsx! {
+            td {
+                key: "{key}",
+                class: "{cell_class}",
+                style: grid::width_style(column, false),
+                if is_active {
+                    ActiveCellInput {
+                        value: value.clone(),
+                        can_edit: false,
+                        editing: false,
+                        title: value.clone(),
+                        draft: self.draft,
+                        on_input: move |_| {},
+                        on_click: move |_| {},
+                        on_blur: move |_| {},
+                    }
+                } else {
+                    div {
+                        class: "{inner_class}",
+                        role: "gridcell",
+                        tabindex: "-1",
+                        title: "{value}",
+                        onclick: move |event: MouseEvent| {
+                            // Shift+click extends the range; a plain click starts a new one.
+                            if !event.modifiers().shift() || anchor().is_none() {
+                                anchor.set(Some(CellRef {
+                                    row: click_row.clone(),
+                                    key: click_key.clone(),
+                                }));
+                            }
+                            active.set(Some(ActiveCell {
+                                row: click_row.clone(),
+                                key: click_key.clone(),
+                                draft: click_value.clone(),
+                                original: click_value.clone(),
+                                editing: false,
+                            }));
+                        },
+                        "{value}"
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1176,17 +1547,6 @@ fn RecordDialog(
     }
 }
 
-/// A cell the workbook left blank reads as "—", never as an invisible nothing:
-/// an empty cell is indistinguishable from a rendering bug.
-fn blank_as_dash(value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        "—".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn status_label(status: JointStageStatus) -> &'static str {
     match status {
         JointStageStatus::Submitted => "submitted for QC",
@@ -1309,13 +1669,17 @@ impl WeldMapFilterDraft {
 #[component]
 fn WeldMapColumnFilter(
     draft: Signal<Option<WeldMapFilterDraft>>,
-    rows: Vec<wms_contract::WeldMapRowDto>,
+    rows: Signal<Vec<wms_contract::WeldMapRowDto>>,
     columns: Vec<DisplayColumn>,
     filters: Signal<ColumnFilters>,
 ) -> Element {
     let Some(draft_value) = draft() else {
         return rsx! {};
     };
+    // Borrowed, not cloned: the panel re-renders on every keystroke in its value
+    // search and the register can hold a thousand rows. Nothing here writes the
+    // register, so the read guard can live for the whole render.
+    let rows = rows.read();
     let column = draft_value.column.clone();
     let values = distinct_values(&rows, &columns, &column, &filters(), &draft_value.search);
     let all_values = distinct_values(&rows, &columns, &column, &filters(), "");
@@ -1532,6 +1896,20 @@ pub fn WeldMap(
     // Same reason as on Production: a 403/500 is not an empty weld map.
     let mut load_failure = use_signal(|| None::<LoadFailure>);
     let importing = use_signal(|| false);
+    // Which project columns the person hid on the sheet. The project settings
+    // still decide which columns exist.
+    let mut hidden = use_signal(BTreeSet::<String>::new);
+    let mut picker_open = use_signal(|| false);
+    // Excel-style selection: the active cell plus the fixed corner of the
+    // Shift+click range Ctrl+C copies.
+    let mut active = use_signal(|| None::<ActiveCell>);
+    let mut anchor = use_signal(|| None::<CellRef>);
+    // The active cell is the one input on the sheet. Nothing here is editable,
+    // so this draft never changes; the component still needs one to exist.
+    let draft = use_signal(String::new);
+    // Only the rows the viewport can show are rendered (grid::row_window).
+    let mut scroll_top = use_signal(|| 0f64);
+    let mut viewport_h = use_signal(|| 1000f64);
 
     let api_value = api.read().clone();
     let store_value = store.read().clone();
@@ -1617,23 +1995,233 @@ pub fn WeldMap(
         });
     });
 
-    let query = search();
-    let all = rows.read().clone();
+    // The visible sheet: the catalogue minus hidden columns, then one line per
+    // filtered weld-map row. Memos, so a scroll that stays inside the same rows
+    // does not redo the filtering or the projection.
+    let sheet_columns =
+        use_memo(move || to_sheet_columns(&visible_display_columns(&columns(), &hidden())));
+    let sheet_rows = use_memo(move || {
+        let all = rows();
+        let filtered = filter_rows(&all, &columns(), &search(), &filters());
+        project_rows(&filtered, &sheet_columns())
+    });
+    let row_window = use_memo(move || {
+        grid::row_window(
+            scroll_top(),
+            viewport_h(),
+            sheet_rows().len(),
+            ROW_HEIGHT,
+            ROW_OVERSCAN,
+        )
+    });
+
+    // A reload, a filter or a hidden column can drop the row the selection
+    // points at. Keeping a stale key would make every later arrow silently do
+    // nothing.
+    use_effect(move || {
+        let present = active().as_ref().is_some_and(|cell| {
+            sheet_rows()
+                .iter()
+                .any(|row| grid::row_key(row) == cell.row)
+        });
+        if active().is_some() && !present {
+            active.set(None);
+        }
+    });
+    // Same for the fixed corner of a Shift+click range: dropping the range is
+    // kinder than silently copying a different rectangle.
+    use_effect(move || {
+        let present = anchor().as_ref().is_some_and(|corner| {
+            sheet_rows()
+                .iter()
+                .any(|row| grid::row_key(row) == corner.row)
+        });
+        if anchor().is_some() && !present {
+            anchor.set(None);
+        }
+    });
+
     let column_list = columns();
-    let visible: Vec<&wms_contract::WeldMapRowDto> =
-        filter_rows(&all, &column_list, &search(), &filters());
-    let loaded = all.len();
+    let query = search();
+    let filter_count = active_filter_count(&filters());
+    let loaded = rows.read().len();
     let total = server_total().max(loaded as i32);
     let truncated = (total as usize) > loaded;
-    let showing = visible.len();
-    let filter_count = active_filter_count(&filters());
     let failure = load_failure();
+    let columns_now = sheet_columns();
+    let rows_now = sheet_rows();
+    let showing = rows_now.len();
+    let visible_count = column_list
+        .iter()
+        .filter(|column| !hidden().contains(&column.key))
+        .count();
+
+    let active_cell = active();
+    let active_key = active_cell.as_ref().map(|cell| cell.key.as_str());
+    let anchor_cell = anchor();
+    let selection = match (&anchor_cell, &active_cell) {
+        (Some(corner), Some(focus)) => {
+            grid::selection_bounds(corner, focus, &rows_now, &columns_now)
+        }
+        _ => None,
+    };
+    let (window_start, window_end) = {
+        let (start, end) = row_window();
+        // The selected cell must exist even when the viewport scrolled away
+        // from it, or its input disappears mid-keystroke.
+        match active_cell.as_ref().and_then(|cell| {
+            rows_now
+                .iter()
+                .position(|row| grid::row_key(row) == cell.row)
+        }) {
+            Some(index) => (start.min(index), end.max(index + 1)),
+            None => (start, end),
+        }
+    };
+    let rows_len = rows_now.len();
+    let trailing = ((rows_len.saturating_sub(window_end)) as f64 * ROW_HEIGHT) as i64;
+    let frozen_count = columns_now.len().min(FROZEN_COLUMNS);
+    let scrolling_count = columns_now.len() - frozen_count;
+    let cells = WeldMapCells {
+        active_cell: active_cell.clone(),
+        selection,
+        active,
+        anchor,
+        draft,
+    };
+
+    // One keyboard owner for the whole sheet, the same rules as the QC
+    // workbooks: arrows move, Tab walks, Home/End jump within the row, Ctrl+C
+    // copies the range and Enter opens the column filter of the active column.
+    let keyboard = {
+        let columns = sheet_columns;
+        let sheet = sheet_rows;
+        let mut active = active;
+        let mut anchor = anchor;
+        let mut filter_draft = filter_draft;
+        move |event: KeyboardEvent| {
+            let all = sheet();
+            let columns = columns();
+            // With nothing selected yet the first arrow picks the first cell,
+            // like a freshly opened Excel sheet.
+            let Some(cell) = active() else {
+                if matches!(
+                    event.key(),
+                    Key::ArrowDown | Key::ArrowUp | Key::ArrowRight | Key::ArrowLeft | Key::Tab
+                ) {
+                    event.prevent_default();
+                    if let Some(first) = active_at(&all, &columns, 0, 0, false) {
+                        active.set(Some(first));
+                    }
+                }
+                return;
+            };
+            if event.modifiers().ctrl() {
+                if let Key::Character(text) = event.key()
+                    && text.eq_ignore_ascii_case("c")
+                {
+                    event.prevent_default();
+                    // A single cell has no range; use the cell itself as both
+                    // corners so copy works without a Shift+click.
+                    let corner = anchor().unwrap_or(CellRef {
+                        row: cell.row.clone(),
+                        key: cell.key.clone(),
+                    });
+                    copy_selection(&all, &columns, &corner, &cell, on_error, on_notice);
+                }
+                return;
+            }
+            if event.modifiers().alt() || event.modifiers().meta() {
+                return;
+            }
+            match event.key() {
+                Key::Escape => {
+                    event.prevent_default();
+                    active.set(None);
+                    anchor.set(None);
+                }
+                Key::Enter => {
+                    event.prevent_default();
+                    // Read-only sheet: a cell's "edit" is its column filter. The
+                    // trigger id is the one the header button owns, so closing
+                    // the panel returns focus there.
+                    if let Some(column) = columns.iter().find(|column| column.key() == cell.key) {
+                        let applied = filters().get(column.key()).cloned();
+                        let mut next =
+                            WeldMapFilterDraft::new(column.display.clone(), applied.as_ref());
+                        next.trigger_id = format!("weld-map-filter-trigger-{}", column.key());
+                        filter_draft.set(Some(next));
+                    }
+                }
+                Key::Tab => {
+                    event.prevent_default();
+                    if let Some(next) =
+                        tab_target(&|_| true, &all, &columns, &cell, !event.modifiers().shift())
+                    {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowDown => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 1, 0) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowUp => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, -1, 0) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowLeft => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 0, -1) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::ArrowRight => {
+                    event.prevent_default();
+                    if let Some(next) = move_selection(&all, &columns, &cell, 0, 1) {
+                        active.set(Some(next));
+                    }
+                }
+                Key::Home => {
+                    event.prevent_default();
+                    if let Some(row) = all.iter().position(|row| grid::row_key(row) == cell.row)
+                        && let Some(next) = active_at(&all, &columns, row, 0, false)
+                    {
+                        active.set(Some(next));
+                    }
+                }
+                Key::End => {
+                    event.prevent_default();
+                    if let Some(row) = all.iter().position(|row| grid::row_key(row) == cell.row)
+                        && let Some(next) =
+                            active_at(&all, &columns, row, columns.len().saturating_sub(1), false)
+                    {
+                        active.set(Some(next));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
 
     rsx! {
         PageHead {
             title: "Weld map".to_string(),
-            sub: Some(format!("{total} joints · which drawing, WPS and NDT rate each one carries")),
+            sub: Some(format!(
+                "{total} joints · {} columns · Excel-style register",
+                column_list.len()
+            )),
+            compact: true,
             button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
+            button {
+                class: "btn",
+                "aria-expanded": if picker_open() { "true" } else { "false" },
+                onclick: move |_| picker_open.set(!picker_open()),
+                "Columns"
+            }
             button {
                 class: "btn primary",
                 disabled: importing(),
@@ -1650,6 +2238,56 @@ pub fn WeldMap(
                     )
                 },
                 if importing() { "Importing…" } else { "Import .xlsx" }
+            }
+        }
+
+        if picker_open() {
+            div { class: "dc-picker-panel",
+                div { class: "dc-picker-head",
+                    strong { "Columns" }
+                    button {
+                        class: "btn ghost sm",
+                        onclick: move |_| hidden.set(BTreeSet::new()),
+                        "Show all"
+                    }
+                }
+                div { class: "dc-picker-grid",
+                    for column in column_list.iter() {
+                        {
+                            let key = column.key.clone();
+                            let label_key = key.clone();
+                            let shown = !hidden().contains(&key);
+                            // Never hide below the two identity columns: the
+                            // pinned pane is the first two VISIBLE ones.
+                            let locked = shown && visible_count <= FROZEN_COLUMNS;
+                            let is_active_column = active()
+                                .as_ref()
+                                .is_some_and(|cell| cell.key == key);
+                            rsx! {
+                                label { key: "{label_key}", class: "dc-pick",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: shown,
+                                        disabled: locked,
+                                        onchange: move |_| {
+                                            if locked {
+                                                return;
+                                            }
+                                            let mut set = hidden.write();
+                                            if !set.remove(&key) {
+                                                set.insert(key.clone());
+                                                if is_active_column {
+                                                    active.set(None);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    span { "{column.label}" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1676,7 +2314,11 @@ pub fn WeldMap(
                                 "aria-label": "Search weld map",
                                 placeholder: "Search any weld-map column",
                                 value: "{search}",
-                                oninput: move |event| search.set(event.value()),
+                                oninput: move |event| {
+                                    active.set(None);
+                                    anchor.set(None);
+                                    search.set(event.value());
+                                },
                             }
                         }
                         if filter_count > 0 {
@@ -1760,7 +2402,7 @@ pub fn WeldMap(
                     },
                 }
             }
-        } else if visible.is_empty() && (total > 0 || filter_count > 0 || !query.trim().is_empty()) {
+        } else if showing == 0 && (total > 0 || filter_count > 0 || !query.trim().is_empty()) {
             div { class: "card",
                 EmptyState {
                     title: "No weld-map rows match".to_string(),
@@ -1782,37 +2424,63 @@ pub fn WeldMap(
                 }
             }
         } else {
-            div { class: "card",
-                div { class: "tbl-wrap weld-map-scroll",
-                    table { class: "tbl tbl-wide weld-map-table",
-                        thead { tr {
-                            for column in column_list.clone() {
-                                {
-                                    let active = filters().get(&column.key).is_some_and(ColumnFilter::is_active);
-                                    let filter_label = format!("Filter {}", column.label);
-                                    let filter_id = format!("weld-map-filter-trigger-{}", column.key);
-                                    let open_column = column.clone();
-                                    rsx! {
-                                        th { key: "{column.key}",
-                                            class: if column.is_number() { "r weld-map-head" } else { "weld-map-head" },
-                                            div { class: "weld-map-head-label",
-                                                span { "{column.label}" }
-                                                button {
-                                                    class: if active { "column-filter active" } else { "column-filter" },
-                                                    id: "{filter_id}",
-                                                    r#type: "button",
-                                                    "aria-label": "{filter_label}",
-                                                    "aria-haspopup": "dialog",
-                                                    title: filter_label,
-                                                    onclick: move |_| {
-                                                        let applied = filters().get(&open_column.key).cloned();
-                                                        let mut next = WeldMapFilterDraft::new(open_column.clone(), applied.as_ref());
-                                                        next.trigger_id = filter_id.clone();
-                                                        filter_draft.set(Some(next));
-                                                    },
-                                                    ui::Icon { name: "filter".to_string() }
-                                                    if active {
-                                                        span { class: "filter-active-dot", "aria-hidden": "true" }
+            div { class: "card dc-grid-card",
+                div {
+                    class: "dc-scroll",
+                    tabindex: "0",
+                    onkeydown: keyboard,
+                    // The window follows the scrollbar; the height is re-read
+                    // here as well as on mount so a resized window still fills.
+                    onmounted: move |event| {
+                        let mounted = event.data();
+                        spawn(async move {
+                            if let Ok(rect) = mounted.get_client_rect().await {
+                                viewport_h.set(rect.height());
+                            }
+                        });
+                    },
+                    onscroll: move |event| {
+                        let data = event.data();
+                        scroll_top.set(data.scroll_top());
+                        let height = f64::from(data.client_height());
+                        if (viewport_h() - height).abs() > 0.5 {
+                            viewport_h.set(height);
+                        }
+                    },
+                    // The rows below the window are this padding: the container
+                    // is the scroll content, so the scrollbar keeps the height of
+                    // the full sheet while the tables only hold the window.
+                    div { class: "dc-grid-inner", style: "padding-bottom:{trailing}px",
+                        // Frozen pane. Sticky is on this DIV, not on table cells:
+                        // a wide table with separate borders cannot keep header
+                        // cells and body cells pinned in step.
+                        div { class: "dc-left",
+                            table { class: "tbl data-control-table dc-left-table",
+                                thead {
+                                    tr {
+                                        for column in columns_now.iter().enumerate().filter(|(index, _)| is_frozen(*index)).map(|(_, column)| column) {
+                                            { head_cell(column, active_key, filters, filter_draft) }
+                                        }
+                                    }
+                                }
+                                tbody {
+                                    // The rows above the window are one empty cell whose
+                                    // height is exactly what those rows would take.
+                                    if window_start > 0 && frozen_count > 0 {
+                                        tr { td { class: "dc-spacer", colspan: "{frozen_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                                    }
+                                    for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
+                                        {
+                                            let row_id = grid::row_key(row);
+                                            let row_active = active_cell
+                                                .as_ref()
+                                                .is_some_and(|cell| cell.row == row_id);
+                                            rsx! {
+                                                tr {
+                                                    key: "{row_id}",
+                                                    class: if row_active { "dc-active-row" } else { "" },
+                                                    for (column_index, column) in columns_now.iter().enumerate().filter(|(index, _)| is_frozen(*index)) {
+                                                        { cells.cell(row, column, row_index, column_index) }
                                                     }
                                                 }
                                             }
@@ -1820,21 +2488,35 @@ pub fn WeldMap(
                                     }
                                 }
                             }
-                        } }
-                        tbody {
-                            for row in visible {
-                                tr { key: "{row.id}",
-                                    for column in column_list.clone() {
+                        }
+                        div { class: "dc-right",
+                            table { class: "tbl data-control-table dc-right-table",
+                                thead {
+                                    tr {
+                                        for column in columns_now.iter().enumerate().filter(|(index, _)| !is_frozen(*index)).map(|(_, column)| column) {
+                                            { head_cell(column, active_key, filters, filter_draft) }
+                                        }
+                                    }
+                                }
+                                tbody {
+                                    // Same window as the frozen pane, or the two
+                                    // tables would not share a row line.
+                                    if window_start > 0 && scrolling_count > 0 {
+                                        tr { td { class: "dc-spacer", colspan: "{scrolling_count}", style: "height:{window_start as f64 * ROW_HEIGHT}px" } }
+                                    }
+                                    for (row_index, row) in rows_now.iter().enumerate().skip(window_start).take(window_end - window_start) {
                                         {
-                                            let numeric = column.is_number();
-                                            let key = column.key.clone();
-                                            let value = column.raw(row);
+                                            let row_id = grid::row_key(row);
+                                            let row_active = active_cell
+                                                .as_ref()
+                                                .is_some_and(|cell| cell.row == row_id);
                                             rsx! {
-                                                td {
-                                                    key: "{key}",
-                                                    class: if numeric { "r num" } else { "" },
-                                                    title: "{value}",
-                                                    {blank_as_dash(value)}
+                                                tr {
+                                                    key: "{row_id}",
+                                                    class: if row_active { "dc-active-row" } else { "" },
+                                                    for (column_index, column) in columns_now.iter().enumerate().filter(|(index, _)| !is_frozen(*index)) {
+                                                        { cells.cell(row, column, row_index, column_index) }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1846,11 +2528,285 @@ pub fn WeldMap(
                 }
             }
         }
+
         WeldMapColumnFilter {
             draft: filter_draft,
-            rows: all,
-            columns: column_list,
+            rows,
+            columns: column_list.clone(),
             filters,
+        }
+    }
+}
+
+/// The first two VISIBLE columns are the row's identity and stay pinned while
+/// the sheet scrolls sideways. The rule counts positions, not names: the
+/// catalogue is a project setting, so a project that reorders its columns still
+/// pins whatever it puts first.
+const FROZEN_COLUMNS: usize = 2;
+
+fn is_frozen(index: usize) -> bool {
+    index < FROZEN_COLUMNS
+}
+
+/// One column of the Weld Map sheet.
+///
+/// <para>The catalogue is a project setting (`DisplayColumn`, runtime keys),
+/// while the shared Excel helpers were written against `ColumnSpec` whose keys
+/// are `&'static str`. This wrapper carries the display column plus the one
+/// thing the catalogue lacks - a width - and reaches those helpers through
+/// `grid::SheetColumn`, so the selection rules are not copied per key type.</para>
+#[derive(Debug, Clone, PartialEq)]
+struct WeldMapColumn {
+    display: DisplayColumn,
+    /// Excel width units, the same unit `ColumnSpec.width` uses, so the px
+    /// factor in `width_style` stays the only conversion.
+    width: f32,
+}
+
+impl WeldMapColumn {
+    fn key(&self) -> &str {
+        &self.display.key
+    }
+
+    fn label(&self) -> &str {
+        &self.display.label
+    }
+
+    fn numeric(&self) -> bool {
+        self.display.is_number()
+    }
+
+    fn raw<'a>(&self, row: &'a wms_contract::WeldMapRowDto) -> &'a str {
+        self.display.raw(row)
+    }
+}
+
+impl grid::SheetColumn for WeldMapColumn {
+    fn key(&self) -> &str {
+        &self.display.key
+    }
+}
+
+/// The sheet catalogue: the visible project columns plus a width.
+///
+/// <para>Width grows with the header text so a column never ellipsises its own
+/// name; eight extra units cover the header padding, the gap and the 24px filter
+/// button the header carries. Project settings decide which columns EXIST, this
+/// only measures them.</para>
+fn to_sheet_columns(columns: &[DisplayColumn]) -> Vec<WeldMapColumn> {
+    columns
+        .iter()
+        .map(|column| WeldMapColumn {
+            width: column.label.chars().count() as f32 + 8.0,
+            display: column.clone(),
+        })
+        .collect()
+}
+
+/// The columns the person has not hidden. Hiding one on the sheet never removes
+/// it from the catalogue: the filter panel still filters on it, exactly as it
+/// did before the sheet existed.
+fn visible_display_columns(
+    columns: &[DisplayColumn],
+    hidden: &BTreeSet<String>,
+) -> Vec<DisplayColumn> {
+    columns
+        .iter()
+        .filter(|column| !hidden.contains(&column.key))
+        .cloned()
+        .collect()
+}
+
+/// The inline width of one sheet column.
+///
+/// <para>Applied to the pinned pane too, unlike `grid::width_style`: there is no
+/// CSS rule for a runtime column key, and a cell that cannot be bounded stretches
+/// the pinned pane to its longest drawing number. The pane is sized by its own
+/// table (`width: max-content`), so an explicit width cannot move the seam
+/// between the two panes.</para>
+fn width_style(column: &WeldMapColumn) -> String {
+    let px = (column.width * 7.0).clamp(60.0, 320.0);
+    format!("min-width:{px:.0}px;max-width:{px:.0}px;")
+}
+
+/// One weld-map row as the sheet sees it: a stable key plus the text under every
+/// visible project column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WeldMapSheetRow {
+    /// The server id. Drawing and joint repeat across the sheets of a drawing,
+    /// so only the id identifies a row.
+    row_key: String,
+    values: BTreeMap<String, String>,
+}
+
+impl grid::SheetRow for WeldMapSheetRow {
+    fn key(&self) -> String {
+        self.row_key.clone()
+    }
+
+    fn text(&self, column: &str) -> String {
+        self.values.get(column).cloned().unwrap_or_default()
+    }
+}
+
+/// Project the filtered weld-map rows into sheet rows. Pure, so the projection,
+/// the catalogue and the frozen rule are testable without a window.
+fn project_rows(
+    rows: &[&wms_contract::WeldMapRowDto],
+    columns: &[WeldMapColumn],
+) -> Vec<WeldMapSheetRow> {
+    rows.iter()
+        .map(|row| WeldMapSheetRow {
+            row_key: row.id.to_string(),
+            values: columns
+                .iter()
+                .map(|column| (column.key().to_string(), column.raw(row).to_string()))
+                .collect(),
+        })
+        .collect()
+}
+
+/// One header cell: the column label plus the trigger that opens this column's
+/// filter panel. Shared by both panes so a column owns exactly one trigger id,
+/// whether it is pinned or scrolling.
+fn head_cell(
+    column: &WeldMapColumn,
+    active_key: Option<&str>,
+    filters: Signal<ColumnFilters>,
+    mut filter_draft: Signal<Option<WeldMapFilterDraft>>,
+) -> Element {
+    let key = column.key().to_string();
+    let active = filters().get(&key).is_some_and(ColumnFilter::is_active);
+    let filter_label = format!("Filter {}", column.label());
+    let filter_id = format!("weld-map-filter-trigger-{key}");
+    let mut head_class = String::new();
+    if column.numeric() {
+        head_class.push_str("r ");
+    }
+    if active_key == Some(column.key()) {
+        head_class.push_str("dc-active-col ");
+    }
+    let open_column = column.display.clone();
+    let trigger_id = filter_id.clone();
+    rsx! {
+        th {
+            key: "{key}",
+            scope: "col",
+            class: "{head_class}",
+            style: width_style(column),
+            title: "{column.label()}",
+            div { class: "weld-map-head-label",
+                span { "{column.label()}" }
+                button {
+                    class: if active { "column-filter active" } else { "column-filter" },
+                    id: "{filter_id}",
+                    r#type: "button",
+                    "aria-label": "{filter_label}",
+                    "aria-haspopup": "dialog",
+                    title: "{filter_label}",
+                    onclick: move |_| {
+                        let applied = filters().get(&open_column.key).cloned();
+                        let mut next = WeldMapFilterDraft::new(open_column.clone(), applied.as_ref());
+                        next.trigger_id = trigger_id.clone();
+                        filter_draft.set(Some(next));
+                    },
+                    ui::Icon { name: "filter".to_string() }
+                    if active {
+                        span { class: "filter-active-dot", "aria-hidden": "true" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What every cell needs from the sheet around it. One value shared by both
+/// panes so the cell markup exists once.
+struct WeldMapCells {
+    active_cell: Option<ActiveCell>,
+    selection: Option<(usize, usize, usize, usize)>,
+    active: Signal<Option<ActiveCell>>,
+    anchor: Signal<Option<CellRef>>,
+    draft: Signal<String>,
+}
+
+impl WeldMapCells {
+    /// One read-only cell. The selected cell is the sheet's single input
+    /// (readonly) exactly like the QC workbooks, so the keyboard keeps focus on
+    /// the cell it is moving.
+    fn cell(
+        &self,
+        row: &WeldMapSheetRow,
+        column: &WeldMapColumn,
+        row_index: usize,
+        column_index: usize,
+    ) -> Element {
+        let row_id = grid::row_key(row);
+        let key = column.key().to_string();
+        let value = row.text(&key);
+        let is_active = self
+            .active_cell
+            .as_ref()
+            .is_some_and(|cell| cell.row == row_id && cell.key == key);
+        let in_range =
+            self.selection
+                .is_some_and(|(first_row, last_row, first_column, last_column)| {
+                    row_index >= first_row
+                        && row_index <= last_row
+                        && column_index >= first_column
+                        && column_index <= last_column
+                });
+        let mut cell_class = String::new();
+        if in_range {
+            cell_class.push_str(" dc-selected");
+        }
+        let mut active = self.active;
+        let mut anchor = self.anchor;
+        let click_value = value.clone();
+        let click_row = row_id.clone();
+        let click_key = key.clone();
+        rsx! {
+            td {
+                key: "{key}",
+                class: "{cell_class}",
+                style: width_style(column),
+                if is_active {
+                    ActiveCellInput {
+                        value: value.clone(),
+                        can_edit: false,
+                        editing: false,
+                        title: value.clone(),
+                        draft: self.draft,
+                        on_input: move |_| {},
+                        on_click: move |_| {},
+                        on_blur: move |_| {},
+                    }
+                } else {
+                    div {
+                        class: if column.numeric() { "dc-cell ro r num" } else { "dc-cell ro" },
+                        role: "gridcell",
+                        tabindex: "-1",
+                        title: "{value}",
+                        onclick: move |event: MouseEvent| {
+                            // Shift+click extends the range; a plain click starts a new one.
+                            if !event.modifiers().shift() || anchor().is_none() {
+                                anchor.set(Some(CellRef {
+                                    row: click_row.clone(),
+                                    key: click_key.clone(),
+                                }));
+                            }
+                            active.set(Some(ActiveCell {
+                                row: click_row.clone(),
+                                key: click_key.clone(),
+                                draft: click_value.clone(),
+                                original: click_value.clone(),
+                                editing: false,
+                            }));
+                        },
+                        "{value}"
+                    }
+                }
+            }
         }
     }
 }
@@ -1860,75 +2816,6 @@ mod tests {
     use super::*;
     use crate::weld_map_filter::CanonicalField;
     use wms_contract::JointStageStateDto;
-
-    fn joint(states: &[(JointStage, JointStageStatus)]) -> JointProductionDto {
-        let stages: Vec<JointStageStateDto> = states
-            .iter()
-            .map(|(stage, status)| JointStageStateDto {
-                stage: *stage,
-                status: *status,
-                last_event_id: None,
-                event_date: None,
-                welder_name: None,
-                notes: None,
-            })
-            .collect();
-        let summary = wms_core::summarize_states(&stages);
-        JointProductionDto {
-            weld_map_drawing_no: "WM-01".into(),
-            joint_no: "J-1".into(),
-            piece_mark_no: None,
-            weld_type: None,
-            wps_no: None,
-            inspection_level: None,
-            stages,
-            current_stage: summary.current_stage,
-            all_passed: summary.all_passed,
-            any_failed: summary.any_failed,
-            last_activity_date: None,
-            last_recorded_at: None,
-        }
-    }
-
-    fn day(offset: i64) -> chrono::NaiveDate {
-        chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap() + chrono::Duration::days(offset)
-    }
-
-    /// The server flips a joint to "stalled" ON the seventh quiet day
-    /// (`JointStageRules.IsStalled` uses `>=`). One day of slack here would have
-    /// the dashboard call a joint stuck while this register calls it in progress.
-    #[test]
-    fn a_joint_is_stalled_from_the_seventh_quiet_day() {
-        let today = day(0);
-        assert!(!stalled_on(today, today));
-        assert!(!stalled_on(day(-6), today), "six quiet days is not stalled");
-        assert!(
-            stalled_on(day(-7), today),
-            "the seventh quiet day IS stalled, same as the server"
-        );
-        assert!(stalled_on(day(-30), today));
-    }
-
-    #[test]
-    fn a_finished_or_failed_joint_is_never_reported_stalled() {
-        let today = crate::today::local_today();
-        let mut finished = joint(&JointStage::ALL.map(|stage| (stage, JointStageStatus::Passed)));
-        finished.last_activity_date = Some(today - chrono::Duration::days(90));
-        assert!(finished.all_passed);
-        assert!(!is_stalled(&finished), "Done is not Stalled");
-
-        let mut failed = joint(&[
-            (JointStage::Cutting, JointStageStatus::Passed),
-            (JointStage::Dimension, JointStageStatus::Failed),
-        ]);
-        failed.last_activity_date = Some(today - chrono::Duration::days(90));
-        assert!(failed.any_failed);
-        assert!(!is_stalled(&failed), "Failed already needs action");
-
-        // Nothing ever recorded is a new map, not one stuck joint.
-        let fresh = joint(&[]);
-        assert!(!is_stalled(&fresh));
-    }
 
     /// The dialog offers exactly the step whose turn it is: a hand-over has one
     /// action, a QC verdict has two, and a step ahead of the pipeline has none.
@@ -2256,5 +3143,163 @@ mod tests {
 
         // A failure with no envelope (a transport error) still says something.
         assert!(!import_failure_message(&ApiFailure::Unauthorized).is_empty());
+    }
+
+    /// The Weld Map's columns are a project setting, so its catalogue type is
+    /// built from runtime keys - and the shared Excel helpers must still see
+    /// them through `grid::SheetColumn`.
+    fn record_columns() -> Vec<DisplayColumn> {
+        vec![
+            DisplayColumn {
+                key: "WeldMapDrawingNo".into(),
+                label: "Weld map drawing".into(),
+                canonical: Some(CanonicalField::WeldMapDrawingNo),
+            },
+            DisplayColumn {
+                key: "JointNo".into(),
+                label: "Joint".into(),
+                canonical: Some(CanonicalField::JointNo),
+            },
+            DisplayColumn {
+                key: "WPSNo".into(),
+                label: "WPS".into(),
+                canonical: Some(CanonicalField::WpsNo),
+            },
+            DisplayColumn {
+                key: "Spool".into(),
+                label: "Spool".into(),
+                canonical: None,
+            },
+        ]
+    }
+
+    fn weld_map_row(id: i64, drawing: &str, joint: &str) -> wms_contract::WeldMapRowDto {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "batchId": 1,
+            "projectCode": "P",
+            "facilityCode": "",
+            "priority": "",
+            "afcDrawingNo": "",
+            "afcSheet": "",
+            "afcRev": "",
+            "weldMapDrawingNo": drawing,
+            "wmSheet": "",
+            "wmRev": "",
+            "pieceMarkNo": "",
+            "pieceDescription": "",
+            "pieceMat": "",
+            "partCat": "",
+            "pieceMarkNo02": "",
+            "pieceDescriptionNo02": "",
+            "piece2Mat": "",
+            "piece2Cat": "",
+            "inspectionLevel": "",
+            "structuralCategory": "",
+            "jointNo": joint,
+            "weldType": "",
+            "cat": "",
+            "catcal": "",
+            "utlamPercent": "",
+            "utPercent": "",
+            "mtPercent": "",
+            "rtPercent": "",
+            "ptPercent": "",
+            "pautPercent": "",
+            "lengthWeld": "",
+            "thicknessWeld": "",
+            "wpsNo": "",
+            "remark": "",
+            "fabricationType": "",
+            "extra": {},
+            "createdAt": "2026-11-27T00:00:00Z"
+        }))
+        .expect("the weld-map fixture must match the DTO")
+    }
+
+    #[test]
+    fn the_weld_map_sheet_pins_its_first_two_visible_columns() {
+        assert!(is_frozen(0));
+        assert!(is_frozen(1));
+        assert!(!is_frozen(2));
+        assert_eq!(FROZEN_COLUMNS, 2);
+
+        // Hiding a column shifts the seam: the rule is positional, not a list
+        // of names, because the catalogue itself is a project setting.
+        let visible = visible_display_columns(
+            &record_columns(),
+            &BTreeSet::from(["WeldMapDrawingNo".to_string()]),
+        );
+        let columns = to_sheet_columns(&visible);
+        let frozen: Vec<&str> = columns
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| is_frozen(*index))
+            .map(|(_, column)| column.key())
+            .collect();
+        assert_eq!(frozen, vec!["JointNo", "WPSNo"]);
+    }
+
+    #[test]
+    fn the_weld_map_column_catalogue_measures_labels_and_keeps_numbers() {
+        let columns = to_sheet_columns(&record_columns());
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[0].key(), "WeldMapDrawingNo");
+        assert_eq!(columns[0].label(), "Weld map drawing");
+        assert!(!columns[0].numeric());
+        // A longer header gets a wider column, in the same Excel units the
+        // shared catalogue uses.
+        assert!(columns[0].width > columns[1].width);
+
+        let numeric = to_sheet_columns(&[DisplayColumn {
+            key: "RTPercent".into(),
+            label: "RT %".into(),
+            canonical: Some(CanonicalField::RtPercent),
+        }]);
+        assert!(numeric[0].numeric());
+    }
+
+    #[test]
+    fn weld_map_rows_project_the_server_id_and_the_visible_column_text() {
+        let row = weld_map_row(7, "WM-1", "J-1");
+        let columns = to_sheet_columns(&record_columns()[..3]);
+        let sheet = project_rows(&[&row], &columns);
+        assert_eq!(sheet.len(), 1);
+        // The id is the key: drawing/joint alone repeat across sheets.
+        assert_eq!(sheet[0].key(), "7");
+        assert_eq!(sheet[0].text("WeldMapDrawingNo"), "WM-1");
+        assert_eq!(sheet[0].text("JointNo"), "J-1");
+        // A column the sheet does not show is not projected.
+        assert_eq!(sheet[0].text("Spool"), "");
+    }
+
+    #[test]
+    fn the_shared_selection_rules_walk_runtime_weld_map_columns() {
+        use crate::grid::{self, CellRef};
+
+        let first = weld_map_row(1, "WM-1", "J-1");
+        let second = weld_map_row(2, "WM-1", "J-2");
+        let columns = to_sheet_columns(&record_columns());
+        let sheet = project_rows(&[&first, &second], &columns);
+
+        let start = grid::active_at(&sheet, &columns, 0, 1, false).expect("first row, joint");
+        assert_eq!(start.row, "1");
+        assert_eq!(start.key, "JointNo");
+        let down = grid::move_selection(&sheet, &columns, &start, 1, 0).expect("second row");
+        assert_eq!(down.row, "2");
+        let right = grid::move_selection(&sheet, &columns, &start, 0, 1).expect("next column");
+        assert_eq!(right.key, "WPSNo");
+
+        let bounds = grid::selection_bounds(
+            &CellRef {
+                row: start.row.clone(),
+                key: start.key.clone(),
+            },
+            &down,
+            &sheet,
+            &columns,
+        )
+        .expect("a two-row range");
+        assert_eq!(grid::selection_tsv(&sheet, &columns, bounds), "J-1\nJ-2\n");
     }
 }
