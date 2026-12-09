@@ -100,6 +100,8 @@ const CLIENT_ICON_NAMES: &[&str] = &[
     "users",
     "award",
     "upload",
+    "download",
+    "columns-3",
     "alert-triangle",
     "calendar",
     "check",

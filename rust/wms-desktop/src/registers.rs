@@ -841,6 +841,7 @@ pub fn Registers(
                             });
                         }
                     },
+                    crate::ui::Icon { name: "download".to_string() }
                     if transferring() { "Importing…" } else { "Import .xlsx" }
                 }
                 button {
@@ -864,6 +865,7 @@ pub fn Registers(
                             );
                         }
                     },
+                    crate::ui::Icon { name: "upload".to_string() }
                     if transferring() { "Exporting…" } else { "Export .xlsx" }
                 }
                 button {
@@ -875,9 +877,11 @@ pub fn Registers(
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Columns",
+                    title: "Columns",
                     "aria-expanded": if picker_open() { "true" } else { "false" },
                     onclick: move |_| picker_open.set(!picker_open()),
-                    "Columns"
+                    crate::ui::Icon { name: "columns-3".to_string() }
                 }
             }
 

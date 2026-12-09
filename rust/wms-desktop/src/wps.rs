@@ -749,6 +749,7 @@ pub fn Wps(
                             });
                         }
                     },
+                    crate::ui::Icon { name: "download".to_string() }
                     if importing() { "Importing…" } else { "Import .xlsx" }
                 }
                 button {
@@ -769,6 +770,7 @@ pub fn Wps(
                             on_error,
                         )
                     },
+                    crate::ui::Icon { name: "upload".to_string() }
                     "Export .xlsx"
                 }
                 button {

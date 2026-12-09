@@ -685,9 +685,11 @@ pub fn Production(
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Columns",
+                    title: "Columns",
                     "aria-expanded": if picker_open() { "true" } else { "false" },
                     onclick: move |_| picker_open.set(!picker_open()),
-                    "Columns"
+                    crate::ui::Icon { name: "columns-3".to_string() }
                 }
                 button {
                     class: "btn",
@@ -2230,9 +2232,11 @@ pub fn WeldMap(
             }
             button {
                 class: "btn",
+                "aria-label": "Columns",
+                title: "Columns",
                 "aria-expanded": if picker_open() { "true" } else { "false" },
                 onclick: move |_| picker_open.set(!picker_open()),
-                "Columns"
+                crate::ui::Icon { name: "columns-3".to_string() }
             }
             button {
                 class: "btn primary",
@@ -2249,6 +2253,7 @@ pub fn WeldMap(
                         importing,
                     )
                 },
+                crate::ui::Icon { name: "download".to_string() }
                 if importing() { "Importing…" } else { "Import .xlsx" }
             }
         }
@@ -2409,6 +2414,7 @@ pub fn WeldMap(
                                     importing,
                                 )
                             },
+                            crate::ui::Icon { name: "download".to_string() }
                             if importing() { "Importing…" } else { "Import .xlsx" }
                         }
                     },

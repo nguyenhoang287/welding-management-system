@@ -707,9 +707,11 @@ pub fn QcGrid(
             }
             button {
                 class: "btn",
+                "aria-label": "Columns",
+                title: "Columns",
                 "aria-expanded": if picker_open() { "true" } else { "false" },
                 onclick: move |_| picker_open.set(!picker_open()),
-                "Columns"
+                crate::ui::Icon { name: "columns-3".to_string() }
             }
             if !kind.read_only() {
                 button {
