@@ -69,11 +69,11 @@ idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi scr
 server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
 phàn nàn. Không cần .NET SDK.
 
-Gate gần nhất (09/12/2026): workspace **715 PASS / 0 fail** (wms-server 203, wms-core 187,
+Gate gần nhất (10/12/2026): workspace **715 PASS / 0 fail** (wms-server 203, wms-core 187,
 wms-desktop 144, wms-manager 54, wms-sync 36, wms-contract 26, wms-api 22, wms-file 16,
 wms-storage 13, wms-smoke 11, wms-ui 3), fmt/check/clippy/deny PASS; smoke
-`wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` và `verify-api.py`
-(98 path / 132 operation) PASS ngày 05/12/2026. Cập nhật SỐ LIỆU test ở cả
+`wms-qc-smoke`, `wms-qc-import-smoke`, `wms-data-control-import-smoke` PASS ngày 05/12/2026;
+`verify-api.py` (110 path / 149 operation) PASS ngày 10/12/2026. Cập nhật SỐ LIỆU test ở cả
 README và AGENTS.md khi thay đổi.
 
 ## Dev stack & biến môi trường
@@ -173,6 +173,14 @@ README và AGENTS.md khi thay đổi.
   dựng lại cả bảng 200×104×2 ô. Bẫy: mọi chỗ RA QUYẾT ĐỊNH (keydown, blur, click-to-edit) phải gọi
   `grid::fold_draft` trước khi đọc `cell.draft`, nếu không `cell.dirty()` trả false và mất chỉnh sửa.
   Luật thuần nằm ở `grid::fold_typed` (có test); thêm nơi đọc `active` mới ⇒ phải fold ở đó.
+- **Cửa sổ phụ (multi-window)**: mỗi cửa sổ là một `VirtualDom` riêng nhưng CẢ process chỉ có
+  một outbox và một bộ service dùng chung. Kênh sự kiện giữa các cửa sổ phải là static của
+  process (`OnceLock<broadcast>`): tạo kênh trong thân component thì mỗi render là kênh mới và
+  receiver cũ mất. `new_window` phải await trong task đã spawn (WebView2 không cho tái nhập).
+  Màn nhận sự kiện remount bằng danh sách MỘT phần tử có `key` (key trên node lẻ không có tác dụng).
+- **Icon desktop**: chỉ lấy từ catalogue `wms-ui` (`Icon { name }`, tên lạ render rỗng);
+  nút icon-only cần `aria-label` + `title` và chỉ dùng cho công cụ xem (Refresh, Columns,
+  mở cửa sổ phụ) — việc có hệ quả (Import/Export, ghi, xoá) giữ chữ, icon đứng trước.
 
 ## Manager / migration (vẫn là production)
 

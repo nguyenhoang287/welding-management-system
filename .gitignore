@@ -56,6 +56,10 @@ dist/
 ## Rust build output
 /rust/target/
 
+## Python bytecode from the gate scripts (scripts/*.py)
+__pycache__/
+*.pyc
+
 ## Scratch output from agent/build probes (cargo logs, published test copies).
 ## Left unanchored it survived as 275 MB of untracked files under a clean tree.
 /artifacts/

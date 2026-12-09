@@ -16,8 +16,8 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 | **Desktop** | Rust · Dioxus Desktop, cache cục bộ và outbox ghi |
 | **Manager** | Rust · panel quản trị, SQLite (`admin.db`) hoặc PostgreSQL `admin_*` |
 | **Luật** | `wms-core` — hàm thuần, không IO, server và manager dùng chung |
-| **Schema** | migration `0001`–`0025`, 59 bảng (58 nghiệp vụ + ledger) |
-| **Chất lượng** | **644 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
+| **Schema** | migration `0001`–`0041`, 66 bảng (65 nghiệp vụ + ledger) |
+| **Chất lượng** | **715 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
 
 ## Phạm vi nghiệp vụ
 

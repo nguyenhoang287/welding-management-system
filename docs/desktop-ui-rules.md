@@ -45,6 +45,12 @@ Bốn dạng, không hơn: `.btn.primary` (việc chính), `.btn` (viền), `.bt
 - Trong cùng một hàng, mọi control cùng chiều cao (đừng trộn 36 và 32).
 - Nút trong hàng nhập liệu không được trông như ô nhập: nếu nó là việc chính thì `.primary`,
   nếu không thì thu nhỏ và đặt cuối hàng.
+- **Icon** luôn qua `crate::ui::Icon { name }`, tên phải có trong catalogue dùng chung
+  (`rust/wms-ui/src/icon.rs`) — tên lạ render rỗng, `style_contract` là cổng bắt. Không vẽ SVG
+  inline trong màn.
+- **Nút icon-only** (không chữ) bắt buộc `aria-label` + `title`, và chỉ dành cho công cụ xem
+  (Refresh, Columns, mở cửa sổ phụ). Việc có hệ quả (Import/Export, ghi, xoá) giữ chữ, icon
+  đứng trước. Cùng một hàng: công cụ xem thì icon, việc có hệ quả thì icon + chữ.
 
 ## 3. Bảng
 
@@ -91,6 +97,13 @@ Bốn dạng, không hơn: `.btn.primary` (việc chính), `.btn` (viền), `.bt
 
 - Cửa sổ mở ra phải **vừa vùng làm việc** (đừng ép `inner_size` lớn hơn màn hình trừ taskbar), nếu không toast ở đáy bị che.
 - Mọi script khởi chạy server/desktop/test phải ẩn cửa sổ console.
+- Mỗi màn có **đúng một** nút mở cửa sổ phụ, nằm ở hàng actions của đầu trang. Không đặt lại ở
+  sidebar hay chỗ khác: cùng một việc chỉ một chỗ.
+- Cửa sổ phụ là chính màn đó: không thanh chọn tab, không nút đóng riêng (nút X của Windows là đủ),
+  và không có nút mở cửa sổ phụ trong đầu trang của nó.
+- Nhiều cửa sổ trong MỘT process: kênh sự kiện giữa các cửa sổ phải là static của process; tạo
+  kênh trong thân component là mỗi lần render một kênh mới và receiver cũ mất. Màn nhận sự kiện
+  remount qua danh sách một phần tử có `key`. Đăng xuất/hết hạn phiên thì đóng mọi cửa sổ phụ.
 
 ## 9. Cổng trước khi giao
 

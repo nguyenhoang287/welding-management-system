@@ -1,4 +1,4 @@
-"""Check the baseline numbers in AGENTS.md and README.md against the repo.
+"""Check the baseline numbers in AGENTS.md, README.md and README.vi.md against the repo.
 
 The hand-written numbers drifted twice: AGENTS said migration 0024 / 57 tables
 while the tree was at 0025 / 59, and the test breakdown named six crates while
@@ -22,6 +22,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MIGRATIONS = ROOT / "db" / "migrations"
 AGENTS = ROOT / "AGENTS.md"
 README = ROOT / "README.md"
+README_VI = ROOT / "README.vi.md"
+READMES = (README, README_VI)
 CRATES = [
     "wms-api",
     "wms-contract",
@@ -107,10 +109,24 @@ def require(pattern: str, text: str, label: str) -> re.Match[str]:
     return match
 
 
+def stated_migration(text: str) -> str | None:
+    """The live migration id a README states.
+
+    The table writes the schema as a range (``0001``–``NNNN``), so match the
+    range first and keep its END: the first number is always ``0001`` and says
+    nothing about the tree. README.vi.md was not read at all before, which is
+    how it sat 16 migrations behind.
+    """
+    ranged = re.search(r"migration[s]?\s+`?(\d{4})`?\s*[–-]\s*`?(\d{4})`?", text)
+    if ranged:
+        return ranged.group(2)
+    single = re.search(r"migration\s+`?(\d{4})`?", text)
+    return single.group(1) if single else None
+
+
 def check_schema(latest: str, tables: int) -> list[str]:
     errors: list[str] = []
     agents = AGENTS.read_text(encoding="utf-8")
-    readme = README.read_text(encoding="utf-8")
 
     match = require(
         r"tới\s+(\d{4})\s+\([^\n]*=\s*(\d+)\)",
@@ -123,16 +139,20 @@ def check_schema(latest: str, tables: int) -> list[str]:
             f"tree has {latest}/{tables}"
         )
 
-    for match in re.finditer(r"migration\s+(\d{4})", readme):
-        if match.group(1) != latest:
+    for doc in READMES:
+        text = doc.read_text(encoding="utf-8")
+        stated = stated_migration(text)
+        if stated is None:
+            errors.append(f"{doc.name} migration: no migration id found")
+        elif stated != latest:
             errors.append(
-                f"README.md migration: says {match.group(1)}, tree has {latest}"
+                f"{doc.name} migration: says {stated}, tree has {latest}"
             )
-    for match in re.finditer(r"(\d+)\s+bảng", readme):
-        if int(match.group(1)) != tables:
-            errors.append(
-                f"README.md table count: says {match.group(1)}, tree has {tables}"
-            )
+        for match in re.finditer(r"(\d+)\s+(?:bảng|tables)", text):
+            if int(match.group(1)) != tables:
+                errors.append(
+                    f"{doc.name} table count: says {match.group(1)}, tree has {tables}"
+                )
     return errors
 
 
@@ -140,7 +160,6 @@ def check_tests(counts: dict[str, int]) -> list[str]:
     errors: list[str] = []
     total = sum(counts.values())
     agents = AGENTS.read_text(encoding="utf-8")
-    readme = README.read_text(encoding="utf-8")
 
     match = require(
         r"workspace\s+\*\*(\d+) PASS / 0 fail\*\*",
@@ -160,15 +179,16 @@ def check_tests(counts: dict[str, int]) -> list[str]:
                 f"AGENTS.md {crate}: says {match.group(1)}, tree has {count}"
             )
 
-    match = require(
-        r"\*\*(\d+) PASS / 0 fail\*\*",
-        readme,
-        "README.md test total",
-    )
-    if int(match.group(1)) != total:
-        errors.append(
-            f"README.md test total: says {match.group(1)}, tree has {total}"
+    for doc in READMES:
+        match = require(
+            r"\*\*(\d+) PASS / 0 fail\*\*",
+            doc.read_text(encoding="utf-8"),
+            f"{doc.name} test total",
         )
+        if int(match.group(1)) != total:
+            errors.append(
+                f"{doc.name} test total: says {match.group(1)}, tree has {total}"
+            )
     return errors
 
 
