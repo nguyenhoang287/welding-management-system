@@ -182,6 +182,7 @@ pub fn QcGrid(
     /// without reaching into the grid's own reload signal.
     #[props(default)]
     external_reload: Option<Signal<u32>>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<DataControlRowDto>::new);
     let mut total = use_signal(|| 0i32);
@@ -677,6 +678,7 @@ pub fn QcGrid(
                 ),
             }),
             compact: true,
+            on_pop_out,
             if let Some(actions) = header_actions {
                 {actions}
             }
@@ -696,7 +698,13 @@ pub fn QcGrid(
                     "Enter report"
                 }
             }
-            button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
+            button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
             button {
                 class: "btn",
                 "aria-expanded": if picker_open() { "true" } else { "false" },

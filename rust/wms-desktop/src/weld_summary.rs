@@ -22,6 +22,7 @@ pub fn WeldSummary(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(!default)] on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let folder = use_signal(|| ExportFolder(None));
     let exporting = use_signal(|| false);
@@ -64,6 +65,7 @@ pub fn WeldSummary(
             store,
             on_error,
             on_notice,
+            on_pop_out,
             header_actions: Some(header_actions),
         }
     }

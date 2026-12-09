@@ -27,6 +27,7 @@ pub fn Dashboard(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_open_production: EventHandler<()>,
     #[props(!default)] on_go: EventHandler<Route>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut data = use_signal(|| None::<ProjectDashboardDto>);
     let mut loading = use_signal(|| true);
@@ -127,6 +128,7 @@ pub fn Dashboard(
         PageHead {
             title: "Dashboard".to_string(),
             sub: Some(head_sub),
+            on_pop_out,
             button {
                 class: "btn primary",
                 onclick: move |_| on_open_production.call(()),

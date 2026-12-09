@@ -506,6 +506,7 @@ pub fn Registers(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(default)] on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let pages = use_signal(|| None::<RegisterPage>);
     let mut notice = use_signal(|| None::<String>);
@@ -777,6 +778,7 @@ pub fn Registers(
                         None => "no rows loaded".to_string(),
                     }
                 )),
+                on_pop_out,
                 button {
                     class: "btn",
                     disabled: transferring() || current == RegisterKind::Welders,
@@ -866,8 +868,10 @@ pub fn Registers(
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Refresh",
+                    title: "Refresh",
                     onclick: move |_| reload += 1,
-                    "Refresh"
+                    crate::ui::Icon { name: "refresh-cw".to_string() }
                 }
                 button {
                     class: "btn",

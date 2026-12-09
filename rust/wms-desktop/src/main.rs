@@ -715,6 +715,7 @@ fn App() -> Element {
                             on_blocked: EventHandler::new(move |count: usize| blocked_count.set(count)),
                             on_open_evidence: EventHandler::new(move |_| route.set(Route::Quality)),
                             on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
+                            on_pop_out: Some(EventHandler::new(move |_| window::open_window(route()))),
                         })}
                     }
                 }
@@ -762,6 +763,8 @@ pub(crate) struct ScreenProps {
     pub(crate) on_blocked: EventHandler<usize>,
     pub(crate) on_open_evidence: EventHandler<()>,
     pub(crate) on_open_ndt: EventHandler<()>,
+    /// Pop the screen being drawn out into a window of its own.
+    pub(crate) on_pop_out: Option<EventHandler<()>>,
 }
 
 /// The screen behind one route.
@@ -778,6 +781,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
         on_blocked,
         on_open_evidence,
         on_open_ndt,
+        on_pop_out,
     } = props;
     match route {
         Route::Dashboard => rsx! {
@@ -787,6 +791,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_open_production: move |_| on_route.call(Route::Production),
                 on_go: move |next: Route| on_route.call(next),
+                on_pop_out,
             }
         },
         Route::DataControl => rsx! {
@@ -796,6 +801,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::Production => rsx! {
@@ -807,6 +813,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 on_blocked: move |count| on_blocked.call(count),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
                 on_open_evidence: move |_| on_open_evidence.call(()),
                 on_open_ndt: move |_| on_open_ndt.call(()),
             }
@@ -818,6 +825,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::WeldSummary => rsx! {
@@ -827,6 +835,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::WeldMap => rsx! {
@@ -836,6 +845,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::Quality => rsx! {
@@ -846,6 +856,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 user_id,
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::Wps => rsx! {
@@ -855,6 +866,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::FitUpReport => rsx! {
@@ -864,6 +876,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::VisualReport => rsx! {
@@ -873,6 +886,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
         Route::Drawings | Route::Materials | Route::Welders => rsx! {
@@ -888,6 +902,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
                 on_notice: move |message| on_notice.call(message),
+                on_pop_out,
             }
         },
     }

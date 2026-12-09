@@ -164,6 +164,7 @@ pub fn DataControl(
     store: ReadSignal<Arc<SqliteStore>>,
     on_error: EventHandler<String>,
     on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<DataControlRowDto>::new);
     let mut total = use_signal(|| 0i32);
@@ -643,7 +644,14 @@ pub fn DataControl(
                 columns.len()
             )),
             compact: true,
-            button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
+            on_pop_out,
+            button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
             button {
                 class: "btn",
                 "aria-expanded": if picker_open() { "true" } else { "false" },

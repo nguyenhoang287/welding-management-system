@@ -221,6 +221,7 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
         on_blocked: EventHandler::new(|_: usize| {}),
         on_open_evidence: EventHandler::new(move |_| route.set(Route::Quality)),
         on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
+        on_pop_out: Some(EventHandler::new(move |_| open_window(route()))),
     };
 
     rsx! {

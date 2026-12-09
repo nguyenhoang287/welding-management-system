@@ -580,6 +580,7 @@ pub fn Wps(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(!default)] on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<WpsRow>::new);
     let mut loading = use_signal(|| true);
@@ -689,6 +690,7 @@ pub fn Wps(
                     "{project_code} · {} revision line(s) · edit any cell",
                     rows().len()
                 )),
+                on_pop_out,
                 button {
                     class: "btn primary",
                     onclick: move |_| {
@@ -769,7 +771,13 @@ pub fn Wps(
                     },
                     "Export .xlsx"
                 }
-                button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
+                button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
             }
 
             div { class: "toolbar",

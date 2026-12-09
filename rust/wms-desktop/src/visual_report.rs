@@ -18,6 +18,7 @@ pub fn VisualReport(
     store: ReadSignal<Arc<SqliteStore>>,
     on_error: EventHandler<String>,
     on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     rsx! {
         crate::qc_grid::QcGrid {
@@ -27,6 +28,7 @@ pub fn VisualReport(
             store,
             on_error,
             on_notice,
+            on_pop_out,
         }
     }
 }

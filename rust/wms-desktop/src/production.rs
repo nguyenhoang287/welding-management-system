@@ -312,6 +312,7 @@ pub fn Production(
     #[props(default)]
     on_open_evidence: EventHandler<()>,
     #[props(default)] on_open_ndt: EventHandler<()>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<JointProductionDto>::new);
     // The server's own count for the project. It is what the page head states,
@@ -653,6 +654,7 @@ pub fn Production(
                     production_sheet::COLUMNS.len()
                 )),
                 compact: true,
+                on_pop_out,
                 button {
                     class: "btn primary",
                     disabled: active().is_none(),
@@ -666,8 +668,10 @@ pub fn Production(
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Refresh",
+                    title: "Refresh",
                     onclick: move |_| reload += 1,
-                    "Refresh"
+                    crate::ui::Icon { name: "refresh-cw".to_string() }
                 }
                 button {
                     class: "btn",
@@ -1884,6 +1888,7 @@ pub fn WeldMap(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(default)] on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<wms_contract::WeldMapRowDto>::new);
     let mut server_total = use_signal(|| 0i32);
@@ -2215,7 +2220,14 @@ pub fn WeldMap(
                 column_list.len()
             )),
             compact: true,
-            button { class: "btn", onclick: move |_| reload += 1, "Refresh" }
+            on_pop_out,
+            button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
             button {
                 class: "btn",
                 "aria-expanded": if picker_open() { "true" } else { "false" },

@@ -49,6 +49,10 @@ pub fn PageHead(
     /// A dense screen (a data grid) spends less height on the title block.
     #[props(default = false)]
     compact: bool,
+    /// Pop this screen out into a window of its own. Drawn as the first tool
+    /// button of the action row when the frame can open windows.
+    #[props(default)]
+    on_pop_out: Option<EventHandler<()>>,
     #[props(default)] children: Option<Element>,
 ) -> Element {
     let head_class = if compact {
@@ -56,6 +60,7 @@ pub fn PageHead(
     } else {
         "page-head"
     };
+    let has_actions = children.is_some() || on_pop_out.is_some();
     rsx! {
         div { class: "{head_class}",
             div {
@@ -64,8 +69,21 @@ pub fn PageHead(
                     p { class: "page-sub", "{sub}" }
                 }
             }
-            if let Some(actions) = children {
-                div { class: "head-actions", {actions} }
+            if has_actions {
+                div { class: "head-actions",
+                    if let Some(pop_out) = on_pop_out {
+                        button {
+                            class: "btn",
+                            "aria-label": "Open in a new window",
+                            title: "Open in a new window",
+                            onclick: move |_| pop_out.call(()),
+                            crate::icon::Icon { name: "external-link".to_string() }
+                        }
+                    }
+                    if let Some(actions) = children {
+                        {actions}
+                    }
+                }
             }
         }
     }

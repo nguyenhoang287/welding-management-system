@@ -766,6 +766,7 @@ pub fn Quality(
     /// red refusal banner — and a banner that cries wolf stops being read.
     #[props(default)]
     on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut inspections = use_signal(Vec::<InspectionDto>::new);
     let mut inspection_total = use_signal(|| 0i32);
@@ -1335,7 +1336,14 @@ pub fn Quality(
             crate::ui::PageHead {
                 title: "QC".to_string(),
                 sub: Some(format!("{project_code} · inspections, defects, repairs and holds")),
-                button { class: "btn", onclick:move|_| reload += 1, "Refresh" }
+                on_pop_out,
+                button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
                 // The endpoint takes xlsx|pdf|docx, but the screen had no control:
                 // `report_format` was always the literal "xlsx", so the other two
                 // formats existed on the server and nowhere in the app. The button

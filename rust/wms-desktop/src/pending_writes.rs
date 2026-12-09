@@ -71,7 +71,13 @@ pub fn PendingWrites(
                     sub: Some(
                         "Changes made while the server was unreachable. They are kept on this computer and sent in the order they were made.".to_string()
                     ),
-                    button { class: "btn", onclick:move|_| reload += 1, "Refresh" }
+                    button {
+                class: "btn",
+                "aria-label": "Refresh",
+                title: "Refresh",
+                onclick: move |_| reload += 1,
+                crate::ui::Icon { name: "refresh-cw".to_string() }
+            }
                     button {
                         class: "btn primary",
                         onclick:{

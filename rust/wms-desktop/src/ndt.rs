@@ -62,6 +62,7 @@ pub fn NdtReport(
     store: ReadSignal<Arc<SqliteStore>>,
     #[props(!default)] on_error: EventHandler<String>,
     #[props(!default)] on_notice: EventHandler<String>,
+    #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut requests_open = use_signal(|| false);
     let mut selected = use_signal(|| None::<DataControlRowDto>);
@@ -82,6 +83,7 @@ pub fn NdtReport(
             store,
             on_error,
             on_notice,
+            on_pop_out,
             header_actions: Some(header_actions),
             on_row_activate: move |row: DataControlRowDto| selected.set(Some(row)),
             external_reload: Some(refresh),
