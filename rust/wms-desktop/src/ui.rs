@@ -90,6 +90,21 @@ impl Route {
         false
     }
 
+    /// Whether the screen is a full-height work surface (a data grid) rather
+    /// than a document page. The frame pads and scrolls the two differently,
+    /// in the main window and in a popped-out one.
+    pub fn is_grid_page(self) -> bool {
+        matches!(
+            self,
+            Route::DataControl
+                | Route::FitUpReport
+                | Route::VisualReport
+                | Route::NdtRequests
+                | Route::WeldSummary
+                | Route::Production
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Route::Dashboard => "Dashboard",
@@ -146,6 +161,10 @@ pub fn Shell(
     project_name: String,
     on_navigate: EventHandler<Route>,
     on_sign_out: EventHandler<()>,
+    /// Pop the current screen out into a window of its own. Optional: a caller
+    /// that cannot open windows (a test, a secondary window) leaves it empty.
+    #[props(default)]
+    on_open_window: EventHandler<()>,
     children: Element,
 ) -> Element {
     let mut drawer_open = use_signal(|| false);
@@ -155,17 +174,9 @@ pub fn Shell(
 
     let close_drawer = move |_| drawer_open.set(false);
     let open_drawer = move |_| drawer_open.set(true);
-    // The QC workbooks are full-height grids; their page does not need the
+    // A grid route is a full-height work surface: its page does not need the
     // generous bottom padding a document screen wants.
-    let grid_page = matches!(
-        route,
-        Route::DataControl
-            | Route::FitUpReport
-            | Route::VisualReport
-            | Route::NdtRequests
-            | Route::WeldSummary
-            | Route::Production
-    );
+    let grid_page = route.is_grid_page();
     let page_class = if grid_page { "page page-grid" } else { "page" };
 
     rsx! {
@@ -237,6 +248,12 @@ pub fn Shell(
                     }
                 }
                 div { class: "sb-signout",
+                    button {
+                        class: "btn block",
+                        onclick: move |_| on_open_window.call(()),
+                        Icon { name: "external-link".to_string() }
+                        "Open in new window"
+                    }
                     button {
                         class: "btn danger block",
                         onclick: move |_| on_sign_out.call(()),

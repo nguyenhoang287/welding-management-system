@@ -57,6 +57,7 @@ mod ui;
 mod visual_report;
 mod weld_map_filter;
 mod weld_summary;
+mod window;
 mod wps;
 
 use session::{StoredSession, clear as clear_session, load as load_session, save as save_session};
@@ -192,6 +193,10 @@ fn App() -> Element {
     let mut toast = use_signal(Vec::<ToastMessage>::new);
     let (unauthorized_tx, unauthorized_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
     let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // One channel for every window (see window::event_sender): a write in one
+    // tells the others to re-read, and signing out tells the secondary windows
+    // to close. A window ignores its own events - its screen already reloaded
+    // after the write.
 
     let expire_session = Arc::new({
         let unauthorized_tx = unauthorized_tx.clone();
@@ -242,6 +247,13 @@ fn App() -> Element {
                         server_offline.set(false);
                         toast.set(Vec::new());
                         error.set(Some("Your session expired. Sign in again.".to_string()));
+                        // The secondary windows have no session of their own:
+                        // they close rather than show somebody else's work.
+                        let _ = window::event_sender().send(window::WindowEvent {
+                            source: window::MAIN_WINDOW,
+                            kind: window::WindowEventKind::CloseAll,
+                        });
+                        window::clear();
                     }
                     trigger = sync_rx.recv() => {
                         if trigger.is_none() { break }
@@ -282,6 +294,33 @@ fn App() -> Element {
                             blocked_count.set(counts.blocked);
                         }
                     }
+                }
+            }
+        }
+    });
+
+    // A write in another window re-mounts the screen below (see `tick`): every
+    // screen owns its loaders behind its own hooks, so a fresh instance is the
+    // one reload that needs no new prop on twelve components.
+    let mut tick = use_signal(|| 0u32);
+    let mut event_rx = Some(window::event_sender().subscribe());
+    use_future(move || {
+        let mut event_rx = event_rx.take();
+        async move {
+            let Some(receiver) = event_rx.as_mut() else {
+                return;
+            };
+            loop {
+                match receiver.recv().await {
+                    Ok(event)
+                        if event.source != window::MAIN_WINDOW
+                            && event.kind == window::WindowEventKind::Data =>
+                    {
+                        tick += 1
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -530,6 +569,12 @@ fn App() -> Element {
             let _ = tokio::time::timeout(Duration::from_secs(3), client.logout()).await;
         });
         let _ = clear_session();
+        // Secondary windows belong to the session that just ended.
+        let _ = window::event_sender().send(window::WindowEvent {
+            source: window::MAIN_WINDOW,
+            kind: window::WindowEventKind::CloseAll,
+        });
+        window::clear();
         // A shared workshop machine: the next person must not find the previous
         // password still in the form (a single Enter would sign them back in).
         let mut username = username;
@@ -570,8 +615,14 @@ fn App() -> Element {
         });
     });
 
+    // Every save a screen reports also wakes the other windows: the notice is
+    // the one place all of them already pass through.
     let notify: EventHandler<String> = EventHandler::new(move |message| {
         push_toast(toast, message, false);
+        let _ = window::event_sender().send(window::WindowEvent {
+            source: window::MAIN_WINDOW,
+            kind: window::WindowEventKind::Data,
+        });
     });
     let notify_error: EventHandler<String> = EventHandler::new(move |message| {
         error.set(None);
@@ -618,9 +669,18 @@ fn App() -> Element {
                 picked,
                 error,
                 on_enter: move |chosen: wms_contract::ProjectSummary| {
-                    project.set(Some(chosen));
+                    project.set(Some(chosen.clone()));
                     route.set(Route::Dashboard);
                     let _ = sync_tx.send(());
+                    // The services a new window needs are published only once a
+                    // project is open: a secondary window is a view of THIS
+                    // project, never a second login.
+                    window::install(window::AppServices {
+                        api: api.read().clone(),
+                        store: store.read().clone(),
+                        project: chosen,
+                        user_id: active_user_id().unwrap_or_default(),
+                    });
                 },
                 on_sign_out: move |_| sign_out.call(()),
             }
@@ -636,6 +696,28 @@ fn App() -> Element {
                 project_name: chosen.name.clone(),
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
+                on_open_window: move |_| window::open_window(route()),
+
+                // A one-item keyed list, not a keyed element: Dioxus matches
+                // keys between list items, and a changed key is what makes it
+                // build the screen again (and reload) instead of patching it.
+                for generation in [tick()] {
+                    div { key: "{route():?}-{generation}", style: "display: contents",
+                        {screen(route(), ScreenProps {
+                            project_code: chosen.code.clone(),
+                            api,
+                            store,
+                            user_id: active_user_id().unwrap_or_default(),
+                            on_error: notify_error,
+                            on_notice: notify,
+                            on_route: EventHandler::new(move |next: Route| route.set(next)),
+                            on_pending: EventHandler::new(move |count: usize| pending_count.set(count)),
+                            on_blocked: EventHandler::new(move |count: usize| blocked_count.set(count)),
+                            on_open_evidence: EventHandler::new(move |_| route.set(Route::Quality)),
+                            on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
+                        })}
+                    }
+                }
 
                 if !toast().is_empty() {
                     div { class: "toast-stack", "aria-live": "off",
@@ -655,122 +737,159 @@ fn App() -> Element {
                         }
                     }
                 }
-
-                match route() {
-                    Route::Dashboard => rsx! {
-                        dashboard::Dashboard {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_open_production: move |_| route.set(Route::Production),
-                            on_go: move |next: Route| route.set(next),
-                        }
-                    },
-                    Route::DataControl => rsx! {
-                        data_control::DataControl {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::Production => rsx! {
-                        production::Production {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_pending: move |count| pending_count.set(count),
-                            on_blocked: move |count| blocked_count.set(count),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                            on_open_evidence: move |_| route.set(Route::Quality),
-                            on_open_ndt: move |_| route.set(Route::NdtRequests),
-                        }
-                    },
-                    Route::NdtRequests => rsx! {
-                        ndt::NdtReport {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::WeldSummary => rsx! {
-                        weld_summary::WeldSummary {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::WeldMap => rsx! {
-                        production::WeldMap {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::Quality => rsx! {
-                        qc::Quality {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            user_id: active_user_id().unwrap_or_default(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::Wps => rsx! {
-                        wps::Wps {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::FitUpReport => rsx! {
-                        fit_up_report::FitUpReport {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::VisualReport => rsx! {
-                        visual_report::VisualReport {
-                            project_code: chosen.code.clone(),
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                    Route::Drawings | Route::Materials | Route::Welders => rsx! {
-                        registers::Registers {
-                            key: "{route():?}",
-                            project_code: chosen.code.clone(),
-                            open_on: match route() {
-                                Route::Drawings => registers::RegisterKind::Drawings,
-                                Route::Materials => registers::RegisterKind::Materials,
-                                _ => registers::RegisterKind::Welders,
-                            },
-                            api: api.read().clone(),
-                            store: store.read().clone(),
-                            on_error: move |message| notify_error.call(message),
-                            on_notice: move |message| notify.call(message),
-                        }
-                    },
-                }
             }
         }
         }
+    }
+}
+
+/// Everything a screen needs from the frame it is drawn in.
+///
+/// <para>The main window and a secondary one render the same screens with a
+/// different frame around them (sidebar vs slim bar), so the route-to-screen
+/// mapping lives in one function instead of two matches that could drift.</para>
+#[derive(Clone)]
+pub(crate) struct ScreenProps {
+    pub(crate) project_code: String,
+    pub(crate) api: Signal<Arc<WmsApi>>,
+    pub(crate) store: Signal<Arc<SqliteStore>>,
+    pub(crate) user_id: i64,
+    pub(crate) on_error: EventHandler<String>,
+    pub(crate) on_notice: EventHandler<String>,
+    /// Route links inside a screen (the dashboard tiles, the evidence button).
+    pub(crate) on_route: EventHandler<Route>,
+    pub(crate) on_pending: EventHandler<usize>,
+    pub(crate) on_blocked: EventHandler<usize>,
+    pub(crate) on_open_evidence: EventHandler<()>,
+    pub(crate) on_open_ndt: EventHandler<()>,
+}
+
+/// The screen behind one route.
+pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
+    let ScreenProps {
+        project_code,
+        api,
+        store,
+        user_id,
+        on_error,
+        on_notice,
+        on_route,
+        on_pending,
+        on_blocked,
+        on_open_evidence,
+        on_open_ndt,
+    } = props;
+    match route {
+        Route::Dashboard => rsx! {
+            dashboard::Dashboard {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_open_production: move |_| on_route.call(Route::Production),
+                on_go: move |next: Route| on_route.call(next),
+            }
+        },
+        Route::DataControl => rsx! {
+            data_control::DataControl {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::Production => rsx! {
+            production::Production {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_pending: move |count| on_pending.call(count),
+                on_blocked: move |count| on_blocked.call(count),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+                on_open_evidence: move |_| on_open_evidence.call(()),
+                on_open_ndt: move |_| on_open_ndt.call(()),
+            }
+        },
+        Route::NdtRequests => rsx! {
+            ndt::NdtReport {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::WeldSummary => rsx! {
+            weld_summary::WeldSummary {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::WeldMap => rsx! {
+            production::WeldMap {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::Quality => rsx! {
+            qc::Quality {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                user_id,
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::Wps => rsx! {
+            wps::Wps {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::FitUpReport => rsx! {
+            fit_up_report::FitUpReport {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::VisualReport => rsx! {
+            visual_report::VisualReport {
+                project_code: project_code.clone(),
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
+        Route::Drawings | Route::Materials | Route::Welders => rsx! {
+            registers::Registers {
+                key: "{route:?}",
+                project_code: project_code.clone(),
+                open_on: match route {
+                    Route::Drawings => registers::RegisterKind::Drawings,
+                    Route::Materials => registers::RegisterKind::Materials,
+                    _ => registers::RegisterKind::Welders,
+                },
+                api: api.read().clone(),
+                store: store.read().clone(),
+                on_error: move |message| on_error.call(message),
+                on_notice: move |message| on_notice.call(message),
+            }
+        },
     }
 }
 
@@ -1039,33 +1158,58 @@ fn main() {
         let _ = writeln!(std::io::stdout(), "WMS desktop log: {}", path.display());
     }
 
-    // Head components created through JavaScript can race the first paint in
-    // WebView2. Loading the same embedded CSS before the app mounts cannot race,
-    // and there is no stylesheet file to forget beside the executable. Tokens
-    // first, exactly as `wms_ui::all_css` orders them for the manager.
-    let css = format!("<style>{}\n{APP_CSS}</style>", wms_ui::TOKENS_CSS);
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(
-            dioxus::desktop::Config::new()
-                .with_custom_head(css)
-                // No native menu bar: the Window/Edit/Help strip is Dioxus's
-                // default, and nothing in it is this app's (the grid has its own
-                // keyboard handling for copy/paste).
-                .with_menu(None)
-                .with_windows_browser_args(
-                    std::env::var("WMS_DEVTOOLS_PORT")
-                        .ok()
-                        .map(|port| format!("--remote-debugging-port={port}"))
-                        .unwrap_or_default(),
-                )
-                .with_window(
-                    dioxus::desktop::WindowBuilder::new()
-                        .with_title("WMS")
-                        // Open maximized, not borderless: the workshop still needs
-                        // the native close/minimize/restore buttons.
-                        .with_maximized(true)
-                        .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
-                ),
-        )
+        .with_cfg(desktop_config("WMS".to_string(), true))
         .launch(App);
+}
+
+/// The stylesheet every window loads: tokens first, then this client's sheet.
+///
+/// <para>Head components created through JavaScript can race the first paint in
+/// WebView2. Loading the same embedded CSS before the app mounts cannot race,
+/// and there is no stylesheet file to forget beside the executable.</para>
+fn head_css() -> String {
+    format!("<style>{}\n{APP_CSS}</style>", wms_ui::TOKENS_CSS)
+}
+
+/// The devtools port for the CDP-based UI checks, when the operator asks for it.
+fn devtools_args() -> String {
+    std::env::var("WMS_DEVTOOLS_PORT")
+        .ok()
+        .map(|port| format!("--remote-debugging-port={port}"))
+        .unwrap_or_default()
+}
+
+/// The window configuration the main window launches with.
+fn desktop_config(title: String, maximized: bool) -> dioxus::desktop::Config {
+    dioxus::desktop::Config::new()
+        .with_custom_head(head_css())
+        // No native menu bar: the Window/Edit/Help strip is Dioxus's default,
+        // and nothing in it is this app's (the grid has its own keyboard
+        // handling for copy/paste).
+        .with_menu(None)
+        .with_windows_browser_args(devtools_args())
+        .with_window(
+            dioxus::desktop::WindowBuilder::new()
+                .with_title(title)
+                // Open maximized, not borderless: the workshop still needs the
+                // native close/minimize/restore buttons.
+                .with_maximized(maximized)
+                .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
+        )
+}
+
+/// A popped-out screen: its own window, titled with what it shows and sized so
+/// two of them fit side by side on a 1920-wide desk.
+pub(crate) fn secondary_config(route: Route) -> dioxus::desktop::Config {
+    dioxus::desktop::Config::new()
+        .with_custom_head(head_css())
+        .with_menu(None)
+        .with_windows_browser_args(devtools_args())
+        .with_window(
+            dioxus::desktop::WindowBuilder::new()
+                .with_title(format!("WMS · {}", route.label()))
+                .with_inner_size(dioxus::desktop::LogicalSize::new(960.0, 900.0))
+                .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
+        )
 }
