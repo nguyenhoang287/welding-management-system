@@ -161,10 +161,11 @@ pub fn Shell(
     project_name: String,
     on_navigate: EventHandler<Route>,
     on_sign_out: EventHandler<()>,
-    /// Pop the current screen out into a window of its own. Optional: a caller
-    /// that cannot open windows (a test, a secondary window) leaves it empty.
+    /// Pop a screen out into a window of its own, by destination. Optional: a
+    /// caller that cannot open windows (a test, a secondary window) leaves it
+    /// empty and the per-tab pop-out buttons are not drawn.
     #[props(default)]
-    on_open_window: EventHandler<()>,
+    on_open_window: Option<EventHandler<Route>>,
     children: Element,
 ) -> Element {
     let mut drawer_open = use_signal(|| false);
@@ -207,6 +208,7 @@ pub fn Shell(
                                 current: route,
                                 soon: item.is_soon(),
                                 on_navigate: move |next| on_navigate.call(next),
+                                on_open_window,
                             }
                         }
                     }
@@ -233,6 +235,7 @@ pub fn Shell(
                                         show_icon: false,
                                         soon: item.is_soon(),
                                         on_navigate: move |next| on_navigate.call(next),
+                                        on_open_window,
                                     }
                                 }
                             }
@@ -248,12 +251,6 @@ pub fn Shell(
                     }
                 }
                 div { class: "sb-signout",
-                    button {
-                        class: "btn block",
-                        onclick: move |_| on_open_window.call(()),
-                        Icon { name: "external-link".to_string() }
-                        "Open in new window"
-                    }
                     button {
                         class: "btn danger block",
                         onclick: move |_| on_sign_out.call(()),
@@ -285,6 +282,10 @@ pub fn Shell(
 }
 
 /// One sidebar row. The screen being viewed is NEUTRAL, never the accent.
+///
+/// <para>The row is a wrapper, not a button holding a button: navigating is one
+/// button, popping this destination out into its own window is a sibling icon
+/// button at the row's end, drawn only when the frame can open windows.</para>
 #[component]
 fn NavItem(
     route: Route,
@@ -292,6 +293,7 @@ fn NavItem(
     #[props(default = true)] show_icon: bool,
     #[props(default = false)] soon: bool,
     on_navigate: EventHandler<Route>,
+    #[props(default)] on_open_window: Option<EventHandler<Route>>,
 ) -> Element {
     let is_current = route == current;
     let class = if show_icon {
@@ -299,18 +301,33 @@ fn NavItem(
     } else {
         "nav-item sub-item"
     };
+    let pop_label = format!("Open {} in a new window", route.label());
 
     rsx! {
-        button {
-            class: "{class}",
-            "aria-current": if is_current { "page" } else { "false" },
-            onclick: move |_| on_navigate.call(route),
-            if show_icon {
-                Icon { name: route.icon().to_string() }
+        div { class: "nav-row",
+            button {
+                class: "{class}",
+                "aria-current": if is_current { "page" } else { "false" },
+                onclick: move |_| on_navigate.call(route),
+                if show_icon {
+                    Icon { name: route.icon().to_string() }
+                }
+                span { class: "label", "{route.label()}" }
+                if soon {
+                    span { class: "soon", "Sắp có" }
+                }
             }
-            span { class: "label", "{route.label()}" }
-            if soon {
-                span { class: "soon", "Sắp có" }
+            if let Some(open_window) = on_open_window {
+                button {
+                    class: "nav-pop",
+                    "aria-label": "{pop_label}",
+                    title: "{pop_label}",
+                    onclick: move |event: MouseEvent| {
+                        event.stop_propagation();
+                        open_window.call(route);
+                    },
+                    Icon { name: "external-link".to_string() }
+                }
             }
         }
     }

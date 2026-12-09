@@ -375,6 +375,20 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border: 0; background: none; border-radius: var(--r-sm);
     color: var(--muted-ink); font-size: 13px; text-align: left; cursor: pointer;
 }
+/* One row = the destination button plus its own pop-out button. The pop-out
+   stays quiet until the row is hovered or it takes focus, so twelve extra
+   glyphs do not turn the sidebar into a toolbar. */
+.sb-nav .nav-row { display: flex; align-items: center; gap: 2px; }
+.sb-nav .nav-row > .nav-item { flex: 1; min-width: 0; }
+.sb-nav .nav-pop {
+    flex: 0 0 auto; width: 28px; height: 28px; margin-right: 4px;
+    display: grid; place-items: center;
+    border: 0; background: none; border-radius: var(--r-sm);
+    color: var(--muted); cursor: pointer; opacity: .55;
+}
+.sb-nav .nav-pop:hover,
+.sb-nav .nav-pop:focus-visible { opacity: 1; background: var(--hover); color: var(--text); }
+.sb-nav .nav-row:hover .nav-pop { opacity: .85; }
 .sb-nav .nav-item:hover { background: var(--hover); color: var(--text); }
 /* The screen you are on is NEUTRAL, never the accent: the accent is for actions,
    and where you already are needs no announcement. */

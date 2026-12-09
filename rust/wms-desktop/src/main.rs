@@ -696,7 +696,7 @@ fn App() -> Element {
                 project_name: chosen.name.clone(),
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
-                on_open_window: move |_| window::open_window(route()),
+                on_open_window: move |next: Route| window::open_window(next),
 
                 // A one-item keyed list, not a keyed element: Dioxus matches
                 // keys between list items, and a changed key is what makes it
