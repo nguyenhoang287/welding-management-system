@@ -161,11 +161,6 @@ pub fn Shell(
     project_name: String,
     on_navigate: EventHandler<Route>,
     on_sign_out: EventHandler<()>,
-    /// Pop a screen out into a window of its own, by destination. Optional: a
-    /// caller that cannot open windows (a test, a secondary window) leaves it
-    /// empty and the per-tab pop-out buttons are not drawn.
-    #[props(default)]
-    on_open_window: Option<EventHandler<Route>>,
     children: Element,
 ) -> Element {
     let mut drawer_open = use_signal(|| false);
@@ -208,7 +203,6 @@ pub fn Shell(
                                 current: route,
                                 soon: item.is_soon(),
                                 on_navigate: move |next| on_navigate.call(next),
-                                on_open_window,
                             }
                         }
                     }
@@ -235,7 +229,6 @@ pub fn Shell(
                                         show_icon: false,
                                         soon: item.is_soon(),
                                         on_navigate: move |next| on_navigate.call(next),
-                                        on_open_window,
                                     }
                                 }
                             }
@@ -283,9 +276,9 @@ pub fn Shell(
 
 /// One sidebar row. The screen being viewed is NEUTRAL, never the accent.
 ///
-/// <para>The row is a wrapper, not a button holding a button: navigating is one
-/// button, popping this destination out into its own window is a sibling icon
-/// button at the row's end, drawn only when the frame can open windows.</para>
+/// <para>Popping a screen out into its own window is an action of that SCREEN,
+/// so it lives in its page head (one place), never as a second icon on every
+/// navigation row.</para>
 #[component]
 fn NavItem(
     route: Route,
@@ -293,7 +286,6 @@ fn NavItem(
     #[props(default = true)] show_icon: bool,
     #[props(default = false)] soon: bool,
     on_navigate: EventHandler<Route>,
-    #[props(default)] on_open_window: Option<EventHandler<Route>>,
 ) -> Element {
     let is_current = route == current;
     let class = if show_icon {
@@ -301,33 +293,18 @@ fn NavItem(
     } else {
         "nav-item sub-item"
     };
-    let pop_label = format!("Open {} in a new window", route.label());
 
     rsx! {
-        div { class: "nav-row",
-            button {
-                class: "{class}",
-                "aria-current": if is_current { "page" } else { "false" },
-                onclick: move |_| on_navigate.call(route),
-                if show_icon {
-                    Icon { name: route.icon().to_string() }
-                }
-                span { class: "label", "{route.label()}" }
-                if soon {
-                    span { class: "soon", "Sắp có" }
-                }
+        button {
+            class: "{class}",
+            "aria-current": if is_current { "page" } else { "false" },
+            onclick: move |_| on_navigate.call(route),
+            if show_icon {
+                Icon { name: route.icon().to_string() }
             }
-            if let Some(open_window) = on_open_window {
-                button {
-                    class: "nav-pop",
-                    "aria-label": "{pop_label}",
-                    title: "{pop_label}",
-                    onclick: move |event: MouseEvent| {
-                        event.stop_propagation();
-                        open_window.call(route);
-                    },
-                    Icon { name: "external-link".to_string() }
-                }
+            span { class: "label", "{route.label()}" }
+            if soon {
+                span { class: "soon", "Sắp có" }
             }
         }
     }

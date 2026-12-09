@@ -375,20 +375,6 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border: 0; background: none; border-radius: var(--r-sm);
     color: var(--muted-ink); font-size: 13px; text-align: left; cursor: pointer;
 }
-/* One row = the destination button plus its own pop-out button. The pop-out
-   stays quiet until the row is hovered or it takes focus, so twelve extra
-   glyphs do not turn the sidebar into a toolbar. */
-.sb-nav .nav-row { display: flex; align-items: center; gap: 2px; }
-.sb-nav .nav-row > .nav-item { flex: 1; min-width: 0; }
-.sb-nav .nav-pop {
-    flex: 0 0 auto; width: 28px; height: 28px; margin-right: 4px;
-    display: grid; place-items: center;
-    border: 0; background: none; border-radius: var(--r-sm);
-    color: var(--muted); cursor: pointer; opacity: .55;
-}
-.sb-nav .nav-pop:hover,
-.sb-nav .nav-pop:focus-visible { opacity: 1; background: var(--hover); color: var(--text); }
-.sb-nav .nav-row:hover .nav-pop { opacity: .85; }
 .sb-nav .nav-item:hover { background: var(--hover); color: var(--text); }
 /* The screen you are on is NEUTRAL, never the accent: the accent is for actions,
    and where you already are needs no announcement. */
@@ -1231,26 +1217,14 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 }
 
 /* ----------------------------------------------------- secondary window ---
- * A popped-out screen has no sidebar: a slim bar carries the project, the
- * route switcher and the close button, and the screen fills the rest. */
+ * A popped-out tab is just its screen: no sidebar, no route switcher, no
+ * Close button (the window's own title bar has the X). The title carries the
+ * screen and the project. */
 .pop-page { display: flex; flex-direction: column; height: 100vh; background: var(--bg); }
-.pop-bar {
-    display: flex; align-items: center; gap: 8px;
-    padding: 6px 12px; background: var(--surface); border-bottom: 1px solid var(--border);
-}
-.pop-id { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin-right: auto; }
-.pop-project {
-    font-family: var(--mono); font-size: 12px; color: var(--muted);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.pop-route { font-size: 14px; font-weight: 600; white-space: nowrap; }
-.pop-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* The same frame .page-shell gives the main window's page. */
-.pop-body > .page { flex: 1; min-height: 0; overflow-y: auto; }
-.pop-body > .page.page-grid { overflow: hidden; }
-/* A grid screen sizes itself against the window; the popup bar already took
-   its height, so inside the popup it fills what is left instead. */
-.pop-body .dc-page { height: 100%; }
+.pop-page > .page { flex: 1; min-height: 0; overflow-y: auto; }
+.pop-page > .page.page-grid { overflow: hidden; }
+.pop-page .dc-page { height: 100%; }
 
 /* ------------------------------------------------------- NDT report desk ---
  * The sheet is the page; the request workflow is a dialog and the report

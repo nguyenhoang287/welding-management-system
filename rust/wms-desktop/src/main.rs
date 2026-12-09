@@ -696,7 +696,6 @@ fn App() -> Element {
                 project_name: chosen.name.clone(),
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
-                on_open_window: move |next: Route| window::open_window(next),
 
                 // A one-item keyed list, not a keyed element: Dioxus matches
                 // keys between list items, and a changed key is what makes it
@@ -1223,7 +1222,7 @@ pub(crate) fn secondary_config(route: Route) -> dioxus::desktop::Config {
         .with_windows_browser_args(devtools_args())
         .with_window(
             dioxus::desktop::WindowBuilder::new()
-                .with_title(format!("WMS · {}", route.label()))
+                .with_title(window::window_title(route))
                 .with_inner_size(dioxus::desktop::LogicalSize::new(960.0, 900.0))
                 .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
         )

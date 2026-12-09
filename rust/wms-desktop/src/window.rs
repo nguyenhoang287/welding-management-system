@@ -95,22 +95,35 @@ pub(crate) fn clear() {
     }
 }
 
-/// The destinations the window switcher offers, in sidebar order.
-const WINDOW_ROUTES: [Route; 13] = [
-    Route::Dashboard,
-    Route::Drawings,
-    Route::Wps,
-    Route::WeldMap,
-    Route::Production,
-    Route::Materials,
-    Route::Welders,
-    Route::DataControl,
-    Route::FitUpReport,
-    Route::VisualReport,
-    Route::NdtRequests,
-    Route::WeldSummary,
-    Route::Quality,
-];
+/// What one window does with an event from the bus.
+#[derive(Debug, PartialEq, Eq)]
+enum EventAction {
+    /// The window that caused it already reloaded itself.
+    Ignore,
+    /// Some other window saved something: reload what this one shows.
+    Reload,
+    /// The session ended: this window closes itself.
+    Close,
+}
+
+fn event_action(serial: u64, event: WindowEvent) -> EventAction {
+    if event.source == serial {
+        return EventAction::Ignore;
+    }
+    match event.kind {
+        WindowEventKind::Data => EventAction::Reload,
+        WindowEventKind::CloseAll => EventAction::Close,
+    }
+}
+
+/// The title of a secondary window: the screen it shows, and the project it
+/// belongs to (the popup has no sidebar to say either).
+pub(crate) fn window_title(route: Route) -> String {
+    match current() {
+        Some(services) => format!("WMS · {} · {}", route.label(), services.project.code),
+        None => format!("WMS · {}", route.label()),
+    }
+}
 
 /// Open `route` in a window of its own.
 ///
@@ -136,17 +149,19 @@ struct SecondaryProps {
     serial: u64,
 }
 
-/// The root of a secondary window: a slim bar (project, route switcher, close)
-/// and the same screen component the main window renders.
+/// The root of a secondary window: the same screen component the main window
+/// renders, with no frame of its own.
+///
+/// <para>There is no route switcher and no Close button: the window's own title
+/// bar carries the X, and a popped-out tab IS its screen - to see another one,
+/// pop that one out from the main window. Links inside a screen (the dashboard
+/// tiles, the evidence button) still move this window, and the title follows.</para>
 #[component]
 fn SecondaryApp(props: SecondaryProps) -> Element {
     let Some(services) = current() else {
         return rsx! {
-            div { class: "pop-page",
-                div { class: "pop-bar" }
-                div { class: "page",
-                    p { "This window has no open project. Close it and open a new one from the main window." }
-                }
+            div { class: "page",
+                p { "This window has no open project. Close it and open a new one from the main window." }
             }
         };
     };
@@ -174,14 +189,14 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
             };
             loop {
                 match receiver.recv().await {
-                    Ok(event) if event.source != serial => match event.kind {
-                        WindowEventKind::Data => tick += 1,
-                        WindowEventKind::CloseAll => {
+                    Ok(event) => match event_action(serial, event) {
+                        EventAction::Ignore => {}
+                        EventAction::Reload => tick += 1,
+                        EventAction::Close => {
                             host.close();
                             break;
                         }
                     },
-                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -189,19 +204,11 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
         }
     });
 
-    let options: Vec<(String, String)> = WINDOW_ROUTES
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (index.to_string(), item.label().to_string()))
-        .collect();
-    let selected = WINDOW_ROUTES
-        .iter()
-        .position(|item| *item == route())
-        .unwrap_or(0);
     let title_route = route();
     // The same wake-up the main window sends from its notice handler: a save
     // here must refresh the window on the other monitor too.
     let events = event_sender();
+    let host_for_links = host.clone();
 
     let screen_props = ScreenProps {
         project_code: project.code.clone(),
@@ -216,43 +223,22 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
                 kind: WindowEventKind::Data,
             });
         }),
-        on_route: EventHandler::new(move |next: Route| route.set(next)),
+        // Links inside a screen still move this window; its title follows so
+        // the window is never named after a screen it stopped showing.
+        on_route: EventHandler::new(move |next: Route| {
+            route.set(next);
+            host_for_links.window.set_title(&window_title(next));
+        }),
         on_pending: EventHandler::new(|_: usize| {}),
         on_blocked: EventHandler::new(|_: usize| {}),
         on_open_evidence: EventHandler::new(move |_| route.set(Route::Quality)),
         on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
-        on_pop_out: Some(EventHandler::new(move |_| open_window(route()))),
+        // A popped-out screen does not offer to pop itself out again.
+        on_pop_out: None,
     };
 
     rsx! {
         div { class: "pop-page",
-            div { class: "pop-bar",
-                div { class: "pop-id",
-                    span { class: "pop-project", "{project.code}" }
-                }
-                crate::ui::Select {
-                    value: selected.to_string(),
-                    options,
-                    on_change: {
-                        let host = host.clone();
-                        move |next: String| {
-                            let Ok(index) = next.parse::<usize>() else { return };
-                            let Some(chosen) = WINDOW_ROUTES.get(index).copied() else { return };
-                            route.set(chosen);
-                            host.window
-                                .set_title(&format!("WMS · {} — {}", chosen.label(), project.code));
-                        }
-                    },
-                }
-                button {
-                    class: "btn sm",
-                    onclick: {
-                        let host = host.clone();
-                        move |_| host.close()
-                    },
-                    "Close window"
-                }
-            }
             if let Some((message, is_error)) = notice() {
                 div { class: if is_error { "banner blocked" } else { "banner" }, role: "status",
                     span { class: "dot", "aria-hidden": "true" }
@@ -261,18 +247,16 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
                     button { class: "btn ghost sm", onclick: move |_| notice.set(None), "Dismiss" }
                 }
             }
-            div { class: "pop-body",
-                // Same frame the main window's shell gives a screen: a grid is a
-                // full-height work surface, everything else is a padded page.
-                main {
-                    class: if title_route.is_grid_page() { "page page-grid" } else { "page" },
-                    // A one-item keyed list: a changed key rebuilds the screen
-                    // (and reloads it), which is what a data change elsewhere
-                    // asks for.
-                    for generation in [tick()] {
-                        div { key: "{title_route:?}-{generation}", style: "display: contents",
-                            {screen(title_route, screen_props.clone())}
-                        }
+            // Same frame the main window's shell gives a screen: a grid is a
+            // full-height work surface, everything else is a padded page.
+            main {
+                class: if title_route.is_grid_page() { "page page-grid" } else { "page" },
+                // A one-item keyed list: a changed key rebuilds the screen
+                // (and reloads it), which is what a data change elsewhere
+                // asks for.
+                for generation in [tick()] {
+                    div { key: "{title_route:?}-{generation}", style: "display: contents",
+                        {screen(title_route, screen_props.clone())}
                     }
                 }
             }
@@ -285,13 +269,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_window_switcher_offers_every_destination_once() {
-        let mut seen = std::collections::BTreeSet::new();
-        for route in WINDOW_ROUTES {
-            assert!(seen.insert(route as u8), "duplicate route {route:?}");
-        }
-        assert!(seen.contains(&(Route::Production as u8)));
-        assert!(seen.contains(&(Route::WeldMap as u8)));
-        assert!(seen.contains(&(Route::Quality as u8)));
+    fn a_window_ignores_its_own_events_and_acts_on_the_others() {
+        let data = |source| WindowEvent {
+            source,
+            kind: WindowEventKind::Data,
+        };
+        let closing = |source| WindowEvent {
+            source,
+            kind: WindowEventKind::CloseAll,
+        };
+        assert_eq!(event_action(3, data(3)), EventAction::Ignore);
+        assert_eq!(event_action(3, data(0)), EventAction::Reload);
+        assert_eq!(event_action(0, closing(0)), EventAction::Ignore);
+        assert_eq!(event_action(3, closing(0)), EventAction::Close);
     }
 }
