@@ -522,9 +522,6 @@ pub async fn delete_wps(pool: &PgPool, id: i64, version: i32, user: &CurrentUser
         "SELECT (SELECT count(*) FROM joint j
                  JOIN wps_revision r ON r.id = j.wps_revision_id
                  WHERE r.wps_document_id = $1)
-              + (SELECT count(*) FROM weld_event e
-                 JOIN wps_revision r ON r.id = e.wps_revision_id
-                 WHERE r.wps_document_id = $1)
               + (SELECT count(*) FROM qc_repair q
                  JOIN wps_revision r ON r.id = q.wps_revision_id
                  WHERE r.wps_document_id = $1)",
@@ -827,7 +824,6 @@ pub async fn delete_revision(
     }
     let used: i64 = crate::db::query_scalar(
         "SELECT (SELECT count(*) FROM joint WHERE wps_revision_id = $1)
-              + (SELECT count(*) FROM weld_event WHERE wps_revision_id = $1)
               + (SELECT count(*) FROM qc_repair WHERE wps_revision_id = $1)",
     )
     .bind(id)

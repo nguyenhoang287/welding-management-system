@@ -613,39 +613,21 @@ async fn verify_welders(pool: &PgPool, f: &Fixture) -> Result<(), String> {
     // A welder with welds behind them cannot be deleted — the welds are the
     // record of what was built and by whom. The rule reads the EVENT tables
     // (assignment → weld_event), not a soft-deleted view.
-    db::query("INSERT INTO item(project_id, code, kind) VALUES ($1, 'I-1', 'Joint')")
-        .bind(project_id_of(pool, "REG").await)
+    let reg_project_id = project_id_of(pool, "REG").await;
+    db::query("INSERT INTO joint(project_id, weld_map_drawing_no, joint_no) VALUES ($1, 'WM-1', 'J-1')")
+        .bind(reg_project_id)
         .execute(pool)
         .await
-        .expect("insert item");
-    let item_id: i64 = db::query_scalar("SELECT id FROM item WHERE code = 'I-1'")
-        .fetch_one(pool)
-        .await
-        .expect("read item id");
+        .expect("insert joint");
     db::query(
-        "INSERT INTO assignment(project_id, welder_id, welder_id_project, welder_no)
-         VALUES ($1, $2, 'W-1', 1)",
+        "INSERT INTO joint_stage_event(project_id, weld_map_drawing_no, joint_no, stage, status, event_date, welder_id)
+         VALUES ($1, 'WM-1', 'J-1', 'Welding', 'Passed', '2026-01-01', $2)",
     )
-    .bind(project_id_of(pool, "REG").await)
+    .bind(reg_project_id)
     .bind(welder_id)
     .execute(pool)
     .await
-    .expect("insert assignment");
-    let assignment_id: i64 = db::query_scalar("SELECT id FROM assignment WHERE welder_id = $1")
-        .bind(welder_id)
-        .fetch_one(pool)
-        .await
-        .expect("read assignment id");
-    db::query(
-        "INSERT INTO weld_event(project_id, item_id, assignment_id, welded_date, result)
-         VALUES ($1, $2, $3, '2026-01-01', 'Acceptable')",
-    )
-    .bind(project_id_of(pool, "REG").await)
-    .bind(item_id)
-    .bind(assignment_id)
-    .execute(pool)
-    .await
-    .expect("insert weld event");
+    .expect("insert welding stage event");
 
     let refused = send_json(
         &f.app,

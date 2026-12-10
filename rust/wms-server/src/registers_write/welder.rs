@@ -296,12 +296,11 @@ pub async fn delete_welder(
         .await?
         .ok_or_else(|| ApiError::not_found("No such welder."))?;
 
-    // weld_event does NOT carry a welder: a weld belongs to an assignment, and
-    // the assignment names the welder. A weld is an EVENT — appended and never
-    // deleted, so there is no soft-delete filter here.
+    // A welder with production or QC repair records cannot be deleted — those
+    // append-only event tables are the permanent traceability history.
     let welds: i64 = crate::db::query_scalar(
-        "SELECT COUNT(*) FROM weld_event we JOIN assignment a ON a.id = we.assignment_id
-         WHERE a.welder_id = $1",
+        "SELECT (SELECT COUNT(*) FROM joint_stage_event WHERE welder_id = $1)
+              + (SELECT COUNT(*) FROM qc_repair WHERE welder_id = $1)",
     )
     .bind(id)
     .fetch_one(pool)

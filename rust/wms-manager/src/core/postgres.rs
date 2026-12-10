@@ -663,10 +663,7 @@ impl PgAdminStore {
                 "welders",
                 "SELECT count(*) FROM welder WHERE deleted_at IS NULL",
             ),
-            (
-                "items",
-                "SELECT count(*) FROM item WHERE deleted_at IS NULL",
-            ),
+            ("items", "SELECT count(*) FROM joint"),
             (
                 "welds",
                 "SELECT count(*) FROM joint_stage_event WHERE stage = 'Welding' AND status = 'Passed'",
