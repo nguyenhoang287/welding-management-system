@@ -8,7 +8,6 @@ pub(crate) fn AuditPage(
     can_view: bool,
     on_reload: EventHandler<()>,
     on_search_audit: EventHandler<(String, u32)>,
-    is_sqlite: bool,
     ws_page: Option<core::WorkspaceAuditPage>,
     ws_loaded: bool,
     on_reload_ws: EventHandler<()>,
@@ -202,12 +201,6 @@ pub(crate) fn AuditPage(
                 }
             }),
             flush: true,
-            if is_sqlite {
-                ServerBanner {
-                    tone: PillTone::Warn,
-                    text: "Local SQLite mirror — changes do not affect the live application database.".to_string(),
-                }
-            }
             if !ws_loaded {
                 Skeleton { rows: 6 }
             } else if let Some(page) = ws_page.as_ref().filter(|page| !page.items.is_empty()) {

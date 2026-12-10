@@ -2,7 +2,6 @@ use super::super::*;
 
 #[component]
 pub(crate) fn MembersPage(
-    is_sqlite: bool,
     can_manage: bool,
     projects: Vec<core::ProjectLite>,
     members: Vec<core::Membership>,
@@ -129,10 +128,6 @@ pub(crate) fn MembersPage(
                 },
                 "Assign member…"
             }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
         }
 
         div { class: "tabs",

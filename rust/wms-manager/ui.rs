@@ -393,19 +393,15 @@ async fn block_ws_audit(
     .map_err(|join| format!("App audit task failed: {join}"))?
 }
 
-/// Open the admin database: the injected one when the launcher provided it,
-/// the data directory's file otherwise. `migrate` runs here because a fresh
-/// directory has no schema and every later call needs it; migration is
-/// idempotent, so an already-migrated database pays nothing but a checksum
-/// scan.
-async fn open_db(injected: Option<AdminDb>, data_dir: PathBuf) -> Result<AdminDb, String> {
+/// Open the admin database: the injected PostgreSQL handle provided by the
+/// launcher. `migrate` runs here because a fresh database has no schema and
+/// every later call needs it; migration is idempotent.
+async fn open_db(injected: Option<AdminDb>, _data_dir: PathBuf) -> Result<AdminDb, String> {
     tokio::task::spawn_blocking(move || -> Result<AdminDb, String> {
-        let mut db = match injected {
-            Some(db) => db,
-            None => {
-                AdminDb::open(&admin_db_file(Some(&data_dir))).map_err(|error| error.to_string())?
-            }
-        };
+        let mut db = injected.ok_or_else(|| {
+            "PostgreSQL connection URL is required (--postgres-url or WMS_MANAGER_DATABASE_URL)."
+                .to_string()
+        })?;
         db.migrate().map_err(|error| error.to_string())?;
         Ok(db)
     })
@@ -458,39 +454,11 @@ async fn authenticate_with(
 // Formatting helpers (pure, so they live outside the components).
 // ---------------------------------------------------------------------------
 
-/// The admin database file for a context path. Two launch contracts meet
-/// here: the current one passes the DATA DIRECTORY next to an injected
-/// `AdminDb`, the older one passed the admin.db FILE itself — told apart by
-/// the file name, not by existence (a fresh directory does not contain the
-/// file yet, but is still a directory).
-fn admin_db_file(context_path: Option<&Path>) -> PathBuf {
-    match context_path {
-        Some(path)
-            if path
-                .file_name()
-                .is_some_and(|name| name == std::ffi::OsStr::new(core::ADMIN_DB_FILE)) =>
-        {
-            path.to_path_buf()
-        }
-        Some(dir) => dir.join(core::ADMIN_DB_FILE),
-        None => default_data_dir().join(core::ADMIN_DB_FILE),
-    }
-}
-
-/// The data directory a context path stands for: its parent when the older
-/// contract handed us the admin.db file, the path itself otherwise.
+/// The data directory a context path stands for.
 fn context_data_dir(context_path: Option<&Path>) -> PathBuf {
-    match context_path {
-        Some(path)
-            if path
-                .file_name()
-                .is_some_and(|name| name == std::ffi::OsStr::new(core::ADMIN_DB_FILE)) =>
-        {
-            path.parent().unwrap_or(path).to_path_buf()
-        }
-        Some(dir) => dir.to_path_buf(),
-        None => default_data_dir(),
-    }
+    context_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_data_dir)
 }
 
 fn fmt_utc(time: chrono::DateTime<Utc>) -> String {
@@ -824,7 +792,6 @@ struct PageContext {
     users: Vec<core::AppUser>,
     users_loaded: bool,
     my_admin: Option<core::AdminUser>,
-    on_sqlite: bool,
     actions: PageActions,
 }
 
@@ -868,7 +835,6 @@ fn route_pages(ctx: &PageContext) -> Element {
     let users = ctx.users.clone();
     let users_loaded = ctx.users_loaded;
     let my_admin = ctx.my_admin.clone();
-    let on_sqlite = ctx.on_sqlite;
     let PageActions {
         on_refresh,
         on_start,
@@ -964,7 +930,6 @@ fn route_pages(ctx: &PageContext) -> Element {
                 on_search_audit,
                 can_view: granted.contains(access::AUDIT_VIEW),
                 on_reload: on_reload_audit,
-                is_sqlite: on_sqlite,
                 ws_page: ws_audit,
                 ws_loaded: ws_audit_loaded,
                 on_reload_ws: on_reload_ws_audit,
@@ -994,7 +959,6 @@ fn route_pages(ctx: &PageContext) -> Element {
         },
         Route::Members => rsx! {
             MembersPage {
-                is_sqlite: on_sqlite,
                 can_manage: granted.contains(access::MEMBERS_MANAGE),
                 projects,
                 members,
@@ -1016,7 +980,6 @@ fn route_pages(ctx: &PageContext) -> Element {
         },
         Route::Roles => rsx! {
             RolesPage {
-                is_sqlite: on_sqlite,
                 can_manage: granted.contains(access::ROLES_MANAGE),
                 roles,
                 loaded: roles_loaded,
@@ -1029,7 +992,6 @@ fn route_pages(ctx: &PageContext) -> Element {
         },
         Route::Sessions => rsx! {
             SessionsPage {
-                is_sqlite: on_sqlite,
                 has_sessions_view: granted.contains(access::SESSIONS_VIEW),
                 has_users_manage: granted.contains(access::USERS_MANAGE),
                 sessions,
@@ -1043,7 +1005,6 @@ fn route_pages(ctx: &PageContext) -> Element {
         },
         Route::Accounts => rsx! {
             AccountsPage {
-                is_sqlite: on_sqlite,
                 can_manage: granted.contains(access::USERS_MANAGE),
                 users,
                 loaded: users_loaded,
@@ -1699,15 +1660,10 @@ pub fn App() -> Element {
             return;
         };
         let injected = injected_db();
-        let path = db_path();
         let key = session_key();
         spawn(async move {
             let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
-                let db = match injected {
-                    Some(db) => db,
-                    None => AdminDb::open(&admin_db_file(Some(&path)))
-                        .map_err(|error| error.to_string())?,
-                };
+                let db = injected.ok_or_else(|| "PostgreSQL store unavailable.".to_string())?;
                 db.logout(manager.session())
                     .map_err(|error| error.to_string())
             })
@@ -2505,13 +2461,6 @@ pub fn App() -> Element {
     });
 
     // ---- render ------------------------------------------------------------------
-    // A pure enum check on the db handle — no IO, safe in the UI task. It
-    // decides whether the governance pages carry the SQLite-mirror banner.
-    let on_sqlite = service
-        .read()
-        .as_ref()
-        .is_some_and(|manager| manager.db().backend() == core::AdminBackend::Sqlite);
-
     let shell_view = service.read().clone().map(|manager| ShellView {
         granted: perms.read().clone(),
         banner: match status() {
@@ -2563,7 +2512,6 @@ pub fn App() -> Element {
         users: users(),
         users_loaded: users_loaded(),
         my_admin: my_admin(),
-        on_sqlite,
         actions: PageActions {
             on_refresh: EventHandler::new(on_refresh),
             on_start: EventHandler::new(on_start),
@@ -2940,7 +2888,7 @@ fn AuthScreen(
                     div { class: "auth-card",
                         Field {
                             label: "Manager data directory".to_string(),
-                            hint: Some("Holds admin.db in SQLite rollback mode plus manager.json and backups. With PostgreSQL selected, accounts live in the shared admin_* tables. Changing it re-checks the directory.".into()),
+                            hint: Some("Holds local manager state, logs, and backups. Accounts live in the shared PostgreSQL admin_* tables.".into()),
                             TextInput {
                                 value: "{db_path.read().display()}",
                                 mono: true,
@@ -3202,11 +3150,6 @@ enum AdminConfirm {
 // WMS APPLICATION store through AdminDb's workspace methods; the manager
 // admin accounts above them are a different world (admin_user, never mixed).
 // ---------------------------------------------------------------------------
-
-/// The exact words every SQLite-backed governance page carries. One constant,
-/// because four pages repeating it verbatim is four chances to drift.
-const SQLITE_MIRROR_TEXT: &str =
-    "Local SQLite mirror — changes do not affect the live application database.";
 
 /// How many permission keys the catalogue offers — the denominator the roles
 /// screen counts against. A const, not a method call in markup, so the number

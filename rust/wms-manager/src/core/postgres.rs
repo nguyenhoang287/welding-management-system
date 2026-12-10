@@ -1857,7 +1857,7 @@ pub(crate) fn parse_dotnet_connection_string(input: &str) -> Result<DotNetConnec
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::AdminDb;
     use super::*;
 
@@ -2035,6 +2035,61 @@ mod tests {
     // (the `wms` role has CREATEDB), runs the whole backend against it and
     // drops the database afterwards — real data is never touched.
 
+    /// Scratch database guard owned by tests outside this module (`main.rs`).
+    pub(crate) struct OwnedScratchDb {
+        server: PgAdminStore,
+        name: String,
+        pub(crate) url: String,
+        pub(crate) db: AdminDb,
+    }
+
+    impl Drop for OwnedScratchDb {
+        fn drop(&mut self) {
+            let mut connection = self.server.lock();
+            let _ = self.server.ensure_connected(&mut connection);
+            let _ = self.server.block_on(async {
+                sqlx_core::raw_sql::raw_sql(&format!(
+                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                    self.name
+                ))
+                .execute(&mut *connection)
+                .await?;
+                Ok::<_, Error>(())
+            });
+        }
+    }
+
+    pub(crate) fn open_scratch_db(prefix: &str) -> Option<OwnedScratchDb> {
+        let Ok(base_url) = std::env::var("WMS_TEST_CONNECTION") else {
+            eprintln!("skip: WMS_TEST_CONNECTION is not set");
+            return None;
+        };
+        let base_url = base_url.trim().to_string();
+        if base_url.is_empty() {
+            eprintln!("skip: WMS_TEST_CONNECTION is empty");
+            return None;
+        }
+        let base = parse_dotnet_connection_string(&base_url)
+            .expect("WMS_TEST_CONNECTION must be a connection string");
+        let server = PgAdminStore::connect(&base_url).expect("connect to PostgreSQL");
+        let scratch = format!(
+            "{prefix}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        run_raw(&server, &format!("CREATE DATABASE {scratch}"));
+        let url = dotnet_string_with_database(&base, &scratch);
+        let db = AdminDb::connect_postgres(&url).expect("connect to scratch database");
+        Some(OwnedScratchDb {
+            server,
+            name: scratch,
+            url,
+            db,
+        })
+    }
+
     #[test]
     fn postgres_matches_the_shared_admin_conformance_suite() {
         let Ok(base_url) = std::env::var("WMS_TEST_CONNECTION") else {
@@ -2105,7 +2160,6 @@ mod tests {
             "a fresh database receives the whole shared folder"
         );
         assert!(db.migrate().unwrap().is_empty(), "migrate is idempotent");
-        assert_eq!(db.backend(), super::super::AdminBackend::Postgres);
         assert_eq!(db.admin_count().unwrap(), 0);
 
         // -- setup lock ------------------------------------------------------

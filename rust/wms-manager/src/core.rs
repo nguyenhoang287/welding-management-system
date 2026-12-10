@@ -1,7 +1,6 @@
 #[cfg(test)]
 pub(crate) mod conformance;
 pub(crate) mod postgres;
-pub(crate) mod sqlite;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -26,7 +25,6 @@ pub use workspace::{
     OperatorSession, ProjectLite, UserProject, WorkspaceAudit, WorkspaceAuditPage,
 };
 
-pub const ADMIN_DB_FILE: &str = "admin.db";
 pub const MANAGER_CONFIG_FILE: &str = "manager.json";
 pub const PROCESS_STATE_KEY: &str = "wms.server.process";
 pub const MIGRATION_LOCK_KEY: &str = "admin.migration.lock";
@@ -195,87 +193,45 @@ pub struct ServiceControlResult {
     pub message: String,
 }
 
-/// Which store an `AdminDb` instance is talking to. The UI shows it next to the
-/// admin count so an operator can tell a rollback SQLite store from the panel's
-/// PostgreSQL tables at a glance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdminBackend {
-    Sqlite,
-    Postgres,
-}
-
-/// Everything a launcher needs to build the right `AdminDb`.
-///
-/// <para>The CLI/UI pass `--postgres-url` (`WMS_MANAGER_DATABASE_URL`) through;
-/// when the URL is present and not blank the manager talks to the WMS.Admin
-/// `admin_*` PostgreSQL tables, otherwise it falls back to the SQLite rollback
-/// file in `data_dir`. The choice is made once, here — every backend keeps its
-/// own sessions and never migrates between them.</para>
+/// Everything a launcher needs to build the PostgreSQL `AdminDb`.
 #[derive(Debug, Clone, Default)]
 pub struct AdminDbContext {
     pub data_dir: PathBuf,
-    /// `postgres://user:password@host:port/database` or the .NET/Npgsql
+    /// `postgres://user:password@host:port/database` or the
     /// `Host=...;Port=...;Database=...;Username=...;Password=...` form used by
-    /// the rest of this repository (`WMS_TEST_CONNECTION`, panel appsettings).
+    /// the rest of this repository (`WMS_TEST_CONNECTION`).
     pub postgres_url: Option<String>,
 }
 
-enum Backend {
-    Sqlite(std::sync::Mutex<rusqlite::Connection>),
-    Postgres(postgres::PgAdminStore),
-}
-
-/// The admin store of the manager — SQLite rollback file, or the PostgreSQL
-/// tables shared with the WMS.Admin panel.
-///
-/// <para>Both backends implement the same operations with the same rules: the
-/// PBKDF2 hash format and iteration count, the permission catalogue (code, not
-/// rows), the last-active-SuperAdmin guards, append-only audit, and the
-/// `admin_schema_migration` ledger on PostgreSQL (0001's checksum must equal
-/// what the .NET panel recorded). Old sessions are NOT migrated — a freshly
-/// constructed PostgreSQL backend starts with zero sessions by design.</para>
+/// The PostgreSQL admin store of the manager (`admin_*` + `app_*` tables).
 ///
 /// <para>Every method is synchronous and safe to call from a blocking thread
 /// (`tokio::task::spawn_blocking`, CLI). Calling them from inside an async task
 /// running on the manager's own current-thread runtime is refused by Tokio.</para>
 #[derive(Clone)]
 pub struct AdminDb {
-    backend: Arc<Backend>,
+    store: Arc<postgres::PgAdminStore>,
 }
 
 impl AdminDb {
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let connection = rusqlite::Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
-        )?;
-        Ok(Self {
-            backend: Arc::new(Backend::Sqlite(std::sync::Mutex::new(connection))),
-        })
-    }
-
-    /// Connect to the WMS.Admin PostgreSQL tables. The URL may be the sqlx form
-    /// (`postgres://…`) or the .NET connection-string form this repository uses
-    /// elsewhere. The connection is established immediately so a wrong host,
-    /// password or database fails here, not on the first UI click.
+    /// Connect to the WMS PostgreSQL tables. The URL may be the sqlx form
+    /// (`postgres://…`) or the `Host=...;Port=...` key-value form. The
+    /// connection is established immediately so a wrong host, password or
+    /// database fails here, not on the first UI click.
     pub fn connect_postgres(url: &str) -> Result<Self> {
         Ok(Self {
-            backend: Arc::new(Backend::Postgres(postgres::PgAdminStore::connect(url)?)),
+            store: Arc::new(postgres::PgAdminStore::connect(url)?),
         })
     }
 
-    /// SQLite file in `data_dir`, unless `postgres_url` selects the PostgreSQL
-    /// backend. Same shape as the CLI's `open_admin_db(data_dir, url)` helper.
-    pub fn open_for(data_dir: &Path, postgres_url: Option<&str>) -> Result<Self> {
-        match postgres_url.map(str::trim).filter(|url| !url.is_empty()) {
-            Some(url) => Self::connect_postgres(url),
-            None => Self::open(&data_dir.join(ADMIN_DB_FILE)),
-        }
+    /// Connect using an optional PostgreSQL URL (failing loudly when missing).
+    pub fn open_for(_data_dir: &Path, postgres_url: Option<&str>) -> Result<Self> {
+        let Some(url) = postgres_url.map(str::trim).filter(|url| !url.is_empty()) else {
+            return Err(Error::Message(
+                "PostgreSQL connection URL is required. Pass --postgres-url or set WMS_MANAGER_DATABASE_URL.".into(),
+            ));
+        };
+        Self::connect_postgres(url)
     }
 
     /// Same as [`AdminDb::open_for`], driven by the context the UI receives.
@@ -283,38 +239,12 @@ impl AdminDb {
         Self::open_for(&context.data_dir, context.postgres_url.as_deref())
     }
 
-    pub fn backend(&self) -> AdminBackend {
-        match &*self.backend {
-            Backend::Sqlite(_) => AdminBackend::Sqlite,
-            Backend::Postgres(_) => AdminBackend::Postgres,
-        }
-    }
-
-    /// Raw SQLite access for the SQLite backend's tests. Production code goes
-    /// through the dispatched methods; requesting it on the PostgreSQL backend
-    /// is a programming error, not a runtime condition.
-    #[cfg(test)]
-    pub(crate) fn connection(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::lock(connection),
-            Backend::Postgres(_) => {
-                panic!("SQLite connection requested while the PostgreSQL backend is active")
-            }
-        }
-    }
-
     pub fn migrate(&mut self) -> Result<Vec<String>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::migrate(connection),
-            Backend::Postgres(store) => store.migrate(),
-        }
+        self.store.migrate()
     }
 
     pub fn admin_count(&self) -> Result<i64> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::admin_count(connection),
-            Backend::Postgres(store) => store.admin_count(),
-        }
+        self.store.admin_count()
     }
 
     pub fn create_first_superadmin(
@@ -323,42 +253,24 @@ impl AdminDb {
         password: &str,
         display_name: &str,
     ) -> Result<i64> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::create_first_superadmin(connection, username, password, display_name)
-            }
-            Backend::Postgres(store) => {
-                store.create_first_superadmin(username, password, display_name)
-            }
-        }
+        self.store
+            .create_first_superadmin(username, password, display_name)
     }
 
     pub fn authenticate(&mut self, request: &SignInRequest) -> Result<AuthenticatedSession> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::authenticate(connection, request),
-            Backend::Postgres(store) => store.authenticate(request),
-        }
+        self.store.authenticate(request)
     }
 
     pub fn resume_session(&self, session_id: i64, token: &str) -> Result<Session> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::resume_session(connection, session_id, token),
-            Backend::Postgres(store) => store.resume_session(session_id, token),
-        }
+        self.store.resume_session(session_id, token)
     }
 
     pub fn logout(&self, session: &Session) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::logout(connection, session),
-            Backend::Postgres(store) => store.logout(session),
-        }
+        self.store.logout(session)
     }
 
     pub fn permissions(&self, session: &Session) -> Result<std::collections::BTreeSet<String>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::permissions(connection, session),
-            Backend::Postgres(store) => store.permissions(session),
-        }
+        self.store.permissions(session)
     }
 
     pub fn ensure_permission(&self, session: &Session, permission: &str) -> Result<()> {
@@ -370,10 +282,7 @@ impl AdminDb {
     }
 
     pub fn list_admins(&self, actor: &Session) -> Result<Vec<AdminUser>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::list_admins(connection, actor),
-            Backend::Postgres(store) => store.list_admins(actor),
-        }
+        self.store.list_admins(actor)
     }
 
     pub fn create_admin(
@@ -388,19 +297,8 @@ impl AdminDb {
         {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::create_admin(
-                connection,
-                actor,
-                username,
-                password,
-                display_name,
-                is_superadmin,
-            ),
-            Backend::Postgres(store) => {
-                store.create_admin(actor, username, password, display_name, is_superadmin)
-            }
-        }
+        self.store
+            .create_admin(actor, username, password, display_name, is_superadmin)
     }
 
     pub fn update_admin(
@@ -416,23 +314,12 @@ impl AdminDb {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
         let display_name = workspace::sanitized_display_name(display_name)?;
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::update_admin(
-                connection,
-                actor,
-                target_id,
-                &display_name,
-                is_active,
-                is_superadmin,
-            ),
-            Backend::Postgres(store) => {
-                store.update_admin(actor, target_id, &display_name, is_active, is_superadmin)
-            }
-        }
+        self.store
+            .update_admin(actor, target_id, &display_name, is_active, is_superadmin)
     }
 
-    /// Port of AdminUsersService.ResetPasswordAsync: the same PasswordRules,
-    /// a production-cost hash, all sessions revoked, one audit fact.
+    /// Reset an admin password with production-cost PBKDF2, revoke all sessions,
+    /// and record one audit fact.
     pub fn reset_admin_password(
         &mut self,
         actor: &Session,
@@ -445,42 +332,25 @@ impl AdminDb {
         }
         wms_core::security::validate_password(new_password).map_err(Error::Message)?;
         let hash = hash_password(new_password)?;
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::reset_admin_password(connection, actor, target_id, &hash)
-            }
-            Backend::Postgres(store) => store.reset_admin_password(actor, target_id, &hash),
-        }
+        self.store.reset_admin_password(actor, target_id, &hash)
     }
 
-    /// Port of AdminUsersService.UnlockAsync: clear the lockout counter and
-    /// clock, audit the fact, and leave sessions alone (unlike a reset).
+    /// Clear the lockout counter and clock, audit the fact, and leave sessions
+    /// alone (unlike a reset).
     pub fn unlock_admin(&self, actor: &Session, target_id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::unlock_admin(connection, actor, target_id),
-            Backend::Postgres(store) => store.unlock_admin(actor, target_id),
-        }
+        self.store.unlock_admin(actor, target_id)
     }
 
     pub fn stats(&self, actor: &Session, days: u32, limit: u32) -> Result<DashboardStats> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::stats(connection, actor, days, limit),
-            Backend::Postgres(store) => store.stats(actor, days, limit),
-        }
+        self.store.stats(actor, days, limit)
     }
 
     pub fn admin_roles(&self, actor: &Session) -> Result<Vec<AdminRoleRecord>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::admin_roles(connection, actor),
-            Backend::Postgres(store) => store.admin_roles(actor),
-        }
+        self.store.admin_roles(actor)
     }
 
     pub fn admin_grants(&self, actor: &Session, target_id: i64) -> Result<AdminGrants> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::admin_grants(connection, actor, target_id),
-            Backend::Postgres(store) => store.admin_grants(actor, target_id),
-        }
+        self.store.admin_grants(actor, target_id)
     }
 
     /// Replace an admin's role/direct grants. Access changes revoke that
@@ -492,14 +362,8 @@ impl AdminDb {
         role_ids: &[i64],
         direct_permissions: &[String],
     ) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::set_admin_grants(connection, actor, target_id, role_ids, direct_permissions)
-            }
-            Backend::Postgres(store) => {
-                store.set_admin_grants(actor, target_id, role_ids, direct_permissions)
-            }
-        }
+        self.store
+            .set_admin_grants(actor, target_id, role_ids, direct_permissions)
     }
 
     pub fn admin_audit_page(
@@ -510,24 +374,15 @@ impl AdminDb {
         page: u32,
         page_size: u32,
     ) -> Result<AdminAuditPage> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::admin_audit_page(connection, actor, actor_id, query, page, page_size)
-            }
-            Backend::Postgres(store) => {
-                store.admin_audit_page(actor, actor_id, query, page, page_size)
-            }
-        }
+        self.store
+            .admin_audit_page(actor, actor_id, query, page, page_size)
     }
 
     pub fn audit(&self, actor: &Session, limit: u32) -> Result<Vec<AuditEntry>> {
         if actor.user_id <= 0 || actor.expires_at <= Utc::now() {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::audit(connection, actor, limit),
-            Backend::Postgres(store) => store.audit(actor, limit),
-        }
+        self.store.audit(actor, limit)
     }
 
     pub fn write_audit(
@@ -540,40 +395,23 @@ impl AdminDb {
         if actor.user_id <= 0 || actor.expires_at <= Utc::now() {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::write_audit(connection, actor, action, target, detail)
-            }
-            Backend::Postgres(store) => store.write_audit(actor, action, target, detail),
-        }
+        self.store.write_audit(actor, action, target, detail)
     }
 
     pub fn record_process(&self, state: &ProcessState) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::record_process(connection, state),
-            Backend::Postgres(store) => store.record_process(state),
-        }
+        self.store.record_process(state)
     }
 
     pub fn process_state(&self) -> Result<Option<ProcessState>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::process_state(connection),
-            Backend::Postgres(store) => store.process_state(),
-        }
+        self.store.process_state()
     }
 
     pub fn clear_process_state(&self) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::clear_process_state(connection),
-            Backend::Postgres(store) => store.clear_process_state(),
-        }
+        self.store.clear_process_state()
     }
 
     pub fn load_config(&self) -> Result<ManagerConfig> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::load_config(connection),
-            Backend::Postgres(store) => store.load_config(),
-        }
+        self.store.load_config()
     }
 
     pub fn save_config(&mut self, actor: &Session, config: &ManagerConfig) -> Result<()> {
@@ -581,70 +419,39 @@ impl AdminDb {
         {
             return Err(Error::Message("A valid admin session is required.".into()));
         }
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::save_config(connection, actor, config),
-            Backend::Postgres(store) => store.save_config(actor, config),
-        }
+        self.store.save_config(actor, config)
     }
 
     pub fn record_backup(&self, actor: &Session, record: &BackupRecord) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::record_backup(connection, actor, record),
-            Backend::Postgres(store) => store.record_backup(actor, record),
-        }
+        self.store.record_backup(actor, record)
     }
 
     pub fn backups(&self, actor: &Session) -> Result<Vec<BackupRecord>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::backups(connection, actor),
-            Backend::Postgres(store) => store.backups(actor),
-        }
+        self.store.backups(actor)
     }
 
     pub fn find_user(&self, id: i64) -> Result<Option<AdminUser>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::find_user(connection, id),
-            Backend::Postgres(store) => store.find_user(id),
-        }
+        self.store.find_user(id)
     }
 
     pub fn list_projects(&self, actor: &Session) -> Result<Vec<ProjectLite>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::list_projects(connection, actor),
-            Backend::Postgres(store) => store.list_projects(actor),
-        }
+        self.store.list_projects(actor)
     }
 
     pub fn members_of(&self, actor: &Session, project_id: i64) -> Result<Vec<Membership>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::members_of(connection, actor, project_id)
-            }
-            Backend::Postgres(store) => store.members_of(actor, project_id),
-        }
+        self.store.members_of(actor, project_id)
     }
 
     pub fn projects_of_user(&self, actor: &Session, user_id: i64) -> Result<Vec<UserProject>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::projects_of_user(connection, actor, user_id)
-            }
-            Backend::Postgres(store) => store.projects_of_user(actor, user_id),
-        }
+        self.store.projects_of_user(actor, user_id)
     }
 
     pub fn assignable_users(&self, actor: &Session) -> Result<Vec<AppUserLite>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::assignable_users(connection, actor),
-            Backend::Postgres(store) => store.assignable_users(actor),
-        }
+        self.store.assignable_users(actor)
     }
 
     pub fn assignable_roles(&self, actor: &Session) -> Result<Vec<AppRoleLite>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::assignable_roles(connection, actor),
-            Backend::Postgres(store) => store.assignable_roles(actor),
-        }
+        self.store.assignable_roles(actor)
     }
 
     pub fn upsert_membership(
@@ -654,23 +461,12 @@ impl AdminDb {
         project_id: i64,
         role_id: i64,
     ) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::upsert_membership(
-                connection, actor, user_id, project_id, role_id,
-            ),
-            Backend::Postgres(store) => {
-                store.upsert_membership(actor, user_id, project_id, role_id)
-            }
-        }
+        self.store
+            .upsert_membership(actor, user_id, project_id, role_id)
     }
 
     pub fn remove_membership(&self, actor: &Session, user_id: i64, project_id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::remove_membership(connection, actor, user_id, project_id)
-            }
-            Backend::Postgres(store) => store.remove_membership(actor, user_id, project_id),
-        }
+        self.store.remove_membership(actor, user_id, project_id)
     }
 
     pub fn list_app_roles(
@@ -678,12 +474,7 @@ impl AdminDb {
         actor: &Session,
         include_inactive: bool,
     ) -> Result<Vec<AppRoleRecord>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::list_app_roles(connection, actor, include_inactive)
-            }
-            Backend::Postgres(store) => store.list_app_roles(actor, include_inactive),
-        }
+        self.store.list_app_roles(actor, include_inactive)
     }
 
     pub fn create_app_role(
@@ -693,18 +484,8 @@ impl AdminDb {
         description: &str,
         permissions: &[String],
     ) -> Result<i64> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::create_app_role(
-                connection,
-                actor,
-                name,
-                description,
-                permissions,
-            ),
-            Backend::Postgres(store) => {
-                store.create_app_role(actor, name, description, permissions)
-            }
-        }
+        self.store
+            .create_app_role(actor, name, description, permissions)
     }
 
     pub fn update_app_role(
@@ -716,36 +497,16 @@ impl AdminDb {
         is_active: bool,
         permissions: &[String],
     ) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::update_app_role(
-                connection,
-                actor,
-                id,
-                name,
-                description,
-                is_active,
-                permissions,
-            ),
-            Backend::Postgres(store) => {
-                store.update_app_role(actor, id, name, description, is_active, permissions)
-            }
-        }
+        self.store
+            .update_app_role(actor, id, name, description, is_active, permissions)
     }
 
     pub fn delete_app_role(&self, actor: &Session, id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::delete_app_role(connection, actor, id)
-            }
-            Backend::Postgres(store) => store.delete_app_role(actor, id),
-        }
+        self.store.delete_app_role(actor, id)
     }
 
     pub fn list_app_users(&self, actor: &Session) -> Result<Vec<AppUser>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::list_app_users(connection, actor),
-            Backend::Postgres(store) => store.list_app_users(actor),
-        }
+        self.store.list_app_users(actor)
     }
 
     pub fn create_app_user(
@@ -756,19 +517,8 @@ impl AdminDb {
         role: wms_core::security::AppRole,
         password: &str,
     ) -> Result<i64> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::create_app_user(
-                connection,
-                actor,
-                username,
-                display_name,
-                role,
-                password,
-            ),
-            Backend::Postgres(store) => {
-                store.create_app_user(actor, username, display_name, role, password)
-            }
-        }
+        self.store
+            .create_app_user(actor, username, display_name, role, password)
     }
 
     pub fn update_app_user(
@@ -779,37 +529,16 @@ impl AdminDb {
         role: wms_core::security::AppRole,
         is_active: bool,
     ) -> Result<AppUserUpdateOutcome> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::update_app_user(
-                connection,
-                actor,
-                id,
-                display_name,
-                role,
-                is_active,
-            ),
-            Backend::Postgres(store) => {
-                store.update_app_user(actor, id, display_name, role, is_active)
-            }
-        }
+        self.store
+            .update_app_user(actor, id, display_name, role, is_active)
     }
 
     pub fn set_app_user_password(&self, actor: &Session, id: i64, password: &str) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::set_app_user_password(connection, actor, id, password)
-            }
-            Backend::Postgres(store) => store.set_app_user_password(actor, id, password),
-        }
+        self.store.set_app_user_password(actor, id, password)
     }
 
     pub fn unlock_app_user(&self, actor: &Session, id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::unlock_app_user(connection, actor, id)
-            }
-            Backend::Postgres(store) => store.unlock_app_user(actor, id),
-        }
+        self.store.unlock_app_user(actor, id)
     }
 
     pub fn live_app_sessions(
@@ -817,30 +546,15 @@ impl AdminDb {
         actor: &Session,
         user_id: Option<i64>,
     ) -> Result<Vec<OperatorSession>> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::live_app_sessions(connection, actor, user_id)
-            }
-            Backend::Postgres(store) => store.live_app_sessions(actor, user_id),
-        }
+        self.store.live_app_sessions(actor, user_id)
     }
 
     pub fn revoke_app_session(&self, actor: &Session, session_id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::revoke_app_session(connection, actor, session_id)
-            }
-            Backend::Postgres(store) => store.revoke_app_session(actor, session_id),
-        }
+        self.store.revoke_app_session(actor, session_id)
     }
 
     pub fn revoke_all_app_sessions(&self, actor: &Session, user_id: i64) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::revoke_all_app_sessions(connection, actor, user_id)
-            }
-            Backend::Postgres(store) => store.revoke_all_app_sessions(actor, user_id),
-        }
+        self.store.revoke_all_app_sessions(actor, user_id)
     }
 
     pub fn workspace_audit(
@@ -851,23 +565,12 @@ impl AdminDb {
         page: u32,
         page_size: u32,
     ) -> Result<WorkspaceAuditPage> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => sqlite::workspace::workspace_audit(
-                connection, actor, entity, query, page, page_size,
-            ),
-            Backend::Postgres(store) => {
-                store.workspace_audit(actor, entity, query, page, page_size)
-            }
-        }
+        self.store
+            .workspace_audit(actor, entity, query, page, page_size)
     }
 
     pub fn change_own_password(&self, actor: &Session, current: &str, next: &str) -> Result<()> {
-        match &*self.backend {
-            Backend::Sqlite(connection) => {
-                sqlite::workspace::change_own_password(connection, actor, current, next)
-            }
-            Backend::Postgres(store) => store.change_own_password(actor, current, next),
-        }
+        self.store.change_own_password(actor, current, next)
     }
 }
 
@@ -968,10 +671,6 @@ pub(crate) fn new_token() -> Result<String> {
     let mut bytes = [0u8; 48];
     rand::rng().fill(&mut bytes);
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
-}
-
-pub(crate) fn parse_time(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc))
 }
 
 pub(crate) fn checksum_hex(sql: &str) -> String {

@@ -2,7 +2,6 @@ use super::super::*;
 
 #[component]
 pub(crate) fn AccountsPage(
-    is_sqlite: bool,
     can_manage: bool,
     users: Vec<core::AppUser>,
     loaded: bool,
@@ -283,10 +282,6 @@ pub(crate) fn AccountsPage(
                 },
                 "Create account"
             }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
         }
 
         Card {

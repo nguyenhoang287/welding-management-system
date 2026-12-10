@@ -2,7 +2,6 @@ use super::super::*;
 
 #[component]
 pub(crate) fn RolesPage(
-    is_sqlite: bool,
     can_manage: bool,
     roles: Vec<core::AppRoleRecord>,
     loaded: bool,
@@ -182,10 +181,6 @@ pub(crate) fn RolesPage(
                 },
                 "Create role…"
             }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
         }
 
         Card {

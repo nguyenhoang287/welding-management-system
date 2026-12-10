@@ -2,7 +2,6 @@ use super::super::*;
 
 #[component]
 pub(crate) fn SessionsPage(
-    is_sqlite: bool,
     has_sessions_view: bool,
     has_users_manage: bool,
     sessions: Vec<core::OperatorSession>,
@@ -100,10 +99,6 @@ pub(crate) fn SessionsPage(
                 onclick: move |_| on_reload.call(()),
                 "Refresh"
             }
-        }
-
-        if is_sqlite {
-            ServerBanner { tone: PillTone::Warn, text: SQLITE_MIRROR_TEXT.to_string() }
         }
 
         if let Some(name) = filter_name {

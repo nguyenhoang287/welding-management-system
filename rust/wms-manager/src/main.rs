@@ -25,12 +25,11 @@ use wms_core::manager::{self as manager_rules};
     about = "Independent WMS server manager"
 )]
 struct Cli {
-    /// Data directory containing manager state and, for the rollback mode, admin.db.
+    /// Data directory containing manager state and local logs.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
-    /// Use the PostgreSQL admin_* tables shared with WMS.Admin. When omitted,
-    /// WMS_MANAGER_DATABASE_URL is consulted; without either one SQLite is retained
-    /// as the explicit rollback backend.
+    /// PostgreSQL URL (`postgres://...` or `Host=...;Port=...`) for the shared
+    /// `admin_*` and `app_*` tables. Reads `WMS_MANAGER_DATABASE_URL` when omitted.
     #[arg(long, global = true, env = "WMS_MANAGER_DATABASE_URL")]
     postgres_url: Option<String>,
     #[arg(long, global = true)]
@@ -589,10 +588,7 @@ impl Output {
 }
 
 fn open_admin_db(data_dir: &Path, database_url: Option<&str>) -> core::Result<AdminDb> {
-    match database_url {
-        Some(url) => AdminDb::connect_postgres(url),
-        None => AdminDb::open(&data_dir.join(core::ADMIN_DB_FILE)),
-    }
+    AdminDb::open_for(data_dir, database_url)
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -604,11 +600,11 @@ pub(crate) struct StoredSession {
 
 const SESSION_CREDENTIAL_PREFIX: &str = "WMS.Manager.Session.";
 
-/// The Credential Manager target is scoped to the selected backend and data
-/// directory. Two manager installations on one Windows profile must not resume
-/// each other's session, and a backend switch must never inherit SQLite's token.
+/// The Credential Manager target is scoped to the selected PostgreSQL URL and
+/// data directory so two manager installations on one Windows profile never
+/// resume each other's session.
 fn session_credential_target(data_dir: &Path, database_url: Option<&str>) -> String {
-    let backend = database_url.unwrap_or("sqlite");
+    let backend = database_url.unwrap_or("postgres");
     let identity = format!("{}\0{backend}", data_dir.to_string_lossy());
     let digest = sha2::Sha256::digest(identity.as_bytes());
     format!("{SESSION_CREDENTIAL_PREFIX}{}", hex::encode(digest))
@@ -731,27 +727,41 @@ mod tests {
 
     #[test]
     fn remembered_session_round_trips_and_sign_out_forgets_the_token() {
+        let Some(mut scratch) = core::postgres::tests::open_scratch_db("wms_mgr_rem") else {
+            return;
+        };
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path().to_path_buf();
-        let mut db = AdminDb::open(&data_dir.join(core::ADMIN_DB_FILE)).unwrap();
-        db.migrate().unwrap();
-        db.create_first_superadmin("remember-test", "Matkhau1@", "Remember Test")
+        scratch.db.migrate().unwrap();
+        scratch
+            .db
+            .create_first_superadmin("remember-test", "Matkhau1@", "Remember Test")
             .unwrap();
-        let authenticated = db
+        let authenticated = scratch
+            .db
             .authenticate(&SignInRequest {
                 username: "remember-test".into(),
                 password: "Matkhau1@".into(),
                 remember: true,
             })
             .unwrap();
-        let key = session_storage_key(&data_dir, None);
+        let key = session_storage_key(&data_dir, Some(&scratch.url));
         remember_ui_session(&data_dir, &authenticated, &key).unwrap();
 
         // Reopen both the store and the credential, as a new Manager process does.
-        drop(db);
-        let reopened = open_admin_db(&data_dir, None).unwrap();
+        let reopened = open_admin_db(&data_dir, Some(&scratch.url)).unwrap();
         let resumed = resume_ui_session(reopened.clone(), &data_dir, &key).unwrap();
-        assert_eq!(resumed.session, authenticated.session);
+        assert_eq!(resumed.session.id, authenticated.session.id);
+        assert_eq!(resumed.session.user_id, authenticated.session.user_id);
+        assert_eq!(resumed.session.username, authenticated.session.username);
+        assert_eq!(
+            resumed.session.is_superadmin,
+            authenticated.session.is_superadmin
+        );
+        assert_eq!(
+            resumed.session.expires_at.timestamp_micros(),
+            authenticated.session.expires_at.timestamp_micros()
+        );
         assert_eq!(resumed.token, authenticated.token);
 
         reopened.logout(&resumed.session).unwrap();
@@ -768,25 +778,30 @@ mod tests {
 
     #[test]
     fn a_revoked_remembered_session_is_removed_without_guessing_at_database_errors() {
+        let Some(mut scratch) = core::postgres::tests::open_scratch_db("wms_mgr_rev") else {
+            return;
+        };
         let directory = tempfile::tempdir().unwrap();
         let data_dir = directory.path().to_path_buf();
-        let mut db = AdminDb::open(&data_dir.join(core::ADMIN_DB_FILE)).unwrap();
-        db.migrate().unwrap();
-        db.create_first_superadmin("revoke-test", "Matkhau1@", "Revoke Test")
+        scratch.db.migrate().unwrap();
+        scratch
+            .db
+            .create_first_superadmin("revoke-test", "Matkhau1@", "Revoke Test")
             .unwrap();
-        let authenticated = db
+        let authenticated = scratch
+            .db
             .authenticate(&SignInRequest {
                 username: "revoke-test".into(),
                 password: "Matkhau1@".into(),
                 remember: true,
             })
             .unwrap();
-        let key = session_storage_key(&data_dir, None);
+        let key = session_storage_key(&data_dir, Some(&scratch.url));
         remember_ui_session(&data_dir, &authenticated, &key).unwrap();
-        db.logout(&authenticated.session).unwrap();
+        scratch.db.logout(&authenticated.session).unwrap();
 
         assert!(matches!(
-            resume_ui_session(db.clone(), &data_dir, &key),
+            resume_ui_session(scratch.db.clone(), &data_dir, &key),
             Err(core::Error::Message(_))
         ));
         assert!(matches!(
@@ -805,7 +820,10 @@ mod tests {
         assert!(!target.contains("db.example"));
         assert_ne!(
             target,
-            session_credential_target(Path::new(r"D:\WMS\manager"), None)
+            session_credential_target(
+                Path::new(r"D:\WMS\manager"),
+                Some("postgres://other.example/wms")
+            )
         );
         assert_ne!(
             target,
@@ -823,7 +841,10 @@ mod tests {
         platform::delete_credential(&target).expect("deleting a missing credential is a no-op");
         assert!(platform::read_credential(&target).is_err());
 
-        let sqlite_target = session_storage_key(Path::new(r"D:\WMS\manager"), None);
-        assert_ne!(sqlite_target, target, "backend scope must change the key");
+        let other_target = session_storage_key(
+            Path::new(r"D:\WMS\manager"),
+            Some("postgres://staging.example/wms"),
+        );
+        assert_ne!(other_target, target, "database URL must change the key");
     }
 }

@@ -7,10 +7,6 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Database(#[from] rusqlite::Error),
-    // The PostgreSQL backend (sqlx). Kept transparent like the rusqlite one so
-    // callers that only format the error (UI, CLI) see the driver message.
-    #[error(transparent)]
     DatabaseSqlx(#[from] sqlx_core::error::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
