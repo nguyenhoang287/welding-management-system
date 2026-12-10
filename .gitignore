@@ -1,27 +1,9 @@
-## Build output
-bin/
-obj/
-[Bb]in/
-[Oo]bj/
-[Dd]ebug/
-[Rr]elease/
-*.user
-*.suo
-.vs/
+## IDE & editor state
 .vscode/
-
-## Test output
-[Tt]est[Rr]esult*/
-*.trx
-coverage*.xml
-coverage*.json
 
 ## Local data — never commit real project data
 #
-# The leading slash matters: a bare "data/" matches a directory of that name at
-# ANY level, and on Windows "Data/" is the same folder as "data/" — so it was
-# quietly swallowing src/WMS.Server/Data/, which holds the SQL layer. Anchor it
-# to the repository root, where a local data folder actually lives.
+# Anchor to the repository root so a nested folder named "data" is never masked.
 /data/
 *.db
 *.db-wal
@@ -29,13 +11,6 @@ coverage*.json
 backups/
 attachments/
 photos/
-
-# The server's development settings hold no secrets — they list the origins the
-# development setup is allowed to call from — so they are shared. The connection
-# string, which IS a secret, lives in appsettings.Production.json on the server
-# and never in the repository.
-/src/WMS.Server/appsettings.Production.json
-appsettings.*.Local.json
 .env
 .env.*
 
@@ -44,12 +19,14 @@ Thumbs.db
 .DS_Store
 desktop.ini
 
-## Publish output (build-desktop.ps1, verify gates)
+## Publish output (build-rust-release.ps1, verify gates)
 dist/
 
 ## Agent metadata and local machine data — never part of the product
 /.zcode/
 /.agents/
+/.workbuddy-ai/
+/.gemini/
 /pgdata*/
 /sample-*.xlsx
 
@@ -61,5 +38,4 @@ __pycache__/
 *.pyc
 
 ## Scratch output from agent/build probes (cargo logs, published test copies).
-## Left unanchored it survived as 275 MB of untracked files under a clean tree.
 /artifacts/
