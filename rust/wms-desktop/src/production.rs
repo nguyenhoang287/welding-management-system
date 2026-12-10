@@ -2240,6 +2240,8 @@ pub fn WeldMap(
             }
             button {
                 class: "btn primary",
+                "aria-label": "Import .xlsx",
+                title: "Import a weld map workbook (.xlsx)",
                 disabled: importing(),
                 onclick: {
                     let code = code.clone();
@@ -2254,7 +2256,6 @@ pub fn WeldMap(
                     )
                 },
                 crate::ui::Icon { name: "download".to_string() }
-                if importing() { "Importing…" } else { "Import .xlsx" }
             }
         }
 
@@ -2401,6 +2402,8 @@ pub fn WeldMap(
                         button {
                             class: "btn primary",
                             style: "margin-top: 8px",
+                            "aria-label": "Import .xlsx",
+                            title: "Import a weld map workbook (.xlsx)",
                             disabled: importing(),
                             onclick: {
                                 let code = code.clone();
@@ -2415,7 +2418,6 @@ pub fn WeldMap(
                                 )
                             },
                             crate::ui::Icon { name: "download".to_string() }
-                            if importing() { "Importing…" } else { "Import .xlsx" }
                         }
                     },
                 }

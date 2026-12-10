@@ -48,9 +48,10 @@ Bốn dạng, không hơn: `.btn.primary` (việc chính), `.btn` (viền), `.bt
 - **Icon** luôn qua `crate::ui::Icon { name }`, tên phải có trong catalogue dùng chung
   (`rust/wms-ui/src/icon.rs`) — tên lạ render rỗng, `style_contract` là cổng bắt. Không vẽ SVG
   inline trong màn.
-- **Nút icon-only** (không chữ) bắt buộc `aria-label` + `title`, và chỉ dành cho công cụ xem
-  (Refresh, Columns, mở cửa sổ phụ). Việc có hệ quả (Import/Export, ghi, xoá) giữ chữ, icon
-  đứng trước. Cùng một hàng: công cụ xem thì icon, việc có hệ quả thì icon + chữ.
+- **Nút icon-only** (không chữ) bắt buộc `aria-label` + `title`, và chỉ dùng cho control trong
+  hàng actions của đầu trang (Refresh, Columns, mở cửa sổ phụ, Import/Export). Mọi nút trong
+  `.head-actions` cùng MỘT chiều cao (32px), kể cả trang compact — đừng để tab này to hơn tab kia.
+  Việc có hệ quả mà không nằm trong hàng actions (form, dialog, hàng nhập liệu) giữ chữ.
 
 ## 3. Bảng
 

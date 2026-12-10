@@ -179,8 +179,8 @@ README và AGENTS.md khi thay đổi.
   receiver cũ mất. `new_window` phải await trong task đã spawn (WebView2 không cho tái nhập).
   Màn nhận sự kiện remount bằng danh sách MỘT phần tử có `key` (key trên node lẻ không có tác dụng).
 - **Icon desktop**: chỉ lấy từ catalogue `wms-ui` (`Icon { name }`, tên lạ render rỗng);
-  nút icon-only cần `aria-label` + `title` và chỉ dùng cho công cụ xem (Refresh, Columns,
-  mở cửa sổ phụ) — việc có hệ quả (Import/Export, ghi, xoá) giữ chữ, icon đứng trước.
+  nút icon-only cần `aria-label` + `title`, dùng cho control ở hàng actions đầu trang
+  (Refresh, Columns, pop-out, Import/Export) và mọi nút trong `.head-actions` cùng chiều cao 32px.
 
 ## Manager / migration (vẫn là production)
 

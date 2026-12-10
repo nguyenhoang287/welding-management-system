@@ -479,7 +479,11 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .page-head.compact h1 { font-size: 15px; }
 .page-head.compact .page-sub { font-size: 12px; margin-top: 0; }
 .page-head.compact .head-actions { gap: 6px; }
-.page-head.compact .btn { height: 28px; padding: 0 8px; font-size: 12px; }
+/* Head actions are one size on every screen. The compact head used to shrink
+   its buttons to 28px while every other head kept 36px, so the same toolbar
+   looked two different sizes depending on the tab. 32px is the existing
+   `.btn.sm` step ("row and dense row"), which is what a head row is. */
+.head-actions .btn { height: 32px; padding: 0 10px; font-size: 12px; }
 .page-sub { font-size: 13px; color: var(--muted); margin-top: 2px; text-wrap: pretty; }
 .head-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
 

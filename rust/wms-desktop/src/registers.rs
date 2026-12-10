@@ -781,6 +781,7 @@ pub fn Registers(
                 on_pop_out,
                 button {
                     class: "btn",
+                    "aria-label": "Import .xlsx",
                     disabled: transferring() || current == RegisterKind::Welders,
                     title: if current == RegisterKind::Welders {
                         "The welder roster has no workbook import; add welders one at a time."
@@ -842,10 +843,11 @@ pub fn Registers(
                         }
                     },
                     crate::ui::Icon { name: "download".to_string() }
-                    if transferring() { "Importing…" } else { "Import .xlsx" }
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Export .xlsx",
+                    title: "Export the current register to .xlsx",
                     disabled: transferring(),
                     onclick: {
                         let code = project_code.clone();
@@ -866,7 +868,6 @@ pub fn Registers(
                         }
                     },
                     crate::ui::Icon { name: "upload".to_string() }
-                    if transferring() { "Exporting…" } else { "Export .xlsx" }
                 }
                 button {
                     class: "btn",

@@ -702,6 +702,8 @@ pub fn Wps(
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Import .xlsx",
+                    title: "Import the WPS workbook",
                     disabled: importing(),
                     onclick: {
                         let client = api.read().clone();
@@ -750,10 +752,11 @@ pub fn Wps(
                         }
                     },
                     crate::ui::Icon { name: "download".to_string() }
-                    if importing() { "Importing…" } else { "Import .xlsx" }
                 }
                 button {
                     class: "btn",
+                    "aria-label": "Export .xlsx",
+                    title: "Export the WPS register to .xlsx",
                     disabled: exporting(),
                     onclick: {
                         let client = api.read().clone();
@@ -771,7 +774,6 @@ pub fn Wps(
                         )
                     },
                     crate::ui::Icon { name: "upload".to_string() }
-                    "Export .xlsx"
                 }
                 button {
                 class: "btn",
