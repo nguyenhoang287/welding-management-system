@@ -614,11 +614,13 @@ async fn verify_welders(pool: &PgPool, f: &Fixture) -> Result<(), String> {
     // record of what was built and by whom. The rule reads the EVENT tables
     // (assignment → weld_event), not a soft-deleted view.
     let reg_project_id = project_id_of(pool, "REG").await;
-    db::query("INSERT INTO joint(project_id, weld_map_drawing_no, joint_no) VALUES ($1, 'WM-1', 'J-1')")
-        .bind(reg_project_id)
-        .execute(pool)
-        .await
-        .expect("insert joint");
+    db::query(
+        "INSERT INTO joint(project_id, weld_map_drawing_no, joint_no) VALUES ($1, 'WM-1', 'J-1')",
+    )
+    .bind(reg_project_id)
+    .execute(pool)
+    .await
+    .expect("insert joint");
     db::query(
         "INSERT INTO joint_stage_event(project_id, weld_map_drawing_no, joint_no, stage, status, event_date, welder_id)
          VALUES ($1, 'WM-1', 'J-1', 'Welding', 'Passed', '2026-01-01', $2)",
