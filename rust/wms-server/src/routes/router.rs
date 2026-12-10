@@ -787,9 +787,16 @@ fn finish_routes(
             |request: axum::extract::Request, next: axum::middleware::Next| async move {
                 let method = request.method().clone();
                 let write = method != axum::http::Method::GET && method != axum::http::Method::HEAD;
+                let path = if write {
+                    Some(request.uri().path().to_string())
+                } else {
+                    None
+                };
                 let response = next.run(request).await;
-                if write && response.status().is_success() {
-                    crate::qc_data::invalidate_all();
+                if let Some(path) = path
+                    && response.status().is_success()
+                {
+                    crate::qc_data::invalidate_for_write(&path);
                 }
                 response
             },

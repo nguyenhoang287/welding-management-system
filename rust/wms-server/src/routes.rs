@@ -937,6 +937,16 @@ async fn get_qc_grid(
     ))
 }
 
+/// Offload XLSX parsing (`calamine` + ZIP inflate) off Tokio async workers.
+async fn read_sheet_blocking(content: Vec<u8>) -> ApiResult<wms_file::Grid> {
+    tokio::task::spawn_blocking(move || {
+        wms_file::read_sheet(&content, None)
+            .map_err(|error| ApiError::invalid("file", error.to_string()))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("workbook decode failed: {error}")))?
+}
+
 /// Save the changed cells of one Data Control row. The field-ownership and
 /// append-only refusals live in `data_control::update`.
 async fn import_data_control_file(
@@ -952,9 +962,15 @@ async fn import_data_control_file(
     let user = require_user(user.map(axum::Extension))?;
     upload.require_nonempty("Attach the Data Control workbook.", None)?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
-    let sha256 = hex::encode(sha2::Sha256::digest(&upload.content));
+    let bytes = upload.content;
+    let (grid, sha256) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let grid = wms_file::read_sheet(&bytes, None)
+            .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+        let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+        Ok((grid, sha256))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("workbook decode failed: {error}")))??;
     let report = crate::data_control_import::import_workbook(
         &state.pool,
         &project,
@@ -1733,8 +1749,7 @@ async fn import_weldmap_file(
         &project.code,
         crate::permissions::WELDMAP_IMPORT,
     )?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content.clone()).await?;
     let settings = project_control_settings(&project);
     let report = crate::weldmap_import::import_weldmap(crate::weldmap_import::WeldmapImport {
         pool: &state.pool,
@@ -1776,8 +1791,7 @@ async fn import_stages_file(
         &project.code,
         crate::permissions::PRODUCTION_EDIT,
     )?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content).await?;
     let parsed = wms_core::imports::stage_import::parse(&grid);
     let report = crate::stage_import::import_stages(
         &state.pool,
@@ -1827,8 +1841,7 @@ async fn import_materials_file(
         &project.code,
         crate::permissions::MATERIAL_EDIT,
     )?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content).await?;
     let field_set = crate::materials::field_set_for(&project, "Material")?;
     let parsed = wms_core::imports::parse_materials(&grid, &field_set);
     let report =
@@ -1847,8 +1860,7 @@ async fn import_drawings_file(
     upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::DRAWING_EDIT)?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content).await?;
     let field_set = crate::materials::field_set_for(&project, "Drawing")?;
     let parsed = wms_core::imports::parse_drawings(&grid, &field_set);
     let report =
@@ -1863,8 +1875,7 @@ async fn import_certificates_file(
 ) -> ApiResult<Json<serde_json::Value>> {
     let user = require_user(user.map(axum::Extension))?;
     upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content).await?;
     let parsed = wms_core::imports::parse_certificates(&grid);
     let report = crate::certificate_import::import_certificates(&state.pool, parsed, &user).await?;
     Ok(Json(report))
@@ -2097,8 +2108,7 @@ async fn import_wps_file(
     upload.require_nonempty("Attach the workbook to import.", Some("No file."))?;
     let project = crate::materials::find_project_by_code(&state.pool, &code, user.org_id).await?;
     crate::permission_gate::ensure(&user, &map, &project.code, crate::permissions::WPS_EDIT)?;
-    let grid = wms_file::read_sheet(&upload.content, None)
-        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+    let grid = read_sheet_blocking(upload.content).await?;
     let parsed = wms_core::imports::parse_wps(&grid);
     let report = crate::register_import::import_wps(&state.pool, project.id, parsed, &user).await?;
     Ok(Json(report))

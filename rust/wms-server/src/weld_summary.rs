@@ -330,21 +330,25 @@ fn derived_cache() -> &'static DerivedCache {
     DERIVED_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-async fn derived_rows(pool: &PgPool, project_id: i64) -> ApiResult<Arc<Vec<WeldSummaryRowDto>>> {
-    let generation = crate::qc_data::generation();
+async fn derived_rows(
+    pool: &PgPool,
+    project: &ProjectRef,
+) -> ApiResult<Arc<Vec<WeldSummaryRowDto>>> {
+    crate::qc_data::register_project_code(project.id, &project.code);
+    let generation = crate::qc_data::generation_for(project.id);
     if let Ok(guard) = derived_cache().lock()
-        && let Some((stored, rows)) = guard.get(&project_id)
+        && let Some((stored, rows)) = guard.get(&project.id)
         && *stored == generation
     {
         return Ok(Arc::clone(rows));
     }
-    let joints = load(pool, project_id).await?;
+    let joints = load(pool, project.id).await?;
     let rows = Arc::new(derive_all(joints));
-    // Only publish when no write invalidated the cache while we were loading.
-    if crate::qc_data::generation() == generation
+    // Only publish when no write invalidated this project while we were loading.
+    if crate::qc_data::generation_for(project.id) == generation
         && let Ok(mut guard) = derived_cache().lock()
     {
-        guard.insert(project_id, (generation, Arc::clone(&rows)));
+        guard.insert(project.id, (generation, Arc::clone(&rows)));
     }
     Ok(rows)
 }
@@ -356,7 +360,7 @@ async fn collect(
     project: &ProjectRef,
     query: &SummaryQuery,
 ) -> ApiResult<Vec<WeldSummaryRowDto>> {
-    let all = derived_rows(pool, project.id).await?;
+    let all = derived_rows(pool, project).await?;
     let drawing = query
         .drawing_no
         .as_deref()

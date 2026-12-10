@@ -1769,21 +1769,27 @@ pub async fn import_inspections(
     map: &PermissionMap,
 ) -> ApiResult<ImportReport> {
     gate_edit(user, map, project)?;
-    let grid =
-        wms_file::read_sheet_or_default(source.content, wms_core::imports::qc_import::SHEET, true)
-            .map_err(|error| ApiError::invalid("file", error.to_string()))?
-            .unwrap_or_else(|| wms_file::Grid {
-                sheet_name: wms_core::imports::qc_import::SHEET.to_string(),
-                rows: Vec::new(),
-            });
-    let defects = wms_file::read_sheet_or_default(
-        source.content,
-        wms_core::imports::qc_import::DEFECT_SHEET,
-        false,
-    )
-    .map_err(|error| ApiError::invalid("file", error.to_string()))?;
-    use sha2::Digest;
-    let source_sha256 = hex::encode(sha2::Sha256::digest(source.content));
+    let bytes = source.content.to_vec();
+    let (grid, defects, source_sha256) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        use sha2::Digest;
+        let grid =
+            wms_file::read_sheet_or_default(&bytes, wms_core::imports::qc_import::SHEET, true)
+                .map_err(|error| ApiError::invalid("file", error.to_string()))?
+                .unwrap_or_else(|| wms_file::Grid {
+                    sheet_name: wms_core::imports::qc_import::SHEET.to_string(),
+                    rows: Vec::new(),
+                });
+        let defects = wms_file::read_sheet_or_default(
+            &bytes,
+            wms_core::imports::qc_import::DEFECT_SHEET,
+            false,
+        )
+        .map_err(|error| ApiError::invalid("file", error.to_string()))?;
+        let source_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+        Ok((grid, defects, source_sha256))
+    })
+    .await
+    .map_err(|error| ApiError::new_internal(format!("workbook decode failed: {error}")))??;
     crate::qc_import_service::import_workbook(
         pool,
         project,

@@ -197,59 +197,166 @@ fn apply_amendment(inspection: &mut Inspection, amendment: Option<&Value>) {
     }
 }
 
-/// Project read-model cache.
+/// Project read-model cache with per-project generation tracking.
 ///
-/// <para>Data Control and the four QC grids all read the same facts. Rebuilding
-/// them with seven project-wide queries on every page turn is pure waste; the
-/// cache is invalidated by the request middleware after EVERY non-GET request,
-/// so a write can never be followed by a stale read on the same instance.
-/// Entries carry the generation they were built at, so a load that raced a
-/// write is not stored.</para>
-use std::sync::atomic::{AtomicU64, Ordering};
+/// <para>Data Control, the four QC grids, and Weld Summary all derive from the
+/// same project-wide facts. Cache invalidation is scoped per project: writes
+/// under `/api/v1/projects/{code}/...` bump ONLY that project's generation,
+/// while unrelated writes (auth, tasks, notifications, users, attachments)
+/// leave every project cache warm. Company-wide writes that can affect joint
+/// projections (welders, certificates, drawings, materials, WPS by id) still
+/// bump the global generation.</para>
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-type ProjectCache = Mutex<std::collections::HashMap<i64, (u64, Arc<JointFactsMap>)>>;
+#[derive(Default)]
+struct CacheState {
+    global_gen: u64,
+    project_gen: HashMap<i64, u64>,
+    entries: HashMap<i64, (u64, Arc<JointFactsMap>)>,
+    /// Lowercase project code -> cached project ids (a code can exist in more
+    /// than one org, so invalidating by code drops every matching project_id).
+    code_to_ids: HashMap<String, Vec<i64>>,
+}
 
-static CACHE: OnceLock<ProjectCache> = OnceLock::new();
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+impl CacheState {
+    fn generation_for(&self, project_id: i64) -> u64 {
+        self.global_gen
+            .wrapping_add(self.project_gen.get(&project_id).copied().unwrap_or(0))
+    }
+
+    fn register_code(&mut self, project_id: i64, code: &str) {
+        let key = code.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let ids = self.code_to_ids.entry(key).or_default();
+        if !ids.contains(&project_id) {
+            ids.push(project_id);
+        }
+    }
+
+    fn invalidate_project_code(&mut self, code: &str) {
+        let key = code.trim().to_ascii_lowercase();
+        let Some(ids) = self.code_to_ids.get(&key).cloned() else {
+            return;
+        };
+        for project_id in ids {
+            let entry = self.project_gen.entry(project_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            self.entries.remove(&project_id);
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        self.global_gen = self.global_gen.wrapping_add(1);
+        self.entries.clear();
+    }
+}
+
+static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
 
 pub type JointFactsMap = BTreeMap<(String, String), JointFacts>;
 
-fn cache() -> &'static ProjectCache {
-    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn cache() -> &'static Mutex<CacheState> {
+    CACHE.get_or_init(|| Mutex::new(CacheState::default()))
 }
 
-/// The current write generation. Read models that derive from the same facts
-/// (Weld Summary) cache alongside this counter, so one write invalidates every
-/// derived view at the same moment.
-pub fn generation() -> u64 {
-    GENERATION.load(Ordering::SeqCst)
+/// Which cached projects a successful mutating request can affect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidationScope {
+    /// Auth, tasks, notifications, accounts, attachments: never affect QC or
+    /// Weld Summary projections.
+    None,
+    /// Project-scoped write: affects only the named project code.
+    Project(String),
+    /// Company-wide or id-addressed write (materials/drawings/wps/welders/certs):
+    /// invalidates every cached project.
+    Global,
 }
 
-/// Drop every cached project. Called after any non-GET request.
-pub fn invalidate_all() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
+/// Pure routing rule deciding cache invalidation scope from a request path.
+pub fn invalidation_scope(path: &str) -> InvalidationScope {
+    let route = path.split('?').next().unwrap_or(path);
+    if route.starts_with("/api/v1/auth/")
+        || route == "/api/v1/auth"
+        || route.starts_with("/api/v1/tasks")
+        || route.starts_with("/api/v1/notifications")
+        || route.starts_with("/api/v1/users")
+        || route.starts_with("/api/v1/attachments")
+    {
+        return InvalidationScope::None;
+    }
+    if let Some(code) = crate::permission_gate::project_code_from_path(route) {
+        return InvalidationScope::Project(code);
+    }
+    InvalidationScope::Global
+}
+
+/// The current write generation for one project. Read models that derive from
+/// the same facts (Weld Summary) key their cache on this generation so a write
+/// invalidates both views together without disturbing other projects.
+pub fn generation_for(project_id: i64) -> u64 {
+    cache()
+        .lock()
+        .map(|guard| guard.generation_for(project_id))
+        .unwrap_or(0)
+}
+
+/// Record the mapping from project code to project id so path-based
+/// invalidation knows which cached project to evict.
+pub fn register_project_code(project_id: i64, code: &str) {
     if let Ok(mut guard) = cache().lock() {
-        guard.clear();
+        guard.register_code(project_id, code);
+    }
+}
+
+/// Drop every cached project. Used for company-wide / id-addressed writes.
+pub fn invalidate_all() {
+    if let Ok(mut guard) = cache().lock() {
+        guard.invalidate_all();
+    }
+}
+
+/// Invalidate only what a successful write to `path` could have changed.
+pub fn invalidate_for_write(path: &str) {
+    match invalidation_scope(path) {
+        InvalidationScope::None => {}
+        InvalidationScope::Project(code) => {
+            if let Ok(mut guard) = cache().lock() {
+                guard.invalidate_project_code(&code);
+            }
+        }
+        InvalidationScope::Global => invalidate_all(),
     }
 }
 
 /// The cached facts of one project, rebuilt on a miss.
 pub async fn load(pool: &PgPool, project_id: i64) -> ApiResult<Arc<JointFactsMap>> {
-    let generation = GENERATION.load(Ordering::SeqCst);
+    let generation = generation_for(project_id);
     if let Ok(guard) = cache().lock()
-        && let Some((stored_generation, facts)) = guard.get(&project_id)
+        && let Some((stored_generation, facts)) = guard.entries.get(&project_id)
         && *stored_generation == generation
     {
         return Ok(Arc::clone(facts));
     }
+    let project_code: Option<String> =
+        crate::db::query_scalar("SELECT code FROM project WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
     let facts = load_uncached(pool, project_id).await?;
     let facts = Arc::new(facts);
-    // Only publish when no write invalidated the cache while we were loading.
-    if GENERATION.load(Ordering::SeqCst) == generation
-        && let Ok(mut guard) = cache().lock()
-    {
-        guard.insert(project_id, (generation, Arc::clone(&facts)));
+    // Only publish when no write invalidated this project while we were loading.
+    if let Ok(mut guard) = cache().lock() {
+        if let Some(code) = project_code.as_deref() {
+            guard.register_code(project_id, code);
+        }
+        if guard.generation_for(project_id) == generation {
+            guard
+                .entries
+                .insert(project_id, (generation, Arc::clone(&facts)));
+        }
     }
     Ok(facts)
 }
@@ -635,4 +742,78 @@ async fn load_uncached(
     }
 
     Ok(joints)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidation_scope_distinguishes_unrelated_project_and_global_writes() {
+        for path in [
+            "/api/v1/auth/login",
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/logout",
+            "/api/v1/tasks",
+            "/api/v1/tasks/7:done",
+            "/api/v1/notifications/3:acknowledge",
+            "/api/v1/users/2",
+            "/api/v1/attachments/9",
+        ] {
+            assert_eq!(invalidation_scope(path), InvalidationScope::None, "{path}");
+        }
+        assert_eq!(
+            invalidation_scope("/api/v1/projects/PROJ-A/data-control/rows"),
+            InvalidationScope::Project("PROJ-A".into())
+        );
+        assert_eq!(
+            invalidation_scope("/api/v1/projects/PROJ-B/qc/inspections?dryRun=false"),
+            InvalidationScope::Project("PROJ-B".into())
+        );
+        for path in [
+            "/api/v1/projects",
+            "/api/v1/welders/1",
+            "/api/v1/certificates/4",
+            "/api/v1/materials/5",
+            "/api/v1/drawings/6",
+            "/api/v1/wps/8",
+            "/api/v1/wps/revisions/12:approve",
+        ] {
+            assert_eq!(
+                invalidation_scope(path),
+                InvalidationScope::Global,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_project_invalidation_leaves_other_projects_warm() {
+        let mut state = CacheState::default();
+        state.register_code(10, "PROJ-A");
+        state.register_code(20, "PROJ-B");
+
+        let gen_a0 = state.generation_for(10);
+        let gen_b0 = state.generation_for(20);
+        state
+            .entries
+            .insert(10, (gen_a0, Arc::new(BTreeMap::new())));
+        state
+            .entries
+            .insert(20, (gen_b0, Arc::new(BTreeMap::new())));
+
+        // Case-insensitive match drops ONLY Project A.
+        state.invalidate_project_code("proj-a");
+        assert_ne!(state.generation_for(10), gen_a0);
+        assert!(!state.entries.contains_key(&10));
+        assert_eq!(state.generation_for(20), gen_b0);
+        assert!(state.entries.contains_key(&20));
+
+        // Global invalidation bumps both and clears remaining entries.
+        let gen_a1 = state.generation_for(10);
+        state.invalidate_all();
+        assert_ne!(state.generation_for(10), gen_a1);
+        assert_ne!(state.generation_for(20), gen_b0);
+        assert!(state.entries.is_empty());
+    }
 }

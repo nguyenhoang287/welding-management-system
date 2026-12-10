@@ -104,7 +104,7 @@ pub fn ensure(
     )))
 }
 
-fn project_code_from_path(path: &str) -> Option<String> {
+pub(crate) fn project_code_from_path(path: &str) -> Option<String> {
     let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match segments.as_slice() {
         ["api", "v1", "projects", code, ..] => {
