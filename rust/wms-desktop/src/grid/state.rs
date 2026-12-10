@@ -85,7 +85,6 @@ impl SheetState {
         self.active.set(None);
     }
 
-    #[allow(dead_code)]
     pub(crate) fn clear_selection(mut self) {
         self.active.set(None);
         self.anchor.set(None);
@@ -102,7 +101,6 @@ impl SheetState {
 }
 
 /// Pure navigation intent for one keypress on a read-only Excel-style sheet.
-#[allow(dead_code)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum SheetNav {
     Move(Option<ActiveCell>),
@@ -113,7 +111,6 @@ pub(crate) enum SheetNav {
 }
 
 /// Keys that start a selection at cell (0, 0) when nothing is selected yet.
-#[allow(dead_code)]
 pub(crate) fn starts_selection(key: &Key) -> bool {
     matches!(
         key,
@@ -123,7 +120,6 @@ pub(crate) fn starts_selection(key: &Key) -> bool {
 
 /// Pure cursor movement rule shared by Production, Weld Map, Quality, and
 /// Registers. What `Activate` (Enter) does is decided by each screen.
-#[allow(dead_code)]
 pub(crate) fn sheet_nav<R: SheetRow, C: SheetColumn>(
     rows: &[R],
     columns: &[C],
@@ -153,7 +149,6 @@ pub(crate) fn sheet_nav<R: SheetRow, C: SheetColumn>(
 }
 
 /// Standard keyboard handler for read-only Excel-style sheets.
-#[allow(dead_code)]
 pub(crate) fn handle_readonly_keydown<R: SheetRow, C: SheetColumn>(
     event: KeyboardEvent,
     mut state: SheetState,

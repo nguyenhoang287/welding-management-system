@@ -53,7 +53,6 @@ pub(crate) struct SplitSheetOptions<'a, R, C> {
 }
 
 /// Configuration for a single-pane spreadsheet without frozen split (WPS).
-#[allow(dead_code)]
 pub(crate) struct FlatSheetOptions<'a, R, C> {
     pub(crate) rows: &'a [R],
     pub(crate) columns: &'a [C],
@@ -429,7 +428,6 @@ pub(crate) fn render_split_sheet<R: SheetRow + Clone + 'static, C: GridColumn>(
 
 /// Render a single-pane spreadsheet (no frozen split, optional trailing action
 /// column), used by the WPS register sheet.
-#[allow(dead_code)]
 pub(crate) fn render_flat_sheet<R: SheetRow + Clone + 'static, C: GridColumn>(
     options: FlatSheetOptions<'_, R, C>,
 ) -> Element {
