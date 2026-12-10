@@ -291,7 +291,6 @@ async fn verify(pool: &PgPool, database_url: &str) -> Result<(), String> {
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: true,
-            enable_export_logging: false,
         },
     );
     let app = routes::router(state);
@@ -614,7 +613,6 @@ async fn chunk_contract(pool: &PgPool, database_url: &str) -> Result<(), String>
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: true,
-            enable_export_logging: false,
         },
     ));
     let token = &tokens.access_token;
@@ -864,7 +862,6 @@ async fn data_control_round_trip(pool: &PgPool, database_url: &str) -> Result<()
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: true,
-            enable_export_logging: true,
         },
     ));
     let token = &tokens.access_token;

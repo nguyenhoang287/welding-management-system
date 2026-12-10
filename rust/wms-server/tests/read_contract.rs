@@ -434,7 +434,6 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: false,
-            enable_export_logging: false,
         },
     ));
 
@@ -640,19 +639,15 @@ async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), S
 
     // The grid saves changed cells through PATCH. The write router is a
     // separate instance because the read app deliberately has writes off.
-    let write_app = routes::router_with_modules(
-        wms_server::AppState::new(
-            pool.clone(),
-            Config {
-                database_url: "postgres://unused".into(),
-                bind: "127.0.0.1:0".into(),
-                migrations_dir: "db/migrations".into(),
-                enable_writes: true,
-                enable_export_logging: false,
-            },
-        ),
-        wms_server::config::WriteModules::from_names(&[wms_server::config::WriteModules::QC]),
-    );
+    let write_app = routes::router(wms_server::AppState::new(
+        pool.clone(),
+        Config {
+            database_url: "postgres://unused".into(),
+            bind: "127.0.0.1:0".into(),
+            migrations_dir: "db/migrations".into(),
+            enable_writes: true,
+        },
+    ));
     let patch_body = serde_json::json!({
         "drawingNo": "WM-1",
         "jointNo": "J-1",

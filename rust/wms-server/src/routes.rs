@@ -29,8 +29,8 @@ use crate::http_errors::{
 };
 use crate::idempotency::CURRENT_USER;
 
-mod router;
-pub use router::{router, router_with_modules};
+pub(crate) mod router;
+pub use router::router;
 
 /// Resolves the bearer token into an identity and puts it on the request. A request
 /// with a bad token is simply a request without an identity — never an error here;
@@ -88,15 +88,11 @@ pub(crate) fn require_user(user: Option<axum::Extension<CurrentUser>>) -> ApiRes
         .ok_or_else(ApiError::not_signed_in)
 }
 
-/// The route catalogue, published the way the .NET reference published it.
-///
-/// <para>The write modules are read from the environment HERE, not per request:
-/// the router was assembled with the same set, so a document that changed
-/// between two reads would describe a server that no longer exists. The
-/// document therefore answers the same question on every call.</para>
-async fn openapi_document() -> Json<serde_json::Value> {
-    let modules = crate::config::WriteModules::from_env();
-    Json(crate::openapi::document(&modules).to_json())
+/// The route catalogue built directly from the mounted router.
+async fn openapi_document(
+    axum::Extension(doc): axum::Extension<std::sync::Arc<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    Json((*doc).clone())
 }
 
 async fn healthz(State(state): State<AppState>) -> StatusCode {
@@ -868,7 +864,7 @@ async fn export_data_control(
     .map_err(|error| ApiError::invalid("export", error.to_string()))?;
     let rev = chrono::Utc::now().format("%Y%m%d%H%M").to_string();
     let file_name = format!("WMS-DataControl-{}-{}.xlsx", project.code, rev);
-    if state.config.enable_export_logging {
+    if state.config.enable_writes {
         let mut connection = state.pool.acquire().await?;
         crate::export_log::record(
             &mut connection,
@@ -1302,7 +1298,7 @@ async fn export_joint_production(
     let stem = report.file_stem();
     let model = crate::reports::production_model(report);
     let export = crate::reports::render_blocking(format, stem, model).await?;
-    if state.config.enable_export_logging {
+    if state.config.enable_writes {
         let mut tx = state.pool.begin().await?;
         crate::export_log::record(
             &mut tx,
@@ -2648,8 +2644,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn qc_write_route_is_gated_by_its_own_module() {
-        use crate::config::{Config, WriteModules};
+    async fn qc_write_route_is_gated_by_enable_writes() {
+        use crate::config::Config;
 
         let state = |writes: bool| {
             AppState::new(
@@ -2660,7 +2656,6 @@ mod tests {
                     bind: "127.0.0.1:0".into(),
                     migrations_dir: "db/migrations".into(),
                     enable_writes: writes,
-                    enable_export_logging: false,
                 },
             )
         };
@@ -2675,12 +2670,7 @@ mod tests {
                 .unwrap()
         };
 
-        // Master ON but only Materials enabled: QC POST is absent, and the
-        // always-mounted GET leaves 405/Allow behind rather than a 401.
-        let app = router_with_modules(
-            state(true),
-            WriteModules::from_names(&[WriteModules::MATERIALS]),
-        );
+        let app = router(state(false));
         let response = app.oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(
@@ -2688,9 +2678,7 @@ mod tests {
             "GET,HEAD"
         );
 
-        // QC module ON: the route exists. No bearer token means the handler is
-        // reached and refuses with 401 before touching the database.
-        let app = router_with_modules(state(true), WriteModules::from_names(&[WriteModules::QC]));
+        let app = router(state(true));
         let response = app.oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
@@ -2705,7 +2693,6 @@ mod tests {
                 bind: "127.0.0.1:0".into(),
                 migrations_dir: "db/migrations".into(),
                 enable_writes: false,
-                enable_export_logging: false,
             },
         );
         state.begin_shutdown();
@@ -2732,7 +2719,6 @@ mod tests {
                 bind: "127.0.0.1:0".into(),
                 migrations_dir: "db/migrations".into(),
                 enable_writes: false,
-                enable_export_logging: false,
             },
         );
         let app = router(state);
@@ -2776,10 +2762,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_routes_are_absent_until_the_cutover_flag_is_enabled() {
-        // This is a routing test, not a database test. The collection has a live
-        // GET route, so a disabled POST must be 405 with Allow: GET; it must never
-        // reach authentication or a mutating handler.
+    async fn write_routes_are_absent_in_read_only_mode() {
         let state = AppState::new(
             crate::db::connect_lazy("postgres://wms:wms@127.0.0.1:5433/wms")
                 .expect("lazy pool does not connect"),
@@ -2788,7 +2771,6 @@ mod tests {
                 bind: "127.0.0.1:0".into(),
                 migrations_dir: "db/migrations".into(),
                 enable_writes: false,
-                enable_export_logging: false,
             },
         );
         let app = router(state);

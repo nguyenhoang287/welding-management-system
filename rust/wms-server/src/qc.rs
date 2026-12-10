@@ -2773,7 +2773,7 @@ pub async fn get_qc_job_or_report(
         &map,
     )
     .await?;
-    if state.config.enable_export_logging {
+    if state.config.enable_writes {
         record_export(&state.pool, &project, &export, &user).await?;
     }
     Ok(file_response(export))
@@ -2860,7 +2860,7 @@ pub async fn export_qc_inspections(
     let user = require_user(user.map(axum::Extension))?;
     let project = project_of(&state.pool, &code, &user).await?;
     let export = export_register(&state.pool, &project, query.template, &user, &map).await?;
-    if !query.template && state.config.enable_export_logging {
+    if !query.template && state.config.enable_writes {
         record_export(&state.pool, &project, &export, &user).await?;
     }
     Ok(file_response(export))
@@ -2891,7 +2891,7 @@ pub async fn export_qc_report(
         &map,
     )
     .await?;
-    if state.config.enable_export_logging {
+    if state.config.enable_writes {
         record_export(&state.pool, &project, &export, &user).await?;
     }
     Ok(file_response(export))

@@ -387,7 +387,6 @@ fn build_app(pool: PgPool, database_url: &str, enable_writes: bool) -> Router {
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes,
-            enable_export_logging: false,
         },
     );
     let _ = enable_writes; // main.rs owns the route split, never the handlers.

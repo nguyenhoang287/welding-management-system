@@ -289,7 +289,6 @@ fn app(pool: PgPool, database_url: &str, enable_writes: bool) -> Router {
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes,
-            enable_export_logging: false,
         },
     );
     let mut api = Router::new()

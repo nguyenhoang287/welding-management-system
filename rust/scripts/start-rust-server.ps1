@@ -1,4 +1,4 @@
-# Dev launcher for the Rust shadow server.
+﻿# Dev launcher for the Rust shadow server.
 #
 # Three repo rules shape this script:
 #   1. Every script that starts a process must hide its console window
@@ -24,10 +24,8 @@ param(
     # Rust/SQLx understands a PostgreSQL URL, not Npgsql's semicolon form. The
     # .NET-shaped test string is accepted for convenience and converted here.
     [string]$DatabaseUrl = '',
-    [switch]$EnableWrites,
-    # Report GETs append export_log + audit. Keep this separate from business
-    # writes so a shadow comparison remains no-commit by default.
-    [switch]$EnableExportLogging
+    # Writes are ON by default; pass -ReadOnly for maintenance mode.
+    [switch]$ReadOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,9 +56,7 @@ $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
 $psi.EnvironmentVariables['WMS_DATABASE_URL'] = $ConnectionString
 $psi.EnvironmentVariables['WMS_BIND'] = $Bind
 $psi.EnvironmentVariables['WMS_MIGRATIONS_DIR'] = $MigrationsDir
-# The caller owns the cutover: a typo or a default must never open writes.
-$psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($EnableWrites) { 'true' } else { 'false' }
-$psi.EnvironmentVariables['WMS_ENABLE_EXPORT_LOGGING'] = if ($EnableExportLogging) { 'true' } else { 'false' }
+$psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($ReadOnly) { 'false' } else { 'true' }
 $psi.EnvironmentVariables['RUST_LOG'] = 'wms_server=info'
 $p = [System.Diagnostics.Process]::Start($psi)
 $ready = $false

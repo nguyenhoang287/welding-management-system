@@ -324,7 +324,6 @@ fn router(pool: &PgPool, database_url: &str) -> axum::Router {
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: true,
-            enable_export_logging: false,
         },
     ))
 }

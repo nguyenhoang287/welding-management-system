@@ -11,7 +11,7 @@
 #   * credentials travel by environment or by prompt; the one exception is the
 #     wms/wms development cluster, which is the same public pair the CI workflow
 #     creates and is not a secret;
-#   * writes stay OFF unless -EnableWrites is explicit;
+#   * writes are ON by default; pass -ReadOnly for maintenance mode;
 #   * it never drops a database or deletes a data directory.
 #
 # Usage (from the repository root):
@@ -36,8 +36,8 @@ param(
     [int]$Port = $(if ($env:WMS_PGPORT) { $env:WMS_PGPORT } else { 5433 }),
 
     [string]$Bind = '127.0.0.1:5233',
-    [switch]$EnableWrites,
-    [switch]$EnableExportLogging,
+    [string]$DatabaseUrl = '',
+    [switch]$ReadOnly,
 
     # Skip the cargo build in 'up' when the binaries already exist.
     [switch]$SkipBuild,
@@ -82,6 +82,8 @@ function Find-PgBin {
 # so a newcomer's cluster and the CI runner look the same. They only ever travel
 # in a process environment, never into a file.
 function Get-DevUrl {
+    if (-not [string]::IsNullOrWhiteSpace($DatabaseUrl)) { return $DatabaseUrl }
+    if (-not [string]::IsNullOrWhiteSpace($env:WMS_DATABASE_URL)) { return $env:WMS_DATABASE_URL }
     return "postgres://wms:wms@127.0.0.1:$Port/wms"
 }
 
@@ -111,7 +113,7 @@ function Wait-Ready {
 # The repository's rule: a started process must not flash a console window. The
 # URL travels through the environment, never the command line.
 function Start-WmsServer {
-    param([string]$Exe, [string]$Url, [string]$MigrationsDir, [switch]$Writes, [switch]$ExportLog)
+    param([string]$Exe, [string]$Url, [string]$MigrationsDir, [switch]$ReadOnlyMode)
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Exe
     $psi.WorkingDirectory = $root
@@ -121,8 +123,7 @@ function Start-WmsServer {
     $psi.EnvironmentVariables['WMS_DATABASE_URL'] = $Url
     $psi.EnvironmentVariables['WMS_BIND'] = $Bind
     $psi.EnvironmentVariables['WMS_MIGRATIONS_DIR'] = $MigrationsDir
-    $psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($Writes) { 'true' } else { 'false' }
-    $psi.EnvironmentVariables['WMS_ENABLE_EXPORT_LOGGING'] = if ($ExportLog) { 'true' } else { 'false' }
+    $psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($ReadOnlyMode) { 'false' } else { 'true' }
     $psi.EnvironmentVariables['RUST_LOG'] = 'wms_server=info'
     [System.Diagnostics.Process]::Start($psi)
 }
@@ -328,7 +329,7 @@ function Invoke-Up {
     # 4. Start the server, wait for /readyz, then the desktop.
     Write-Step "starting server on http://$Bind"
     $server = Start-WmsServer -Exe $serverExe -Url (Get-DevUrl) -MigrationsDir (Join-Path $root 'db\migrations') `
-        -Writes:$EnableWrites -ExportLog:$EnableExportLogging
+        -ReadOnlyMode:$ReadOnly
     if (-not (Wait-Ready -Process $server -Url "http://$Bind/readyz")) {
         if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
         throw "The server did not become ready at http://$Bind. Run wms.ps1 migrate to see its output."

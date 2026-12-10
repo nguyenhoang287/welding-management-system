@@ -310,7 +310,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .await
         .expect("builder signs in")
         .access_token;
-    let state = |writes: bool, logging: bool| {
+    let state = |writes: bool| {
         wms_server::AppState::new(
             pool.clone(),
             Config {
@@ -318,14 +318,13 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
                 bind: "127.0.0.1:0".into(),
                 migrations_dir: "db/migrations".into(),
                 enable_writes: writes,
-                enable_export_logging: logging,
             },
         )
     };
-    let app = routes::router(state(true, false));
+    let app = routes::router(state(true));
 
-    // The write route is deliberately absent until Rust owns writes.
-    let no_writes = routes::router(state(false, false));
+    // The write route is absent in read-only mode.
+    let no_writes = routes::router(state(false));
     let request = HttpRequest::builder()
         .method("POST")
         .uri("/api/v1/projects/WM/joint-production:record")
@@ -525,7 +524,7 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .expect("export request");
-    let shadow_app = routes::router(state(true, false));
+    let shadow_app = routes::router(state(false));
     let response = shadow_app
         .oneshot(export_request)
         .await
@@ -534,11 +533,11 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     assert_eq!(
         count_log(pool).await,
         before_logs,
-        "shadow export stays no-commit"
+        "read-only export stays no-commit"
     );
     assert_eq!(count_export_audit(pool).await, before_audit);
 
-    let logging_app = routes::router(state(true, true));
+    let logging_app = routes::router(state(true));
     let export_request = HttpRequest::builder()
         .method("GET")
         .uri("/api/v1/projects/WM/joint-production:export?format=xlsx")

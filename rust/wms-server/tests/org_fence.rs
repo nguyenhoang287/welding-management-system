@@ -297,7 +297,6 @@ fn app(pool: PgPool, database_url: &str) -> Router {
             bind: "127.0.0.1:0".into(),
             migrations_dir: "db/migrations".into(),
             enable_writes: false,
-            enable_export_logging: false,
         },
     ))
 }

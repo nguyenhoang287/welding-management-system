@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tower::util::ServiceExt;
 use wms_server::auth::Sessions;
-use wms_server::config::{Config, WriteModules};
+use wms_server::config::Config;
 use wms_server::db::{self, PgPool};
 use wms_server::routes;
 
@@ -25,7 +25,6 @@ fn config(database_url: &str) -> Config {
         bind: "127.0.0.1:0".into(),
         migrations_dir: "db/migrations".into(),
         enable_writes: true,
-        enable_export_logging: false,
     }
 }
 
@@ -421,10 +420,10 @@ async fn verify_wps_contract(pool: &PgPool, database_url: &str) -> Result<(), St
     assert_eq!(qc_grants, 1, "QC keeps the edit grant from migration 0040");
 
     let fixture = seed(pool).await;
-    let app = routes::router_with_modules(
-        wms_server::AppState::new(pool.clone(), config(database_url)),
-        WriteModules::from_names(&[WriteModules::WPS]),
-    );
+    let app = routes::router(wms_server::AppState::new(
+        pool.clone(),
+        config(database_url),
+    ));
     let code = db::query_scalar::<_, String>("SELECT code FROM project WHERE id = $1")
         .bind(fixture.project_id)
         .fetch_one(pool)

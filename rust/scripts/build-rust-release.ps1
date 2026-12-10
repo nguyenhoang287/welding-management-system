@@ -81,8 +81,7 @@ foreach ($name in $packages) {
 #
 # The console window is hidden (repo rule: scripts never flash a console) and the
 # script waits for /readyz so a caller gets a hard failure instead of a
-# half-started server. Writes stay OFF by default: an operator opts in with -EnableWrites
-# and names the modules with -WriteModules only after the gates passed.
+# half-started server. Writes are ON by default; pass -ReadOnly for maintenance mode.
 #
 # Credentials travel by environment, never on the command line and never baked
 # into the package: the script refuses to start without -DatabaseUrl or
@@ -90,15 +89,7 @@ foreach ($name in $packages) {
 param(
     [string]$DatabaseUrl = '',
     [string]$Bind = '127.0.0.1:5233',
-    # Exports are GETs but append an audit fact. Keep the packaged launcher
-    # no-commit unless the operator deliberately opts in.
-    [switch]$EnableExportLogging,
-    # P5 cutover: writes are OFF unless an operator opts in. List the modules
-    # explicitly (materials,production,registers,workforce,projects,accounts,
-    # tasks,notifications,attachments,qc). An empty list means ALL and is only
-    # for compatibility with older deployments, not a cutover setting.
-    [switch]$EnableWrites,
-    [string]$WriteModules = ''
+    [switch]$ReadOnly
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ConnectionString.ps1')
@@ -118,9 +109,7 @@ $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
 $psi.EnvironmentVariables['WMS_DATABASE_URL'] = $DatabaseUrl
 $psi.EnvironmentVariables['WMS_BIND'] = $Bind
 $psi.EnvironmentVariables['WMS_MIGRATIONS_DIR'] = Join-Path $PSScriptRoot 'migrations'
-$psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($EnableWrites) { 'true' } else { 'false' }
-$psi.EnvironmentVariables['WMS_WRITE_MODULES'] = $WriteModules
-$psi.EnvironmentVariables['WMS_ENABLE_EXPORT_LOGGING'] = if ($EnableExportLogging) { 'true' } else { 'false' }
+$psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($ReadOnly) { 'false' } else { 'true' }
 $psi.EnvironmentVariables['RUST_LOG'] = 'wms_server=info'
 $process = [System.Diagnostics.Process]::Start($psi)
 $ready = $false
@@ -168,14 +157,17 @@ param(
     # WMS_MANAGER_DATABASE_URL. When neither is set, the manager keeps its
     # explicit SQLite rollback backend - a supported mode, not an error.
     [string]$PostgresUrl = '',
-    # Manager state directory (admin.db, manager.json, backups). Sessions live
-    # in Windows Credential Manager, never in a file here. Empty means the
-    # manager default: %LOCALAPPDATA%\WMS\manager.
+    # Manager state directory (logs, backups). Sessions live in Windows
+    # Credential Manager, never in a file here. Empty means the manager
+    # default: %LOCALAPPDATA%\WMS\manager.
     [string]$DataDir = ''
 )
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
     $PostgresUrl = $env:WMS_MANAGER_DATABASE_URL
+}
+if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
+    throw 'No PostgreSQL URL: pass -PostgresUrl or set WMS_MANAGER_DATABASE_URL.'
 }
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
 $psi.FileName = Join-Path $PSScriptRoot 'wms-manager.exe'

@@ -1,108 +1,63 @@
-//! Unit tests for the per-module write gate. Kept in a separate file so the
-//! process environment of the integration suite cannot influence the result.
+//! Tests for the single write-mode switch (`WMS_ENABLE_WRITES`).
 
-use wms_server::config as wms_config;
-
-#[test]
-fn empty_set_means_all_modules_are_allowed() {
-    let modules = wms_config::WriteModules::from_names(&[]);
-    assert!(modules.allows(wms_config::WriteModules::MATERIALS));
-    assert!(modules.allows(wms_config::WriteModules::QC));
-}
+use wms_server::config::parse_enable_writes;
 
 #[test]
-fn named_set_only_enables_listed_modules() {
-    let modules = wms_config::WriteModules::from_names(&[wms_config::WriteModules::MATERIALS]);
-    assert!(modules.allows(wms_config::WriteModules::MATERIALS));
-    assert!(!modules.allows(wms_config::WriteModules::QC));
-    assert!(!modules.allows("not_a_module"));
-}
-
-#[test]
-fn unknown_names_from_env_are_ignored() {
-    // Set a value that is definitely not a module; everything else stays OFF
-    // except the known name, and an unknown name must never survive.
-    let modules = wms_config::WriteModules::from_csv("materials, not_a_module");
-    assert!(modules.allows(wms_config::WriteModules::MATERIALS));
-    assert!(!modules.allows(wms_config::WriteModules::TASKS));
-    assert!(!modules.allows("not_a_module"));
+fn writes_default_enabled_and_disable_only_explicitly() {
+    assert!(parse_enable_writes(None));
+    assert!(parse_enable_writes(Some("true")));
+    assert!(parse_enable_writes(Some("1")));
+    assert!(!parse_enable_writes(Some("false")));
+    assert!(!parse_enable_writes(Some("0")));
+    assert!(!parse_enable_writes(Some("no")));
 }
 
 #[tokio::test]
-async fn workforce_flag_removes_only_the_workforce_routes() {
-    let Some(url) = std::env::var("WMS_TEST_CONNECTION")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    else {
-        eprintln!("skip: WMS_TEST_CONNECTION is not set");
-        return;
+async fn read_only_mode_drops_write_routes_while_keeping_reads() {
+    let pool =
+        wms_server::db::connect_lazy("postgres://wms:wms@127.0.0.1:5433/wms").expect("lazy pool");
+    let make_app = |enable_writes: bool| {
+        wms_server::routes::router(wms_server::AppState::new(
+            pool.clone(),
+            wms_server::config::Config {
+                database_url: "postgres://wms:wms@127.0.0.1:5433/wms".into(),
+                bind: "127.0.0.1:0".into(),
+                migrations_dir: "db/migrations".into(),
+                enable_writes,
+            },
+        ))
     };
-    let db_url = if url.contains("://") {
-        url.clone()
-    } else {
-        let field = |key: &str| -> String {
-            url.split(';')
-                .find_map(|part| {
-                    let (name, value) = part.split_once('=')?;
-                    (name.trim().eq_ignore_ascii_case(key)).then(|| value.trim().to_string())
-                })
-                .unwrap_or_default()
-        };
-        format!(
-            "postgres://{}:{}@{}:{}/{}",
-            field("Username"),
-            field("Password"),
-            field("Host"),
-            field("Port"),
-            field("Database")
-        )
-    };
-    let pool = wms_server::db::connect(&db_url)
-        .await
-        .expect("connect to test database");
-    let state = wms_server::AppState::new(
-        pool,
-        wms_server::config::Config {
-            database_url: db_url.clone(),
-            bind: "127.0.0.1:0".into(),
-            migrations_dir: "db/migrations".into(),
-            enable_writes: true,
-            enable_export_logging: false,
-        },
-    );
-    // REGISTERS alone must NOT mount employment/availability/training writes.
-    let modules = wms_config::WriteModules::from_names(&[wms_config::WriteModules::REGISTERS]);
-    let app = wms_server::routes::router_with_modules(state.clone(), modules);
+
+    let ro = make_app(false);
     for path in [
+        "/api/v1/welders",
         "/api/v1/welders/1/employment",
-        "/api/v1/welders/1/availability",
-        "/api/v1/welders/1/training",
+        "/api/v1/projects/DEMO/qc/inspections",
     ] {
         let request = axum::http::Request::builder()
             .method("POST")
             .uri(path)
-            .body(axum::body::Body::empty())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
             .expect("request");
-        let response = tower::util::ServiceExt::oneshot(app.clone(), request)
+        let response = tower::util::ServiceExt::oneshot(ro.clone(), request)
             .await
             .expect("response");
         assert_eq!(
             response.status(),
             axum::http::StatusCode::METHOD_NOT_ALLOWED,
-            "{path}: the GET route stays, the POST verb is gone"
+            "{path}: GET stays mounted, POST is absent in read-only mode"
         );
     }
-    // The register route itself stays mounted: without a token it answers 401.
-    let modules = wms_config::WriteModules::from_names(&[wms_config::WriteModules::REGISTERS]);
-    let app = wms_server::routes::router_with_modules(state, modules);
+
+    let rw = make_app(true);
     let request = axum::http::Request::builder()
         .method("POST")
         .uri("/api/v1/welders")
         .header("content-type", "application/json")
         .body(axum::body::Body::from("{}"))
         .expect("request");
-    let response = tower::util::ServiceExt::oneshot(app, request)
+    let response = tower::util::ServiceExt::oneshot(rw, request)
         .await
         .expect("response");
     assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
