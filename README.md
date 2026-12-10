@@ -16,10 +16,10 @@ overwritten in place.
 |---|---|
 | **Server** | Rust · Axum · SQLx · PostgreSQL 17, `127.0.0.1:5233` |
 | **Desktop** | Rust · Dioxus Desktop, local cache and write outbox |
-| **Manager** | Rust · admin panel, SQLite (`admin.db`) or PostgreSQL `admin_*` store |
+| **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
-| **Schema** | migrations `0001`–`0041`, 66 tables (65 business + ledger) |
-| **Quality** | **715 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
+| **Schema** | migrations `0001`–`0042`, 61 tables (60 business + ledger) |
+| **Quality** | **681 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
 
 ## What it covers
 
@@ -80,9 +80,9 @@ HTTP or SQL, and both the server and the manager read the same logic.
 
 ### Guarantees
 
-- **Writes are gated.** `WMS_ENABLE_WRITES=true` opens the door and
-  `WMS_WRITE_MODULES` picks the rooms; a disabled module's routes are absent
-  from the router, not merely refused at runtime.
+- **Read-only maintenance switch.** Writes are enabled by default; setting
+  `WMS_ENABLE_WRITES=false` omits write routes from the router and OpenAPI
+  catalogue instead of merely refusing them at runtime.
 - **Every write is idempotent.** Each verb takes an `Idempotency-Key`; a replay
   returns the bytes that were stored, and reusing a key with a different
   payload is a `409`.
@@ -130,9 +130,9 @@ table (`admin_user`), created with `wms-manager setup --username admin`.
 ## Run the pieces by hand
 
 ```powershell
-# API with writes enabled
+# API (writes enabled by default; add -ReadOnly for maintenance mode)
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 `
-  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms" -EnableWrites
+  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms"
 
 # Desktop client
 cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
@@ -145,9 +145,7 @@ cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
 | `WMS_DATABASE_URL` | PostgreSQL connection string; required outside Development |
 | `WMS_BIND` | Listen address, default `127.0.0.1:5233` |
 | `WMS_MIGRATIONS_DIR` | Migration folder, default `db/migrations` |
-| `WMS_ENABLE_WRITES` | Master write switch; only `true`, `1` or `yes` enable it |
-| `WMS_WRITE_MODULES` | CSV of `materials`, `production`, `registers`, `workforce`, `projects`, `accounts`, `tasks`, `notifications`, `attachments`, `qc`, `wps`; empty means all |
-| `WMS_ENABLE_EXPORT_LOGGING` | Record exports in `export_log` |
+| `WMS_ENABLE_WRITES` | Write switch (default `true`; set `false`/`0`/`no` for read-only maintenance mode; also governs `export_log`) |
 | `WMS_SHUTDOWN_FILE` | File the manager writes to request a graceful drain |
 | `WMS_DB_STATEMENT_TIMEOUT_MS` | Statement timeout, default `60000`; `0` disables it |
 
@@ -185,18 +183,12 @@ advisories, licences and sources.
 | UI rules for a new desktop screen | `docs/desktop-ui-rules.md` |
 | Filling in the manager's Settings screen | `docs/manager-settings-guide.md` |
 | Desktop sync, cache and change feed | `docs/desktop-sync-plan.md` |
-| Cutover matrix and P5 evidence | `docs/rust-cutover-matrix.md`, `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
-| The removed .NET history | `docs/dotnet-removed.md` |
-
-Files named `docs/*plan*.md` describe earlier migration phases; read them as
-history.
 
 ## Status
 
-The repository became Rust-only on 1 December 2026, after the P5 cutover. The
-C#/.NET source, tests, archive and build scripts are gone; local git history
-holds the final .NET tree. Rust is the production write owner behind
-`WMS_ENABLE_WRITES`.
+WMS is Rust end to end (Axum server, Dioxus desktop client, Dioxus/CLI manager)
+on PostgreSQL 17. Historical migration plans and pre-cutover records remain in
+git history.
 
 ## License
 

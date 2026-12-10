@@ -1,5 +1,3 @@
-> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
-
 # WMS Admin Panel — quản trị server, dashboard, phân quyền theo dự án
 
 Panel quản trị chạy **trên máy Windows chính** (máy chạy PostgreSQL + API `WMS.Server`).
@@ -101,10 +99,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-serv
 ```
 
 Mở manager, đăng nhập bằng tài khoản vừa tạo.
-
-> **Lịch sử:** bản này từng hướng dẫn `dotnet run --project src/WMS.Admin`.
-> Repo Rust-only từ 01/12/2026 (xem [`dotnet-removed.md`](./dotnet-removed.md)) nên
-> các lệnh đó không còn chạy được.
 
 ## Binding & HTTPS (SEC-03)
 
@@ -231,45 +225,15 @@ build Debug/Release trong repo, và file đặt cạnh panel — bấm một ứ
   cho lịch sử backup của **wms-manager Rust** trên cùng PostgreSQL panel (28/11/2026).
   Ledger vẫn là `admin_schema_migration`; `actor_id` không khóa ngoại sang
   `admin_user` — bằng chứng backup phải sống lâu hơn tài khoản tạo nó.
-  Chi tiết: [`rust-desktop-server-plan.md`](./rust-desktop-server-plan.md) §Rust-4.
 
-## Manager Rust (`wms-manager`) — cùng kho admin, CHƯA thay panel
+## Manager Rust (`wms-manager`) — panel quản trị chính
 
-Từ 28/11/2026 có một process quản trị thứ hai viết bằng Rust (`rust/wms-manager`,
-Dioxus Desktop native + headless CLI). Nó **dùng chung kho schema admin** với panel,
-không phải một kho thứ ba:
+`rust/wms-manager` (Dioxus Desktop native + headless CLI) là công cụ quản trị duy nhất của hệ thống, dùng kho schema `admin_*` + `app_*` trên PostgreSQL:
 
-- **Backend chọn được:** `--postgres-url` (CLI) hoặc `WMS_MANAGER_DATABASE_URL`
-  (môi trường) trỏ tới PostgreSQL `admin_*` của panel; thiếu cả hai thì rơi về
-  SQLite rollback (`admin.db` trong data dir của manager). UI hiển thị backend
-  đang dùng cạnh số admin — operator không đoán được mình đang nói với kho nào.
-- **Migrations:** manager nhúng đúng các file `db/migrations-admin` mà panel nhúng,
-  cùng ledger `admin_schema_migration` — checksum `0001` phải khớp dòng panel đã
-  ghi; `0002_manager_backup_history.sql` là migration đầu tiên do manager mang vào
-  và **đã áp thật lên DB dev 5433** qua Manager (chạy lại trả `applied=[]`;
-  `wms-manager` CLI `migrate` xác nhận already up to date).
-  Không sửa migration đã chạy.
-- **Tương thích auth chéo .NET ↔ Rust:** mật khẩu PBKDF2 xác thực được từ cả hai
-  phía; session token 48-byte base64url cùng shape `admin_session`. Session
-  verification, guard "SuperAdmin còn hoạt động cuối cùng", advisory locks đã có test.
-- **Session CLI và UI nằm trong Windows Credential Manager** — target scope theo
-  backend + data_dir, KHÔNG có file `session.json` plaintext. UI "Remember" ghi
-  bằng `CRED_PERSIST_SESSION` (sống trong phiên Windows, không persist ra đĩa);
-  lỗi DB tạm không xoá credential. Mật khẩu đăng nhập CLI đọc từ
-  `WMS_MANAGER_PASSWORD` khi thiếu `--password`; `--print-token` chỉ in token cho
-  headless client (bật là tắt "ghi nhớ").
-- **State tiến trình đọc chéo được với panel:** `ProcessState` ghi `startedAt`
-  camelCase đúng shape `WmsServerProcessManager` của panel (test round-trip cả
-  hai chiều); `PgAdminStore` đóng tokio runtime trên thread riêng ngoài async
-  context — CLI status/migrate thoát mã 0.
-- **Đã làm thật:** start/stop server qua PID, PostgreSQL service, cấu hình,
-  backup/verify/restore-clone với guard PGDATA hai chiều, audit riêng.
-- **Chưa làm (placeholder trung thực trong UI):** trang Members/Roles/Sessions
-  hoạt động thật; Windows Service mode; restore production/live swap.
-  **wms-manager không thay thế WMS.Admin** — panel .NET vẫn là công cụ quản trị
-  đầy đủ; manager là lựa chọn thứ hai (kèm đường rollback SQLite) cho cùng một
-  kho admin. Chi tiết kỹ
-  thuật: [`rust-desktop-server-plan.md`](./rust-desktop-server-plan.md) §Rust-4.
+- **Backend duy nhất là PostgreSQL:** truyền qua `--postgres-url` (CLI) hoặc `WMS_MANAGER_DATABASE_URL` (môi trường). Chế độ SQLite rollback (`admin.db`) đã được gỡ bỏ.
+- **Migrations:** manager nhúng các file `db/migrations-admin`, dùng ledger `admin_schema_migration`. Không sửa migration đã chạy.
+- **Session CLI và UI nằm trong Windows Credential Manager** — target scope theo `postgres_url` + `data_dir`, KHÔNG có file `session.json` plaintext. UI "Remember" ghi bằng `CRED_PERSIST_SESSION` (sống trong phiên Windows, không persist ra đĩa); lỗi DB tạm không xoá credential. Mật khẩu đăng nhập CLI đọc từ `WMS_MANAGER_PASSWORD` khi thiếu `--password`; `--print-token` chỉ in token cho headless client (bật là tắt "ghi nhớ").
+- **Quản lý tiến trình & backup:** start/stop server qua PID + `WMS_SHUTDOWN_FILE`, PostgreSQL service, cấu hình, backup/verify/restore-clone với guard PGDATA hai chiều, quản trị thành viên/vai trò/tài khoản/phiên và audit riêng. `wms-manager` từ chối production restore / live DB swap có chủ đích.
 
 ## Kiểm thử
 
@@ -285,7 +249,7 @@ cargo test --manifest-path rust/Cargo.toml -p wms-server --test users_contract
 
 `wms-manager` phủ: luật phân quyền panel (`AdminAccessRules`), chính sách
 binding/cookie, allow-list tham số (`WmsServerArguments`), luật
-`AppAccountRules.CanWeaken` dùng chung với API, và round-trip PostgreSQL/SQLite.
+`AppAccountRules.CanWeaken` dùng chung với API, và round-trip PostgreSQL.
 
 > **Lịch sử:** bản này từng chạy `dotnet test tests/WMS.Admin.Tests`.
 > Bộ test .NET đã bị xoá cùng mã nguồn (01/12/2026); các luật đó nay nằm trong

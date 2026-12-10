@@ -118,8 +118,7 @@ việc chặn này có tác dụng, đừng coi việc bỏ trống là "đã an
 
 ## 7. Lưu ở đâu, quyền nào cần
 
-- Cấu hình nằm trong kho admin của manager: `manager.json` khi dùng backend SQLite
-  (`admin.db`), hoặc bảng `admin_state` khi dùng backend PostgreSQL (`--postgres-url` /
+- Cấu hình nằm trong bảng `admin_state` của kho PostgreSQL (`--postgres-url` /
   `WMS_MANAGER_DATABASE_URL`).
 - Xem cấu hình chỉ cần đăng nhập; **lưu** cần quyền `settings.update`
   (thiếu quyền thì trang hiện *"Saving needs the settings.update permission."*).

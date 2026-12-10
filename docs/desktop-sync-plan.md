@@ -1,10 +1,6 @@
-> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
-
 # Đồng bộ desktop ↔ server — WMS
 
-**Ngày:** 27/10/2026 · **Trạng thái:** ĐÃ TRIỂN KHAI (Wave 2S)
-**Trả lời:** `implementation-plan.md` §9 câu 19 · thay thế dòng "KHÔNG làm" ở
-[`desktop-plan.md`](./desktop-plan.md) §5
+**Trạng thái:** ĐÃ TRIỂN KHAI (`wms-sync`, `wms-storage`, `wms-api`)
 
 ## 1. Bài toán, và bài toán KHÔNG phải
 

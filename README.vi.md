@@ -14,10 +14,10 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 |---|---|
 | **Server** | Rust · Axum · SQLx · PostgreSQL 17, `127.0.0.1:5233` |
 | **Desktop** | Rust · Dioxus Desktop, cache cục bộ và outbox ghi |
-| **Manager** | Rust · panel quản trị, SQLite (`admin.db`) hoặc PostgreSQL `admin_*` |
+| **Manager** | Rust · panel quản trị, kho PostgreSQL `admin_*` |
 | **Luật** | `wms-core` — hàm thuần, không IO, server và manager dùng chung |
-| **Schema** | migration `0001`–`0041`, 66 bảng (65 nghiệp vụ + ledger) |
-| **Chất lượng** | **715 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
+| **Schema** | migration `0001`–`0042`, 61 bảng (60 nghiệp vụ + ledger) |
+| **Chất lượng** | **681 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
 
 ## Phạm vi nghiệp vụ
 
@@ -78,8 +78,8 @@ và cả server lẫn manager đọc cùng một logic.
 
 ### Những bảo đảm đáng biết
 
-- **Ghi có cổng.** `WMS_ENABLE_WRITES=true` mở cửa, `WMS_WRITE_MODULES` chọn
-  từng module; module tắt thì route không được mount, không chỉ bị từ chối lúc chạy.
+- **Chế độ bảo trì read-only.** Ghi bật mặc định; đặt `WMS_ENABLE_WRITES=false`
+  sẽ không mount các route ghi vào router và OpenAPI catalogue thay vì chỉ từ chối lúc chạy.
 - **Mọi lệnh ghi đều idempotent.** Mỗi verb nhận `Idempotency-Key`; replay trả
   đúng bytes đã lưu, dùng lại key với payload khác là `409`.
 - **Org fence đứng trước.** Khác org, thiếu dòng hoặc đã xoá là `404`; cùng org
@@ -126,9 +126,9 @@ tạo bằng `wms-manager setup --username admin`.
 ## Chạy từng phần bằng tay
 
 ```powershell
-# API, bật ghi
+# API (mặc định bật ghi; thêm -ReadOnly nếu cần chế độ bảo trì)
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/scripts/start-rust-server.ps1 `
-  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms" -EnableWrites
+  -DatabaseUrl "postgresql://wms:wms@127.0.0.1:5433/wms"
 
 # Client desktop
 cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
@@ -141,9 +141,7 @@ cargo run --manifest-path rust/Cargo.toml -p wms-desktop -j 2
 | `WMS_DATABASE_URL` | Chuỗi kết nối PostgreSQL; bắt buộc ngoài môi trường Development |
 | `WMS_BIND` | Địa chỉ lắng nghe, mặc định `127.0.0.1:5233` |
 | `WMS_MIGRATIONS_DIR` | Thư mục migration, mặc định `db/migrations` |
-| `WMS_ENABLE_WRITES` | Công tắc ghi tổng; chỉ `true`, `1` hoặc `yes` mới bật |
-| `WMS_WRITE_MODULES` | CSV gồm `materials`, `production`, `registers`, `workforce`, `projects`, `accounts`, `tasks`, `notifications`, `attachments`, `qc`; rỗng là tất cả |
-| `WMS_ENABLE_EXPORT_LOGGING` | Ghi nhật ký export vào `export_log` |
+| `WMS_ENABLE_WRITES` | Công tắc ghi (mặc định `true`; đặt `false`/`0`/`no` cho chế độ bảo trì read-only; kiêm điều khiển `export_log`) |
 | `WMS_SHUTDOWN_FILE` | File manager ghi để yêu cầu server drain rồi thoát |
 | `WMS_DB_STATEMENT_TIMEOUT_MS` | Timeout câu lệnh, mặc định `60000`; `0` là tắt |
 
@@ -175,17 +173,14 @@ cho advisory, license và source.
 |---|---|
 | API contract và bảng endpoint | `docs/api-contract.md` |
 | Vai trò, quyền và panel quản trị | `docs/admin-panel.md` |
+| Quy tắc UI cho màn desktop mới | `docs/desktop-ui-rules.md` |
+| Hướng dẫn điền Settings của Manager | `docs/manager-settings-guide.md` |
 | Sync desktop, cache và change feed | `docs/desktop-sync-plan.md` |
-| Ma trận cutover và bằng chứng P5 | `docs/rust-cutover-matrix.md`, `docs/p5-cutover.md`, `docs/p5-manager-parity.md` |
-| Lịch sử .NET đã xoá | `docs/dotnet-removed.md` |
-
-Các file `docs/*plan*.md` mô tả giai đoạn migration trước; đọc như hồ sơ lịch sử.
 
 ## Trạng thái
 
-Repo chuyển sang Rust-only từ 01/12/2026, sau P5 cutover. Source, test, archive
-và script build C#/.NET đã bị xoá; git history cục bộ giữ bản .NET cuối cùng.
-Rust là production write owner sau `WMS_ENABLE_WRITES`.
+WMS là hệ thống thuần Rust (server Axum, client Dioxus Desktop, manager Dioxus/CLI)
+trên PostgreSQL 17. Các tài liệu kế hoạch và hồ sơ cutover cũ được giữ trong git history.
 
 ## Giấy phép
 
