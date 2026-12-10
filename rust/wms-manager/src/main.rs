@@ -2,7 +2,6 @@ pub mod core;
 pub mod error;
 pub mod platform;
 mod service;
-#[path = "../ui.rs"]
 mod ui;
 
 use crate::error::{Error, Result};
