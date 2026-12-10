@@ -4,8 +4,7 @@
 
 use serde_json::Value;
 
-#[tokio::main]
-async fn main() {
+pub async fn run() {
     let base = std::env::var("WMS_RUST_URL").unwrap_or_else(|_| "http://127.0.0.1:5233".into());
     let username = std::env::var("WMS_USERNAME").unwrap_or_else(|_| "admin".into());
     let password = std::env::var("WMS_PASSWORD")

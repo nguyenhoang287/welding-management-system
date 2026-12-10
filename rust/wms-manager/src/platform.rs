@@ -8,21 +8,22 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, FILETIME, HANDLE,
 };
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, SYNCHRONIZE,
+};
+use windows::Win32::System::Console::{GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows::Win32::System::Services::SC_HANDLE;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetCurrentProcess,
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
 };
-use windows_core::{PCWSTR, PWSTR};
-use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, SYNCHRONIZE,
-};
-use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetStdHandle, STD_INPUT_HANDLE};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::core::{ServiceCommand, ServiceControlResult, ServiceSnapshot};
 use crate::{Error, Result};
@@ -337,12 +338,9 @@ fn launch_hidden_with_limits(
     }
     let mut wide_command = wide_null(&command_line);
     let wide_directory = wide_null(&working_directory.to_string_lossy());
-    let standard_input = HANDLE(unsafe { GetStdHandle(STD_INPUT_HANDLE) });
-    let standard_input = if standard_input.is_invalid() || standard_input.0.is_null() {
-        None
-    } else {
-        Some(standard_input)
-    };
+    let standard_input = unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+        .ok()
+        .filter(|handle| !handle.is_invalid() && !handle.0.is_null());
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         // Always use the explicit handles. Leaving `dwFlags` at 0 makes Windows
@@ -456,7 +454,7 @@ pub fn process_is_in_job(job: &HiddenJob, pid: u32) -> bool {
         return false;
     };
     let guard = HandleGuard(handle);
-    let mut assigned = windows_core::BOOL(0);
+    let mut assigned = BOOL(0);
     unsafe {
         windows::Win32::System::JobObjects::IsProcessInJob(
             guard.0,
@@ -554,7 +552,7 @@ impl ProcessGuard {
         unsafe {
             OpenProcess(
                 windows::Win32::System::Threading::PROCESS_TERMINATE
-                    | windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(SYNCHRONIZE),
+                    | windows::Win32::System::Threading::PROCESS_ACCESS_RIGHTS(SYNCHRONIZE.0),
                 false,
                 pid,
             )
@@ -603,12 +601,7 @@ fn cpu_sample() -> Option<f64> {
         let mut idle = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        if windows_sys::Win32::System::Threading::GetSystemTimes(
-            &mut idle as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
-            &mut kernel as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
-            &mut user as *mut FILETIME as *mut windows_sys::Win32::Foundation::FILETIME,
-        ) == 0
-        {
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_err() {
             return None;
         }
         (
@@ -647,7 +640,7 @@ fn fixed_disks() -> Vec<DiskInfo> {
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            if GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED {
+            if GetDriveTypeW(PCWSTR(root.as_ptr())) != DRIVE_FIXED {
                 continue;
             }
             // A volume that is busy, encrypted or being checked is simply one
@@ -655,11 +648,12 @@ fn fixed_disks() -> Vec<DiskInfo> {
             let mut free_bytes = 0u64;
             let mut total_bytes = 0u64;
             if GetDiskFreeSpaceExW(
-                root.as_ptr(),
-                std::ptr::null_mut(),
-                &mut total_bytes,
-                &mut free_bytes,
-            ) == 0
+                PCWSTR(root.as_ptr()),
+                None,
+                Some(&mut total_bytes),
+                Some(&mut free_bytes),
+            )
+            .is_err()
             {
                 continue;
             }
@@ -689,13 +683,11 @@ pub fn machine_health() -> MachineHealth {
 
 fn memory() -> (Option<u64>, Option<u64>) {
     let status = unsafe {
-        let mut status = windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<
-                windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX,
-            >() as u32,
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
-        if windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut status) == 0 {
+        if GlobalMemoryStatusEx(&mut status).is_err() {
             return (None, None);
         }
         status
@@ -732,7 +724,7 @@ fn is_administrator() -> bool {
 
 fn console_attached() -> bool {
     let mut pids = [0u32; 128];
-    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+    let count = unsafe { GetConsoleProcessList(&mut pids) };
     count > 1
 }
 

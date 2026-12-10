@@ -12,8 +12,7 @@ use wms_api::{ApiFailure, WmsApi};
 use wms_contract::SignInRequest;
 use wms_storage::SqliteStore;
 
-#[tokio::main]
-async fn main() {
+pub async fn run() {
     let confirmed = std::env::var("WMS_ALLOW_WRITE_SMOKE")
         .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
     if !confirmed {

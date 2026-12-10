@@ -10,4 +10,4 @@ license.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-rust_decimal = { version = "1", features = ["serde", "serde-with-arbitrary-precision"] }
+rust_decimal.workspace = true

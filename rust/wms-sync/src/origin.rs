@@ -20,7 +20,7 @@ impl ServerOrigin {
         }
         // The URL parser lowercases scheme and host, removes a default port and
         // normalises an explicit trailing slash. Paths remain case-sensitive.
-        let mut url = reqwest::Url::parse(trimmed).map_err(|error| error.to_string())?;
+        let mut url = url::Url::parse(trimmed).map_err(|error| error.to_string())?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err("The server origin must be an absolute HTTP(S) URL.".into());
         }

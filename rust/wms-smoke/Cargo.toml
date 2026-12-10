@@ -15,46 +15,14 @@ serde_json.workspace = true
 chrono.workspace = true
 rust_decimal.workspace = true
 uuid.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest.workspace = true
 wms-storage.workspace = true
 wms-sync.workspace = true
-urlencoding = "2"
+urlencoding.workspace = true
 
-# Manual smokes against a real dev server: read parity, the QC evidence
-# lifecycle, welder register writes, and the three other register writes.
-
+# Manual smokes against a real dev server, consolidated into one CLI binary:
+#   wms-smoke parity | qc | qc-import | data-control-import |
+#             register | register-write | idempotency | cross-auth
 [[bin]]
 name = "wms-smoke"
 path = "src/main.rs"
-
-[[bin]]
-name = "wms-qc-smoke"
-path = "src/qc.rs"
-
-[[bin]]
-name = "wms-register-smoke"
-path = "src/register.rs"
-
-[[bin]]
-name = "wms-register-write-smoke"
-path = "src/register_write.rs"
-
-[[bin]]
-name = "wms-shadow-smoke"
-path = "src/shadow.rs"
-
-[[bin]]
-name = "wms-idempotency-smoke"
-path = "src/idempotency.rs"
-
-[[bin]]
-name = "wms-cross-auth-smoke"
-path = "src/cross_auth.rs"
-
-[[bin]]
-name = "wms-qc-import-smoke"
-path = "src/qc_import.rs"
-
-[[bin]]
-name = "wms-data-control-import-smoke"
-path = "src/data_control_import.rs"

@@ -132,8 +132,8 @@ pub trait SyncStore: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageFailure {
-    #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Storage(String),
     #[error("{0}")]
     Serialization(#[from] serde_json::Error),
     #[error("{0}")]

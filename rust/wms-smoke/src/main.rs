@@ -1,64 +1,100 @@
-use wms_api::WmsApi;
-use wms_contract::SignInRequest;
+//! Manual smoke CLI against a live WMS server.
+//!
+//! Consolidates the eight smoke suites into one binary so `--all-targets` links
+//! the client/storage dependency tree once instead of nine times.
+
+mod cross_auth;
+mod data_control_import;
+mod idempotency;
+mod parity;
+mod qc;
+mod qc_import;
+mod register;
+mod register_write;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmokeCommand {
+    Parity,
+    Qc,
+    QcImport,
+    DataControlImport,
+    Register,
+    RegisterWrite,
+    Idempotency,
+    CrossAuth,
+}
+
+impl SmokeCommand {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.unwrap_or("parity") {
+            "parity" | "read" => Ok(Self::Parity),
+            "qc" => Ok(Self::Qc),
+            "qc-import" => Ok(Self::QcImport),
+            "data-control-import" => Ok(Self::DataControlImport),
+            "register" => Ok(Self::Register),
+            "register-write" => Ok(Self::RegisterWrite),
+            "idempotency" => Ok(Self::Idempotency),
+            "cross-auth" | "auth" => Ok(Self::CrossAuth),
+            other => Err(format!(
+                "unknown smoke subcommand '{other}'. Expected one of: parity, qc, qc-import, data-control-import, register, register-write, idempotency, cross-auth"
+            )),
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
-    let base = std::env::var("WMS_API_URL").unwrap_or_else(|_| "http://127.0.0.1:5233".into());
-    let username = std::env::var("WMS_USERNAME").unwrap_or_else(|_| "admin".into());
-    let password = std::env::var("WMS_PASSWORD")
-        .expect("set WMS_PASSWORD to an authorized test account password");
-    let project = std::env::var("WMS_PROJECT").unwrap_or_else(|_| "SAMPLE-20261130".into());
+    let arg = std::env::args().nth(1);
+    if matches!(arg.as_deref(), Some("-h" | "--help" | "help")) {
+        println!(
+            "Usage: wms-smoke [parity|qc|qc-import|data-control-import|register|register-write|idempotency|cross-auth]"
+        );
+        return;
+    }
+    let command = match SmokeCommand::parse(arg.as_deref()) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    match command {
+        SmokeCommand::Parity => parity::run().await,
+        SmokeCommand::Qc => qc::run().await,
+        SmokeCommand::QcImport => qc_import::run().await,
+        SmokeCommand::DataControlImport => data_control_import::run().await,
+        SmokeCommand::Register => register::run().await,
+        SmokeCommand::RegisterWrite => register_write::run().await,
+        SmokeCommand::Idempotency => idempotency::run().await,
+        SmokeCommand::CrossAuth => cross_auth::run().await,
+    }
+}
 
-    let api = WmsApi::new(&base).expect("valid API URL");
-    let tokens = api
-        .sign_in(&SignInRequest {
-            username,
-            password,
-            device_label: Some("Rust parity smoke".into()),
-        })
-        .await
-        .expect("sign in");
-    assert_eq!(tokens.role, wms_contract::UserRole::Admin);
+#[cfg(test)]
+mod tests {
+    use super::SmokeCommand;
 
-    let projects = api.projects().await.expect("projects");
-    assert!(
-        projects.iter().any(|item| item.code == project),
-        "project {project} missing"
-    );
-    let dashboard = api.dashboard(&project).await.expect("dashboard");
-    assert_eq!(dashboard.project_code, project);
-    assert!(
-        dashboard.pipeline.total_joints > 0,
-        "sample project has no joints"
-    );
-    // The registers the Rust desktop lists. They are read-only, so a smoke run
-    // proves the DTO shapes still match without writing anything.
-    let materials = api.materials(&project, 1, 5).await.expect("materials");
-    assert!(materials.page_size == 5);
-    let drawings = api.drawings(&project, 1, 5).await.expect("drawings");
-    assert!(drawings.page_size == 5);
-    let welders = api.welders(1, 5).await.expect("welders");
-    assert!(welders.total >= 0);
-    let certificates = api.certificates(1, 5).await.expect("certificates");
-    assert!(certificates.total >= 0);
+    #[test]
+    fn defaults_to_parity_when_no_subcommand_is_given() {
+        assert_eq!(SmokeCommand::parse(None), Ok(SmokeCommand::Parity));
+    }
 
-    let production = api.production(&project, 1, 2).await.expect("production");
-    assert_eq!(production.items.len(), 2);
-    assert!(production.total >= dashboard.pipeline.total_joints);
-
-    let refreshed = api.refresh().await.expect("refresh");
-    assert_ne!(refreshed.access_token, tokens.access_token);
-    assert_ne!(refreshed.refresh_token, tokens.refresh_token);
-    api.logout().await.expect("logout");
-
-    println!(
-        "Rust read smoke OK: {} joints, dashboard {}, production page {}, registers m/d/w/c = {}/{}/{}/{}",
-        dashboard.pipeline.total_joints,
-        dashboard.project_code,
-        production.items.len(),
-        materials.total,
-        drawings.total,
-        welders.total,
-        certificates.total
-    );
+    #[test]
+    fn parses_every_supported_subcommand() {
+        let cases = [
+            ("parity", SmokeCommand::Parity),
+            ("qc", SmokeCommand::Qc),
+            ("qc-import", SmokeCommand::QcImport),
+            ("data-control-import", SmokeCommand::DataControlImport),
+            ("register", SmokeCommand::Register),
+            ("register-write", SmokeCommand::RegisterWrite),
+            ("idempotency", SmokeCommand::Idempotency),
+            ("cross-auth", SmokeCommand::CrossAuth),
+            ("auth", SmokeCommand::CrossAuth),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(SmokeCommand::parse(Some(input)), Ok(expected), "{input}");
+        }
+        assert!(SmokeCommand::parse(Some("shadow")).is_err());
+    }
 }

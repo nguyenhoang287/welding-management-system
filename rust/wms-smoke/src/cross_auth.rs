@@ -4,8 +4,7 @@
 
 use serde_json::Value;
 
-#[tokio::main]
-async fn main() {
+pub async fn run() {
     let reference =
         std::env::var("WMS_REFERENCE_URL").unwrap_or_else(|_| "http://127.0.0.1:5232".into());
     let rust = std::env::var("WMS_RUST_URL").unwrap_or_else(|_| "http://127.0.0.1:5233".into());

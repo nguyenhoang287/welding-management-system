@@ -12,11 +12,22 @@ pub struct SqliteStore {
     connection: Mutex<Connection>,
 }
 
+trait DbResult<T> {
+    fn db(self) -> Result<T, StorageFailure>;
+}
+
+impl<T> DbResult<T> for rusqlite::Result<T> {
+    fn db(self) -> Result<T, StorageFailure> {
+        self.map_err(|error| StorageFailure::Storage(error.to_string()))
+    }
+}
+
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageFailure> {
-        let connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA journal_mode=WAL;
+        let connection = Connection::open(path).db()?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS outbox (
                  id TEXT PRIMARY KEY,
@@ -45,7 +56,8 @@ impl SqliteStore {
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );",
-        )?;
+            )
+            .db()?;
         // A sync.db written by an older build has no conflict_json. CREATE TABLE
         // IF NOT EXISTS will not add it, so the column is added here: without it
         // every queue read fails, and the queue is exactly what must still work
@@ -68,13 +80,18 @@ impl SqliteStore {
         column: &str,
         kind: &str,
     ) -> Result<(), StorageFailure> {
-        let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .db()?;
         let existing = statement
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<Result<Vec<_>, _>>()?;
+            .query_map([], |row| row.get::<_, String>(1))
+            .db()?
+            .collect::<Result<Vec<_>, _>>()
+            .db()?;
         if !existing.iter().any(|name| name == column) {
             connection
-                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))
+                .db()?;
         }
         Ok(())
     }
@@ -116,11 +133,13 @@ impl SyncStore for SqliteStore {
         // unsent work without silently discarding an older change to make room.
         // rusqlite 0.43 no longer decodes COUNTA into usize directly; convert
         // from the signed SQLite integer so a negative value cannot wrap.
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
+                [],
+                |row| row.get(0),
+            )
+            .db()?;
         let count = usize::try_from(count).unwrap_or(usize::MAX);
         if count >= wms_sync::rules::MAX_QUEUE_LENGTH {
             return Err(StorageFailure::QueueFull(wms_sync::rules::MAX_QUEUE_LENGTH));
@@ -138,20 +157,22 @@ impl SyncStore for SqliteStore {
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
         // One count for the whole batch, then one transaction: a 200-row paste
         // used to pay 200 counts and 200 commits.
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE status != 'sent'",
+                [],
+                |row| row.get(0),
+            )
+            .db()?;
         let count = usize::try_from(count).unwrap_or(usize::MAX);
         if count.saturating_add(entries.len()) > wms_sync::rules::MAX_QUEUE_LENGTH {
             return Err(StorageFailure::QueueFull(wms_sync::rules::MAX_QUEUE_LENGTH));
         }
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction().db()?;
         for entry in &entries {
             insert_entry(&transaction, entry)?;
         }
-        transaction.commit()?;
+        transaction.commit().db()?;
         Ok(())
     }
 
@@ -160,9 +181,11 @@ impl SyncStore for SqliteStore {
             .connection
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
-        let mut statement = connection.prepare("SELECT id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at FROM outbox WHERE status != 'sent' ORDER BY created_at, id")?;
-        let rows = statement.query_map([], read_outbox_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let mut statement = connection
+            .prepare("SELECT id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at FROM outbox WHERE status != 'sent' ORDER BY created_at, id")
+            .db()?;
+        let rows = statement.query_map([], read_outbox_row).db()?;
+        rows.collect::<Result<Vec<_>, _>>().db()
     }
 
     async fn pending_by_keys(&self, keys: &[String]) -> Result<Vec<OutboxEntry>, StorageFailure> {
@@ -178,12 +201,14 @@ impl SyncStore for SqliteStore {
             "SELECT id, origin, resource_key, method, path, project_code, headers, body, status, attempts, next_retry_at, last_error, conflict_json, created_at \
              FROM outbox WHERE status != 'sent' AND resource_key IN ({placeholders}) ORDER BY created_at, id"
         );
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            params_from_iter(keys.iter().map(|key| key.as_str())),
-            read_outbox_row,
-        )?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let mut statement = connection.prepare(&sql).db()?;
+        let rows = statement
+            .query_map(
+                params_from_iter(keys.iter().map(|key| key.as_str())),
+                read_outbox_row,
+            )
+            .db()?;
+        rows.collect::<Result<Vec<_>, _>>().db()
     }
 
     async fn mark_sending(&self, id: &str) -> Result<(), StorageFailure> {
@@ -193,7 +218,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET status='sending', attempts=attempts+1 WHERE id=?1",
                 [id],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -204,7 +230,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET status='sent', last_error=NULL, next_retry_at=NULL WHERE id=?1",
                 [id],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -220,7 +247,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET status='failed', last_error=?2, next_retry_at=?3 WHERE id=?1",
                 params![id, error, next_retry_at.map(|at| at.to_rfc3339())],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -231,7 +259,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET status='pending', next_retry_at=NULL WHERE id=?1",
                 params![id],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -247,7 +276,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET status='conflict', last_error=?2, next_retry_at=NULL, conflict_json=?3 WHERE id=?1",
                 params![id, message, conflict_json],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -260,7 +290,8 @@ impl SyncStore for SqliteStore {
             .execute(
                 "UPDATE outbox SET body=?2, status='pending', attempts=0, next_retry_at=NULL, last_error=NULL, conflict_json=NULL WHERE id=?1",
                 params![id, body],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -268,7 +299,8 @@ impl SyncStore for SqliteStore {
         self.connection
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
-            .execute("DELETE FROM outbox WHERE id=?1", params![id])?;
+            .execute("DELETE FROM outbox WHERE id=?1", params![id])
+            .db()?;
         Ok(())
     }
 
@@ -301,12 +333,22 @@ impl SyncStore for SqliteStore {
                 },
             )
             .optional()
-            .map_err(Into::into)
+            .db()
     }
 
     async fn cache_put(&self, response: CachedResponse) -> Result<(), StorageFailure> {
-        self.connection.lock().map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
-            .execute("INSERT INTO cache(resource_key, body, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(resource_key) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at", params![response.resource_key, response.body, response.fetched_at.to_rfc3339()])?;
+        self.connection
+            .lock()
+            .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
+            .execute(
+                "INSERT INTO cache(resource_key, body, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(resource_key) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at",
+                params![
+                    response.resource_key,
+                    response.body,
+                    response.fetched_at.to_rfc3339()
+                ],
+            )
+            .db()?;
         Ok(())
     }
 
@@ -326,10 +368,12 @@ impl SyncStore for SqliteStore {
             pattern.push(ch);
         }
         pattern.push('%');
-        let dropped = connection.execute(
-            "DELETE FROM cache WHERE resource_key LIKE ?1 ESCAPE '\\'",
-            params![pattern],
-        )?;
+        let dropped = connection
+            .execute(
+                "DELETE FROM cache WHERE resource_key LIKE ?1 ESCAPE '\\'",
+                params![pattern],
+            )
+            .db()?;
         Ok(dropped)
     }
 
@@ -342,11 +386,14 @@ impl SyncStore for SqliteStore {
             .connection
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction().db()?;
         let sizes: Vec<(String, i64)> = transaction
-            .prepare("SELECT resource_key, length(body) FROM cache ORDER BY fetched_at DESC")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+            .prepare("SELECT resource_key, length(body) FROM cache ORDER BY fetched_at DESC")
+            .db()?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .db()?
+            .collect::<Result<Vec<_>, _>>()
+            .db()?;
         let mut kept = 0usize;
         let mut bytes = 0i64;
         for (key, size) in sizes {
@@ -356,10 +403,12 @@ impl SyncStore for SqliteStore {
                 kept += 1;
                 bytes += size;
             } else {
-                transaction.execute("DELETE FROM cache WHERE resource_key=?1", params![key])?;
+                transaction
+                    .execute("DELETE FROM cache WHERE resource_key=?1", params![key])
+                    .db()?;
             }
         }
-        transaction.commit()?;
+        transaction.commit().db()?;
         Ok(())
     }
 
@@ -371,7 +420,7 @@ impl SyncStore for SqliteStore {
                 row.get(0)
             })
             .optional()
-            .map_err(Into::into)
+            .db()
     }
 
     async fn meta_set(&self, key: &str, value: &str) -> Result<(), StorageFailure> {
@@ -382,7 +431,8 @@ impl SyncStore for SqliteStore {
                 "INSERT INTO sync_meta(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![key, value],
-            )?;
+            )
+            .db()?;
         Ok(())
     }
 
@@ -392,7 +442,8 @@ impl SyncStore for SqliteStore {
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
         connection
-            .execute_batch("DELETE FROM outbox; DELETE FROM cache; DELETE FROM sync_meta;")?;
+            .execute_batch("DELETE FROM outbox; DELETE FROM cache; DELETE FROM sync_meta;")
+            .db()?;
         Ok(())
     }
 }
@@ -490,7 +541,8 @@ fn insert_entry(connection: &Connection, entry: &OutboxEntry) -> Result<(), Stor
             entry.conflict_json.as_deref(),
             entry.created_at.to_rfc3339(),
         ],
-    )?;
+    )
+    .db()?;
     Ok(())
 }
 

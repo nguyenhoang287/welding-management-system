@@ -31,11 +31,28 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 # QC qualification ranges compare measured values against certificate bounds
-# (.NET decimal parity, e.g. 12.1 vs 12 must not drift). Keep it in ONE place
-# here; crates reference rust_decimal.workspace = true.
-rust_decimal = "1.43"
-# File codecs for the .NET-compatible import/export contract. Kept in one
-# crate so neither the server nor the core reaches into format details.
+# (decimal parity, e.g. 12.1 vs 12 must not drift). Keep features unified in ONE
+# place here so single-crate and workspace builds share one compiled artifact.
+rust_decimal = { version = "1.43", features = ["serde", "serde-float", "serde-with-arbitrary-precision"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
+url = "2"
+urlencoding = "2"
+base64 = "0.22"
+pbkdf2 = { version = "0.12", features = ["simple"] }
+rand = "0.9"
+subtle = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+tempfile = "3"
+# The POSTGRES half only, used directly instead of through the `sqlx` facade so
+# `sqlx-sqlite` is never dragged in alongside desktop `rusqlite`.
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "chrono", "uuid", "json", "rust_decimal"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["chrono", "uuid", "json", "rust_decimal"] }
+windows = "0.61"
+# File codecs for import/export and report generation. Kept in one crate so
+# neither the server nor the core reaches into format details.
 calamine = "0.39"
 rust_xlsxwriter = "0.104"
 # PDF text is shaped and measured with an embedded font, never a viewer's
@@ -54,6 +71,15 @@ wms-api = { path = "wms-api" }
 wms-sync = { path = "wms-sync" }
 wms-storage = { path = "wms-storage" }
 wms-ui = { path = "wms-ui" }
+
+# Keep dev backtraces useful for workspace code while stripping debuginfo from
+# ~300 third-party crates (Dioxus, WebView2, sqlx, printpdf, rusqlite, windows)
+# to cut debug target size and link-time RAM pressure.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
 
 # Keep release diagnostics reproducible without paying debuginfo in workshop
 # binaries. Thin LTO is enough to remove duplicate code while staying practical

@@ -489,7 +489,7 @@ impl ManagerService {
                 "--file",
             ])
             .arg(&temp_path)
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         if let Some(password) = environment {
             command.env("PGPASSWORD", password);
         }
@@ -614,7 +614,7 @@ impl ManagerService {
                 &target_database,
             ])
             .arg(&backup_path)
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         if let Ok(password) = std::env::var("PGPASSWORD") {
             command.env("PGPASSWORD", password);
         }
@@ -692,7 +692,7 @@ mod tests {
         let mut command = Command::new("ping.exe");
         command
             .args(["-n", "30", "127.0.0.1"])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         let started = Instant::now();
         let error = run_tool_with_timeout(command, "ping", Duration::from_millis(700))
             .expect_err("a 30-ping run must not be allowed to finish");
@@ -710,7 +710,7 @@ mod tests {
         let mut command = Command::new("cmd.exe");
         command
             .args(["/C", "exit 3"])
-            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         let status = run_tool_with_timeout(command, "cmd", TOOL_TIMEOUT).unwrap();
         assert_eq!(status.code(), Some(3), "the child's exit code must survive");
     }

@@ -20,8 +20,7 @@ use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 /// version and lands;</description></item>
 /// <item><description>a version-checked DELETE removes the row.</description></item>
 /// </list>
-#[tokio::main]
-async fn main() {
+pub async fn run() {
     let base = std::env::var("WMS_API_URL").unwrap_or_else(|_| "http://127.0.0.1:5233".into());
     let username = std::env::var("WMS_USERNAME").unwrap_or_else(|_| "admin".into());
     let password = std::env::var("WMS_PASSWORD")

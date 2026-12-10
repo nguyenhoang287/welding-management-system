@@ -15,15 +15,15 @@ thiserror.workspace = true
 reqwest.workspace = true
 # Shared, cheaply cloned request payloads: a 401 refresh retry must not copy a
 # multi-megabyte import body (reqwest already depends on it).
-bytes = "1"
+bytes.workspace = true
 tokio.workspace = true
 uuid.workspace = true
-urlencoding = "2"
+urlencoding.workspace = true
 chrono.workspace = true
 # Draining the outbox runs independent rows concurrently while one row's edits
 # stay ordered; `buffer_unordered` needs no extra runtime, just the stream.
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
+futures-util.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 wms-storage.workspace = true
