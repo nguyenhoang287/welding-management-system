@@ -17,7 +17,7 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 | **Manager** | Rust · panel quản trị, kho PostgreSQL `admin_*` |
 | **Luật** | `wms-core` — hàm thuần, không IO, server và manager dùng chung |
 | **Schema** | migration `0001`–`0042`, 61 bảng (60 nghiệp vụ + ledger) |
-| **Chất lượng** | **681 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
+| **Chất lượng** | **684 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` sạch |
 
 ## Phạm vi nghiệp vụ
 

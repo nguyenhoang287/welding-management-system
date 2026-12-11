@@ -60,8 +60,8 @@ idempotent), fail nếu probe DB bị skip, upload `wms-rust-win-x64`. Mọi scr
 server/desktop/test phải ẩn cửa sổ (`CreateNoWindow`/`WindowStyle Hidden`) — console nháy đã bị
 phàn nàn.
 
-Gate gần nhất (10/12/2026): workspace **681 PASS / 0 fail** (wms-server 198, wms-core 187,
-wms-desktop 144, wms-sync 36, wms-manager 32, wms-contract 26, wms-api 22, wms-file 16,
+Gate gần nhất (10/12/2026): workspace **684 PASS / 0 fail** (wms-server 200, wms-core 187,
+wms-desktop 145, wms-sync 36, wms-manager 32, wms-contract 26, wms-api 22, wms-file 16,
 wms-storage 13, wms-smoke 4, wms-ui 3), fmt/check/clippy/deny PASS; `verify-api.py` (112 path /
 150 operation) PASS ngày 10/12/2026. Cập nhật SỐ LIỆU test ở cả README và AGENTS.md khi thay đổi.
 

@@ -19,7 +19,7 @@ overwritten in place.
 | **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0042`, 61 tables (60 business + ledger) |
-| **Quality** | **681 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
+| **Quality** | **684 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
 
 ## What it covers
 
