@@ -4,8 +4,7 @@ param(
     [switch]$SkipSmoke
 )
 
-# The Rust-only gate. It deliberately does not probe or require a .NET server:
-# parity against the reference process is a separate, optional smoke command.
+# The Rust-only gate uses the same smoke CLI as local development.
 # Database tests must run against a real PostgreSQL, so WMS_TEST_CONNECTION is
 # mandatory — a skipped probe is not a passing gate.
 $ErrorActionPreference = 'Stop'
@@ -14,6 +13,10 @@ if ([string]::IsNullOrWhiteSpace($env:WMS_TEST_CONNECTION)) {
     throw 'WMS_TEST_CONNECTION is required so the database probes and the smoke server use the same PostgreSQL cluster.'
 }
 $manifest = Join-Path $root 'rust\Cargo.toml'
+$previousJobs = $env:CARGO_BUILD_JOBS
+$previousRustUrl = $env:WMS_RUST_URL
+$previousApiUrl = $env:WMS_API_URL
+$env:CARGO_BUILD_JOBS = '2'
 Push-Location $root
 $server = $null
 try {
@@ -21,9 +24,9 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & cargo check --manifest-path $manifest --workspace --all-targets
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & cargo test --manifest-path $manifest --workspace
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & cargo clippy --manifest-path $manifest --workspace --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & cargo test --manifest-path $manifest --workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $profile = $Configuration.ToLowerInvariant()
@@ -65,11 +68,11 @@ try {
         $psi.EnvironmentVariables['WMS_BIND'] = '127.0.0.1:5233'
         $psi.EnvironmentVariables['WMS_MIGRATIONS_DIR'] = (Join-Path $root 'db\migrations')
         $psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = 'true'
-        # Read-only smoke must not append export facts. Tests exercise export
-        # logging separately with an explicit capability in a scratch database.
-        $psi.EnvironmentVariables['WMS_ENABLE_EXPORT_LOGGING'] = 'false'
         $psi.EnvironmentVariables['RUST_LOG'] = 'wms_server=info'
+        # The two subcommands read different URL variables. Pin both to this
+        # process so a developer's exported API URL cannot redirect parity.
         $env:WMS_RUST_URL = 'http://127.0.0.1:5233'
+        $env:WMS_API_URL = $env:WMS_RUST_URL
         $server = [System.Diagnostics.Process]::Start($psi)
         $ready = $false
         for ($i = 0; $i -lt 100; $i++) {
@@ -82,19 +85,24 @@ try {
         }
         if (-not $ready) { throw 'Rust server did not become ready for the smoke tests.' }
 
-        # Read smoke never writes. Idempotency smoke rotates sessions of the
-        # authorized account and is clearly separated so a team can skip it.
-        & cargo run --manifest-path $manifest -p wms-smoke --bin wms-smoke
+        # CI checks the read-only catalogue. This instance also mounts writes.
+        & python (Join-Path $root 'scripts\verify-api.py') $env:WMS_RUST_URL --check-docs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & cargo run --manifest-path $manifest -p wms-smoke --bin wms-idempotency-smoke
+        & cargo run --manifest-path $manifest -p wms-smoke -- parity
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & cargo run --manifest-path $manifest -p wms-smoke -- idempotency
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    & (Join-Path $root 'rust\scripts\build-rust-release.ps1') -Configuration $profile
+    # The binaries above were built from this tree in one Cargo invocation.
+    & (Join-Path $root 'rust\scripts\build-rust-release.ps1') -Configuration $profile -SkipBuild
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host 'Rust-only gate passed; no .NET SDK or runtime is required.'
 }
 finally {
+    $env:CARGO_BUILD_JOBS = $previousJobs
+    $env:WMS_RUST_URL = $previousRustUrl
+    $env:WMS_API_URL = $previousApiUrl
     if ($server -and -not $server.HasExited) {
         Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
     }

@@ -32,7 +32,7 @@ overwritten in place.
 | Weld maps | Drawing and joint register (`weld_map_drawing_no` + `joint_no`), stage import |
 | Joint pipeline | Seven append-only stages: Cutting → Dimension (before) → Fit-up → Welding → Visual → NDT → Dimension (after) |
 | Two-party flow | Construction submits (`production.submit`), QC judges (`production.judge`); an accept moves the joint forward, a reject returns it to a named rework target |
-| QC Data Control | 19 endpoints of append-only evidence keyed by project, drawing number and joint number; holds, repairs, inspections and maker-checker approval |
+| QC Data Control | Append-only evidence keyed by project, drawing number and joint number; holds, repairs, inspections and maker-checker approval |
 | NDT | Requests and results tied to the joint |
 | Materials & drawings | Heat-number material register, allocations and issues, drawing revisions |
 | ITP | ITP documents, lines and sign-offs |
@@ -73,7 +73,7 @@ HTTP or SQL, and both the server and the manager read the same logic.
 | `wms-storage` | SQLite cache/outbox and local token store |
 | `wms-ui` | Design tokens and shared Dioxus components |
 | `wms-file` | XLSX / PDF / DOCX codecs |
-| `wms-desktop` | Dioxus desktop client; `grid.rs` is the shared grid engine |
+| `wms-desktop` | Dioxus client with routing in `app/`, controls in `ui/` and shared sheets in `grid/` |
 | `wms-server` | Axum API: auth, idempotency, audit, change feed, write gates |
 | `wms-manager` | Admin panel and server management |
 | `wms-smoke` | HTTP gates: parity, writes, QC, idempotency |
@@ -101,6 +101,8 @@ Requirements: Windows 10/11, Rust 1.100.0 (installed by `rustup` from
 ```powershell
 git clone https://github.com/nguyenhoang287/welding-management-system.git
 cd welding-management-system
+$env:CARGO_BUILD_JOBS = '2'
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP "wms-target-$PID"
 
 .\wms.ps1 doctor      # PostgreSQL, cargo and python are present
 .\wms.ps1 db init     # create the local PostgreSQL 17 cluster (once)
@@ -113,19 +115,12 @@ cd welding-management-system
 
 ### The first account
 
-A fresh database has no `app_user`, and every account route needs an Admin who
-is already signed in. Create that account once:
-
-```powershell
-# The password comes from the environment, never from argv.
-$env:WMS_BOOTSTRAP_PASSWORD = "<password>"
-dist\rust\server\wms-server.exe --bootstrap-admin admin
-Remove-Item Env:\WMS_BOOTSTRAP_PASSWORD
-```
-
-The command refuses to run when `org` or `app_user` already has rows, so it
-cannot overwrite a live install. The manager panel keeps a separate account
-table (`admin_user`), created with `wms-manager setup --username admin`.
+`.\wms.ps1 up` runs migrations and helps create the first Admin. For a packaged server,
+set `WMS_DATABASE_URL`, `WMS_MIGRATIONS_DIR` (the SQL directory) and `WMS_BOOTSTRAP_PASSWORD`
+in the environment before running `dist\rust\server\wms-server.exe --bootstrap-admin admin`.
+The command refuses to run if either org or app_user already contains rows. Clear the password
+variable afterwards. [Manager](docs/admin-panel.md) accounts are separate. Create the first
+one with `wms-manager setup --username admin`.
 
 ## Run the pieces by hand
 
@@ -155,12 +150,14 @@ out of the access log.
 
 ## Quality gates
 
+For documentation changes, `python scripts/check-baseline.py --quick` checks links, schema, workspace members and stated test totals without compiling. For code changes, set `WMS_TEST_CONNECTION` to a migrated PostgreSQL test database as described in [AGENTS.md](AGENTS.md), then run the full checks.
+
 ```powershell
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo deny --manifest-path rust/Cargo.toml --config deny.toml check
-cargo test --manifest-path rust/Cargo.toml --workspace -j 2
+cargo test --manifest-path rust/Cargo.toml --workspace -j 2 -- --nocapture
 python scripts/check-baseline.py
 ```
 
@@ -178,11 +175,13 @@ advisories, licences and sources.
 
 | Topic | File |
 |---|---|
-| API contract and endpoint table | `docs/api-contract.md` |
-| Roles, permissions and the admin panel | `docs/admin-panel.md` |
-| UI rules for a new desktop screen | `docs/desktop-ui-rules.md` |
-| Filling in the manager's Settings screen | `docs/manager-settings-guide.md` |
-| Desktop sync, cache and change feed | `docs/desktop-sync-plan.md` |
+| Agent guide and verification | [AGENTS.md](AGENTS.md) |
+| Migrations and ledgers | [db/AGENTS.md](db/AGENTS.md) |
+| API contract and endpoint table | [docs/api-contract.md](docs/api-contract.md) |
+| Roles, permissions and the admin panel | [docs/admin-panel.md](docs/admin-panel.md) |
+| UI rules for a new desktop screen | [docs/desktop-ui-rules.md](docs/desktop-ui-rules.md) |
+| Filling in the manager's Settings screen | [docs/manager-settings-guide.md](docs/manager-settings-guide.md) |
+| Desktop sync, cache and change feed | [docs/desktop-sync-rules.md](docs/desktop-sync-rules.md) |
 
 ## Status
 

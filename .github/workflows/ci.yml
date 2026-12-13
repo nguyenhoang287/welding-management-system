@@ -53,6 +53,12 @@ jobs:
         with:
           workspaces: rust
           key: ${{ runner.os }}-rust-${{ hashFiles('rust/Cargo.lock') }}
+      - name: check documentation before compiling
+        shell: pwsh
+        run: |
+          python -m unittest discover -s scripts/tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/check-baseline.py --quick
       - name: start a real postgresql 17
         shell: pwsh
         run: |
@@ -252,7 +258,7 @@ jobs:
           # that answers 500, or a protected route that answers 200 without a
           # token, fails the build.
           #
-          # The server runs read-only here (no WMS_ENABLE_WRITES): the probe
+          # The server runs read-only here (WMS_ENABLE_WRITES=false): the probe
           # only asks whether a route RESOLVES and refuses an anonymous
           # caller. Write routes are mounted by the flag, so they are absent
           # and are not probed — the write parity gate is the DB test suite.
@@ -290,7 +296,7 @@ jobs:
             # loudly here rather than inside the script.
             python --version
             if ($LASTEXITCODE -ne 0) { throw 'python is not available on this runner' }
-            python scripts/verify-api.py http://127.0.0.1:5233
+            python scripts/verify-api.py http://127.0.0.1:5233 --check-docs
             if ($LASTEXITCODE -ne 0) { throw "verify-api.py failed with exit code $LASTEXITCODE" }
           }
           finally {

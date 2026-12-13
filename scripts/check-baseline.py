@@ -1,18 +1,9 @@
-"""Check the baseline numbers in AGENTS.md, README.md and README.vi.md against the repo.
-
-The hand-written numbers drifted twice: AGENTS said migration 0024 / 57 tables
-while the tree was at 0025 / 59, and the test breakdown named six crates while
-the workspace had eleven. This script makes the prose accountable:
-
-  * migration id and table count are derived from db/migrations/*.sql;
-  * test counts are derived from cargo test --list, per crate;
-  * every number the docs state must equal the derived one.
-
-Run it after the test build (CI does); the per-crate --list then reuses the
-already-built harnesses. Exit code 1 means a doc line is stale.
-"""
+"""Check local documentation, schema and test counts. --quick never builds Rust."""
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import pathlib
 import re
 import subprocess
@@ -24,19 +15,42 @@ AGENTS = ROOT / "AGENTS.md"
 README = ROOT / "README.md"
 README_VI = ROOT / "README.vi.md"
 READMES = (README, README_VI)
-CRATES = [
-    "wms-api",
-    "wms-contract",
-    "wms-core",
-    "wms-desktop",
-    "wms-file",
-    "wms-manager",
-    "wms-server",
-    "wms-smoke",
-    "wms-storage",
-    "wms-sync",
-    "wms-ui",
-]
+
+
+def workspace_crates() -> list[str]:
+    # Use Cargo's own membership rules, including excludes and globs.
+    result = subprocess.run(
+        [
+            "cargo", "metadata", "--manifest-path", "rust/Cargo.toml",
+            "--format-version", "1", "--no-deps", "--locked",
+        ],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        raise SystemExit("Cannot read the Rust workspace with cargo metadata --locked.")
+    data = json.loads(result.stdout)
+    members = set(data["workspace_members"])
+    return sorted(p["name"] for p in data["packages"] if p["id"] in members)
+
+
+def check_links() -> list[str]:
+    """Check relative Markdown links only, without fetching external resources."""
+    errors = []
+    docs = [
+        AGENTS, *READMES, *ROOT.glob("docs/*.md"), *ROOT.glob("db/*.md"),
+        *ROOT.glob("rust/*/AGENTS.md"),
+    ]
+    for doc in docs:
+        for number, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), 1):
+            for link in re.findall(r"\]\(([^)\s]+)\)", line):
+                path = link.split("#", 1)[0]
+                if not path or re.match(r"^[a-z]+:|^//", path, re.I):
+                    continue
+                if not (doc.parent / path).exists():
+                    errors.append(f"{doc.relative_to(ROOT)}:{number}: missing link {path}")
+    return errors
 
 
 def sql_without_comments(text: str) -> str:
@@ -52,41 +66,38 @@ def schema_baseline() -> tuple[str, int]:
     text = sql_without_comments(
         "\n".join(path.read_text(encoding="utf-8") for path in files)
     )
-    creates = {
-        match.group(1).lower()
-        for match in re.finditer(
-            r"create\s+table\s+(?:if\s+not\s+exists\s+)?([a-z_][a-z0-9_]*)",
-            text,
-            re.I,
-        )
-    }
-    drops = {
-        match.group(1).lower()
-        for match in re.finditer(
-            r"drop\s+table\s+(?:if\s+exists\s+)?([a-z_][a-z0-9_]*)",
-            text,
-            re.I,
-        )
-    }
+    # Replay DDL in migration order. A later migration can reuse a dropped name.
+    tables: set[str] = set()
+    for verb, table in re.findall(
+        r"\b(create|drop)\s+table\s+(?:if\s+(?:not\s+)?exists\s+)?([a-z_][a-z0-9_]*)",
+        text,
+        re.I,
+    ):
+        if verb.lower() == "create":
+            tables.add(table.lower())
+        else:
+            tables.discard(table.lower())
     # schema_migration is created by the runner, not by a migration file.
-    return latest, len(creates - drops) + 1
+    return latest, len(tables) + 1
 
 
-def test_counts() -> dict[str, int]:
+def test_counts(crates: list[str]) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for crate in CRATES:
+    for crate in crates:
         result = subprocess.run(
             [
                 "cargo",
                 "test",
                 "--manifest-path",
                 "rust/Cargo.toml",
+                "--locked",
                 "-p",
                 crate,
                 "--",
                 "--list",
             ],
             cwd=ROOT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -148,36 +159,43 @@ def check_schema(latest: str, tables: int) -> list[str]:
             errors.append(
                 f"{doc.name} migration: says {stated}, tree has {latest}"
             )
-        for match in re.finditer(r"(\d+)\s+(?:bảng|tables)", text):
-            if int(match.group(1)) != tables:
+        values = re.findall(r"(\d+)\s+(?:bảng|tables)", text)
+        if not values:
+            errors.append(f"{doc.name}: missing table count")
+        for value in values:
+            if int(value) != tables:
                 errors.append(
-                    f"{doc.name} table count: says {match.group(1)}, tree has {tables}"
+                    f"{doc.name} table count: says {value}, tree has {tables}"
                 )
     return errors
 
 
-def check_tests(counts: dict[str, int]) -> list[str]:
+def check_tests(crates: list[str], counts: dict[str, int] | None = None) -> list[str]:
     errors: list[str] = []
-    total = sum(counts.values())
     agents = AGENTS.read_text(encoding="utf-8")
-
-    match = require(
-        r"workspace\s+\*\*(\d+) PASS / 0 fail\*\*",
+    breakdown = require(
+        r"workspace\s+\*\*(\d+) PASS / 0 fail\*\*\s*\(([^)]*)\)",
         agents,
-        "AGENTS.md test total",
+        "AGENTS.md test total and crate counts",
     )
-    if int(match.group(1)) != total:
-        errors.append(
-            f"AGENTS.md test total: says {match.group(1)}, tree has {total}"
-        )
-    for crate, count in counts.items():
-        match = re.search(rf"\b{re.escape(crate)}\s+(\d+)\b", agents)
-        if not match:
+    entries = re.findall(r"\b(wms-[\w-]+)\s+(\d+)\b", breakdown.group(2))
+    stated = {name: int(n) for name, n in entries}
+    if len(stated) != len(entries):
+        errors.append("AGENTS.md: duplicate crate count")
+    for crate in sorted(set(stated) - set(crates)):
+        errors.append(f"AGENTS.md test breakdown: unknown {crate}")
+    for crate in crates:
+        if crate not in stated:
             errors.append(f"AGENTS.md test breakdown: missing {crate}")
-        elif int(match.group(1)) != count:
-            errors.append(
-                f"AGENTS.md {crate}: says {match.group(1)}, tree has {count}"
-            )
+        elif counts is not None and stated[crate] != counts[crate]:
+            errors.append(f"AGENTS.md {crate}: says {stated[crate]}, tree has {counts[crate]}")
+
+    total = sum((stated if counts is None else counts).values())
+    source = "breakdown" if counts is None else "tree"
+    if int(breakdown.group(1)) != total:
+        errors.append(
+            f"AGENTS.md test total: says {breakdown.group(1)}, {source} has {total}"
+        )
 
     for doc in READMES:
         match = require(
@@ -187,30 +205,40 @@ def check_tests(counts: dict[str, int]) -> list[str]:
         )
         if int(match.group(1)) != total:
             errors.append(
-                f"{doc.name} test total: says {match.group(1)}, tree has {total}"
+                f"{doc.name} test total: says {match.group(1)}, {source} has {total}"
             )
     return errors
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--quick", action="store_true",
+        help="Check links, schema, crate names and stated totals without cargo test.",
+    )
+    args = parser.parse_args()
+    os.environ.setdefault("CARGO_BUILD_JOBS", "2")
     latest, tables = schema_baseline()
-    counts = test_counts()
-    total = sum(counts.values())
-    errors = check_schema(latest, tables) + check_tests(counts)
+    crates = workspace_crates()
+    errors = check_links() + check_schema(latest, tables)
+    # Fail on stale links or inconsistent totals before invoking test harnesses.
+    errors += check_tests(crates)
+    summary = f"migration {latest}, tables {tables}, crates {len(crates)}"
+    if not errors and not args.quick:
+        counts = test_counts(crates)
+        errors = check_tests(crates, counts)
+        summary += f", tests {sum(counts.values())}"
+    elif args.quick:
+        summary += " (quick check, Rust tests not counted)"
 
     if errors:
         print("baseline drift:")
         for error in errors:
             print(f"  - {error}")
-        print(
-            f"derived: migration {latest}, tables {tables}, "
-            f"tests {total} ({', '.join(f'{k} {v}' for k, v in counts.items())})"
-        )
+        print(f"derived: {summary}")
         return 1
 
-    print(
-        f"baseline ok: migration {latest}, tables {tables}, tests {total}"
-    )
+    print(f"baseline ok: {summary}")
     return 0
 
 

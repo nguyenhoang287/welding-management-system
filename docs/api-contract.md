@@ -1,18 +1,12 @@
-> **Lịch sử:** tài liệu này mô tả giai đoạn còn C#/.NET. Từ 01/12/2026 repo là Rust-only; xem `docs/dotnet-removed.md`.
+# Hợp đồng REST của WMS
 
-# Hợp đồng API (REST) — WMS Wave 0
+**Để biết một route đã triển khai chưa, xem bảng §6** và `GET /openapi/v1.json` của đúng server.
+[Router Axum](../rust/wms-server/src/routes/router.rs) quyết định đường dẫn, phương thức và chế độ ghi.
+Đối chiếu dữ liệu với [wms-contract](../rust/wms-contract/src/), handler và [test tích hợp](../rust/wms-server/tests/).
+Các đề xuất trong §3–4 hoặc phụ lục không có trong §6 chưa phải API cho client sử dụng.
 
-**Ngày:** 22/10/2026 (bản gốc) · **Cập nhật:** 25/11/2026 · **Trạng thái:** DRAFT — đang chờ review
-**Nguồn:** `plan-rebuild-wms-platform-2026-10-22.md` §3.1–§3.5 · `architecture.md` §2, §11 ·
-`plan-platform-v2-2026-09-29.md` §2.4 · `WMS.Domain` · `WMS.Application/Contracts`
-**Phạm vi:** API của hệ thống WMS **mới** (multi-user, server-first, PostgreSQL). Client hiện tại là desktop; browser/PWA chỉ còn trong archive, không phải hướng phát triển.
-
-> Tài liệu này là **hợp đồng giữa server và client**, không phải tài liệu kiểm thử. Mọi endpoint
-> dưới đây đều truy vết được về một bảng trong 40 bảng (§1 của plan) hoặc về một cơ chế đã nêu
-> ở §3.2/§3.4 của plan — cột **Nguồn** trong bảng tổng hợp (§6) cho biết endpoint đó phục vụ
-> bảng nào. Endpoint nào không có bảng gốc thì đã được đánh dấu bằng cơ chế, không phải bằng bảng.
-
----
+- Sửa API theo [hướng dẫn server](../rust/wms-server/AGENTS.md). Giữ mô tả nghiệp vụ và bảng §6 cùng commit.
+- Xem [luật nghiệp vụ](../rust/wms-core/AGENTS.md), [quyền](admin-panel.md), [đồng bộ](desktop-sync-rules.md) và [schema](../db/AGENTS.md) theo phần thay đổi.
 
 ## 0. Nguyên tắc bất di bất dịch
 
@@ -20,8 +14,8 @@
 |---|---|---|
 | P1 | **Server là nguồn sự thật duy nhất.** Không có replication, không tombstone, không `uid` toàn cục | Client không bao giờ tự quyết dữ liệu nào là "đúng". Change feed (§5.4) chỉ báo "có đổi" — nó không mang dữ liệu và không phải replication |
 | P2 | **Một cơ chế xung đột duy nhất: cột `version`** (optimistic concurrency) | Client luôn gửi `version` của dòng nó đang nhìn thấy |
-| P3 | **Không có chính sách merge.** Không bao giờ tự động trộn hai bản | 409 ⇒ client hiển thị "đã có người sửa" và để user chọn |
-| P4 | **Luật nghiệp vụ nằm ở `WMS.Domain`**, server và client gọi **cùng một bộ luật** | Client có thể hiển thị cảnh báo trước khi gửi, nhưng **server mới là nơi quyết định** |
+| P3 | **Không có chính sách merge.** Không bao giờ tự động trộn hai bản | `409 conflict` yêu cầu người dùng quyết định. Với `idempotency_key_reuse`, xem §1.7 |
+| P4 | **Luật nghiệp vụ nằm ở `wms-core`**, server và client gọi **cùng một bộ luật** | Client có thể hiển thị cảnh báo trước khi gửi, nhưng **server mới là nơi quyết định** |
 | P5 | **Sự kiện chỉ thêm dòng; dữ liệu chính dùng `version`** | Xem bảng phân loại ở §1.2 |
 | P6 | **`milestone` là server-only** — không có endpoint ghi cho client | Xem §3.8 |
 | P7 | **File phải lên server.** DB giữ `sha256` + kích thước, không giữ "đường dẫn trên đĩa người dùng" | Xem §4.3 |
@@ -32,12 +26,12 @@
 
 ### 1.1 Base path, định dạng, quy ước
 
-- Base path: **`/api/v1`**. Mọi endpoint trong tài liệu này bắt đầu bằng `/api/v1`.
+- Base path: **`/api/v1`**. Ngoại lệ là các probe hệ thống và OpenAPI ở §6.
 - Mã hoá: **UTF-8**. Request/response `Content-Type: application/json` (`charset=utf-8` là tuỳ chọn).
 - JSON: **camelCase** cho tên field (`qtyPlanned`, `weldedDate`, `clientOperationId`).
-  Giá trị **enum giữ nguyên chữ hoa chữ thường như trong `WMS.Domain`** (`Joint`, `InProgress`,
+  Giá trị **enum giữ nguyên chữ hoa chữ thường như trong `wms-contract`** (`Joint`, `InProgress`,
   `Accept`, `Pre-Qualified`, `HotWork`, `Passed`, `N/A`) — vì server và client dùng chung hằng số.
-- Ngày: **ISO-8601**. Ngày không có giờ → `yyyy-MM-dd` (đúng `CertRules.IsoFormat`).
+- Ngày: **ISO-8601**. Ngày không có giờ → `yyyy-MM-dd` (ngày thuần).
   Thời điểm → `yyyy-MM-ddTHH:mm:ssZ` (UTC).
 - Số: JSON number. Tiền tệ: `amount` là số + `currency` (ISO-4217, mặc định `VND`).
 - Mã/identifier trong path: `long` (`id`) hoặc slug (`{code}` dự án, `{sha256}` blob).
@@ -54,21 +48,12 @@
 
 ### 1.2 Hai mô hình ghi — phân loại theo từng bảng
 
-Đây là quyết định quan trọng nhất của hợp đồng, vì nó quyết định endpoint nào có `version`, endpoint
-nào không, và 409 xảy ra ở đâu. Cơ sở: plan §3.2 — *"Sự kiện: chỉ thêm dòng, không sửa dòng cũ"* /
-*"Dữ liệu chính: optimistic concurrency theo `version`"*.
+| Mô hình | Khi thay đổi | Ví dụ |
+|---|---|---|
+| A · Chỉ thêm | Ghi sự kiện mới. Không xung đột version. Lỗi nghiệp vụ trả 422, key dùng sai vẫn xử lý theo §1.7 | `joint_stage_event`, `qc_inspection_result`, `qc_hold_event`, `export_log` |
+| B · Kiểm tra phiên bản | Khi sửa hoặc xóa, gửi `version` đang thấy. Lệch phiên bản trả 409. Bảo toàn cột không có trong PATCH | `welder`, `certificate`, `drawing`, `material_item`, `task`, `project` |
 
-| Mô hình | Quy tắc | Bảng thuộc mô hình | Endpoint ghi |
-|---|---|---|---|
-| **A — Append-only** | Chỉ `POST`. Sửa một sự kiện đã xảy ra = **thêm dòng mới**; dòng mới nhất cho cùng khóa tự nhiên là trạng thái hiện tại. **Không có `version`, không bao giờ 409.** | `weld_event`, `ndt_result`, `quality_event`, `item_activity`, `export_log`, `qac_import_batch`, `qac_source_row`, `weld_map_row` | `POST` (và `POST …:import` cho bản hàng loạt) |
-| **B — Version-checked** | Mọi verb ghi được mở cho bảng đó (`POST` / `PATCH` / `DELETE`) đều mang `version` của dòng client đang nhìn thấy. Lệch ⇒ `409`. Xoá là **xoá mềm** (`deleted_at`, `deleted_by`) trên bảng cần truy vết. | `welder`, `certificate`, `assignment`, `register_entry`, `welder_employment`, `availability_block`, `training_record`, `attachment`, `item`, `drawing`, `item_drawing`, `material_item`, `material_allocation`, `permit`, `toolbox_talk`, `hse_event`, `itp_document`, `itp_line`, `itp_signoff`, `task`, `project` | đầy đủ CRUD |
-
-> **Hai ngoại lệ đã cân nhắc, ghi lại ở §7.2 để người khác xác nhận:**
-> `hse_event` (có cờ `closed` + `action` điền sau) và `itp_signoff` (bảng có
-> `UNIQUE(itp_line_id, item_id)` + `status` thay đổi được `Pending→Passed`) **không thể vừa
-> append-only vừa giữ ràng buộc hiện có**. Tài liệu này xếp chúng vào **mô hình B**.
->
-> **QC evidence layer (25/11/2026)** dùng mô hình A với bảng con/fact:
+> **Bằng chứng QC** dùng mô hình A với các bảng
 > `qc_inspection`, `qc_inspection_result`, `qc_inspection_defect`, `qc_repair`,
 > `qc_hold_event` — project-scoped, neo natural key weld map
 > `(project_id, weld_map_drawing_no, joint_no)`, **không** dùng `weld_map_row.id`.
@@ -78,7 +63,7 @@ nào không, và 409 xảy ra ở đâu. Cơ sở: plan §3.2 — *"Sự kiện:
 
 ### 1.3 Optimistic concurrency và hình dạng `409 Conflict`
 
-Mọi dòng thuộc mô hình B có cột `version INTEGER NOT NULL DEFAULT 1` (plan §3.1) và **luôn
+Mọi dòng thuộc mô hình B có cột `version INTEGER NOT NULL DEFAULT 1` và **luôn
 trả về `version` trong cả response list lẫn response chi tiết** — để client có thể `PATCH`
 thẳng từ dòng đang hiển thị mà không cần gọi `GET` lại.
 
@@ -246,8 +231,7 @@ Cơ chế server:
    body** — hash so sánh là hash của body, nên một replay serialize lại khác đi sẽ bị coi là
    key bị lạm dụng.
 6. Response từ chối không được replay: key bị bỏ claim để client sửa dữ liệu rồi gửi lại. Request
-   trùng key đang chạy nhưng chưa có response cũng nhận `409 idempotency_key_reuse`; client thử
-   lại đúng key sau khi request đầu kết thúc, không tạo key mới.
+   trùng key đang chạy nhưng chưa có response cũng nhận `409 idempotency_key_reuse`; client dừng tự động gửi lại và giữ lệnh để đối chiếu theo §5.1.
 
 `Idempotency-Key` phải là **UUID**, không phải timestamp — vì hai thiết bị có thể gửi cùng lúc.
 
@@ -258,8 +242,8 @@ là `409 idempotency_key_reuse`.
 
 ### 1.8 Envelope của response ghi — bám sát `MutationResult<T>`
 
-Server tái dùng đúng shape của `WMS.Application.Contracts.MutationResult<T>` để client và server
-nói cùng một ngôn ngữ (tên field giữ nguyên: `Outcome` → `outcome`, `FieldErrors` →
+Server tái dùng đúng shape của `MutationResult<T>` để client và server
+thống nhất tên trường (tên field giữ nguyên: `Outcome` → `outcome`, `FieldErrors` →
 `fieldErrors`, `UserMessage` → `userMessage`, `Warnings` → `warnings`, `RecoveryAction` →
 `recoveryAction`):
 
@@ -321,160 +305,78 @@ và audit cùng mất. Các action là `Created` / `ReexamRequested` / `HoldSet`
 
 ### 1.10 Health check — `/healthz` và `/readyz` (ngoài `/api/v1`, đã triển khai)
 
-Hai probe vận hành nằm **ngoài** `/api/v1` nên **không** tính vào bảng tổng hợp §6;
-mọi client nghiệp vụ không dùng chúng làm dữ liệu (client đồng bộ chỉ dùng
-`/readyz` làm ConnectivityMonitor — xem §5.4 và `desktop-sync-plan.md`):
+Hai probe nằm ngoài `/api/v1` và được tính trong bảng §6.
 
-```
-GET /healthz   → 200                         process sống; KHÔNG hứa gì về database
-GET /readyz    → 200 {"status":"ready"}      process sống VÀ PostgreSQL trả lời `SELECT 1`
-               → 503                         database không tới được
-```
+| Phương thức | Ý nghĩa | Phản hồi |
+|---|---|---|
+| `GET /healthz` | Process còn sống | 200, body rỗng |
+| `GET /readyz` | Server nhận request và PostgreSQL trả lời `SELECT 1` | 200 với `{"status":"ready"}`, hoặc 503 khi drain hay DB không sẵn sàng |
 
-- `/healthz` là liveness: .NET trả `{"status":"ok"}`, server Rust trả 200 với body
-  rỗng — client chỉ được quyết định theo **status code**, không parse body của liveness.
-- `/readyz` là readiness: 503 phải **không mang** connection string hay SQL error —
-  probe có thể chạm được từ VPN; lời giải thích nằm ở log server, không nằm trong body.
-  Cả hai server .NET và Rust đã cùng shape này (Rust parity 28/11/2026).
+Xem [handler](../rust/wms-server/src/routes.rs). Không trả chi tiết kết nối hoặc lỗi SQL trong probe.
 
 ---
 
 ## 2. Xác thực & phân quyền
 
-### 2.0 Ba phương thức, một bộ endpoint
+### 2.1 Tài khoản nội bộ
 
-Hệ thống có **một** bộ endpoint đăng nhập, và **phương thức** quyết định token trả về:
-
-| Phương thức | Ai dùng | Token | Trạng thái |
-|---|---|---|---|
-| **`Password`** (tài khoản nội bộ) | Máy không thuộc domain, khi chưa có OIDC | **Opaque** — chuỗi ngẫu nhiên 32 byte, lưu **dạng hash SHA-256** trong `auth_session` | **Đã làm** |
-| **`Oidc`** | Sau khi CNTT cấp Keycloak/Entra | **JWT** do IdP cấp | Chờ CNTT |
-| **`Windows`** | Máy thuộc domain (Negotiate/Kerberos) | Không có token riêng; identity do Windows xác nhận | Chờ IIS/Windows Auth |
-
-> **Vì sao tài khoản nội bộ dùng token OPAQUE chứ không phải JWT.**
-> JWT không thu hồi được tức thì: để vô hiệu một token đã phát ra thì phải có denylist —
-> mà denylist chính là một bảng session, chỉ khác hình thức. Với token opaque, việc
-> thu hồi là **xoá một dòng**, và việc "token này còn sống không" là một câu hỏi
-> trả lời được, không phải một phán đoán.
->
-> Ngoài ra, token opaque cho phép **xoay vòng refresh token** và **phát hiện dùng lại**
-> (xem `SessionRules.ShouldRevokeAllSessions`) — điều mà JWT không làm được mà không
-> cần denylist. Đổi lại: client phải gọi `/auth/refresh` thay vì tự kiểm chữ ký, và
-> client không tự đọc được vai trò trong token — nó hỏi `/api/v1/me`. Cả hai đều là
-> đánh đổi đã biết và đều được nói ra ở đây.
->
-> **Điều này là khác biệt thật với bản hợp đồng đầu tiên**, ghi vào đây để không ai
-> phải tự tìm ra: bản đầu mô tả JWT cho mọi phương thức.
-
-### 2.1 OIDC (mặc định, chờ CNTT)
-
-- Issuer: Keycloak (nếu CNTT có) hoặc ASP.NET Core Identity + OpenIddict (plan §3.5).
-- Access token: **JWT**, `aud = wms-api`, thời hạn đề xuất 15–30 phút (PWA cần refresh token).
-- Header: `Authorization: Bearer <access_token>`.
-- Claim bắt buộc trong token: `sub` (userId), `name`, `preferred_username`, `email`,
-  `role` (`Admin` | `Operator`), `org_id`, `project_codes` (danh sách dự án được phép).
-- `POST /api/v1/auth/login` — đổi authorization code (hoặc assertion do Windows cấp) lấy token.
-- `POST /api/v1/auth/refresh` — đổi refresh token lấy access token mới.
-- `POST /api/v1/auth/logout` — thu hồi refresh token (ghi vào `notification_history`? không —
-  vào bảng session của IdP).
-
-### 2.2 Windows Authentication (máy domain-joined)
-
-Máy tính trong domain dùng **Windows Authentication (Negotiate/Kerberos)** — giữ nguyên nguyên
-tắc *"không lưu mật khẩu trong ứng dụng"*. **Cùng một bộ endpoint**, không có API riêng.
-
-| Đường vào | Cơ chế | Token mang theo | Dùng khi nào |
-|---|---|---|---|
-| Trình duyệt trên máy domain-joined | IdP (Keycloak/Entra) nhận Kerberos → trả JWT; hoặc reverse proxy (IIS) xử lý Negotiate rồi chuyển identity vào header | `Bearer <JWT>` | **Khuyến nghị** — PWA không thể tự làm Negotiate từ JS |
-| Thick client trong domain | `Authorization: Negotiate <base64 Kerberos ticket>` | — | Client desktop trong LAN |
-| Web server trực tiếp | IIS + `Windows Authentication` module, ASP.NET Core `UseWindowsAuthentication()` | — | Khi chưa có IdP |
-
-Server map Windows identity → user `app_user` bằng claim `UPN`/`SID`; **người dùng chưa được map
-thì bị từ chối 403**, không tự tạo user — tránh mọi tài khoản domain thành người dùng WMS.
-
-> `GET /api/v1/me` trả `authentication.method` = `Password` | `Windows` | `Oidc` để client biết
-> đang ở luồng nào (hữu ích cho UI: ẩn nút "đổi mật khẩu" khi đang dùng Windows).
-
-### 2.4 Tài khoản nội bộ (đã làm)
-
-Đường vào bằng **tài khoản nội bộ** — không cần CNTT, không cần IdP. Đây là phương thức
-đầu tiên có thể chạy thật, và là phương thức mà `app_user.password_hash` được sinh ra để phục vụ.
+[Handler xác thực](../rust/wms-server/src/routes/auth.rs) dùng tài khoản ứng dụng trên PostgreSQL.
 
 | Endpoint | Việc | Ghi chú |
 |---|---|---|
 | `POST /api/v1/auth/login` | `{ username, password, deviceLabel? }` ⇒ token | Sai mật khẩu 5 lần ⇒ khoá 60 giây (`LoginPolicy`). Token trả về mang `orgId` của tài khoản |
 | `POST /api/v1/auth/refresh` | `{ refreshToken }` ⇒ token mới | **Xoay vòng**: token cũ hết hiệu lực ngay. Phiên lệch tổ chức với tài khoản bị từ chối |
 | `POST /api/v1/auth/logout` | kết thúc phiên của token | Không cần body |
-| `GET /api/v1/me` | ai tôi là, được làm gì | Trả `orgId` cùng các quyền cấp công ty đang áp dụng để client render; quyền dự án nằm trong `projects[].permissions` |
+| `GET /api/v1/me` | ai tôi là, được làm gì | Trả `orgId`, `projectCodes` và quyền cấp công ty trong `can`, xem §2.3 |
 | `GET /api/v1/users` | danh sách tài khoản | **Admin**, chỉ tài khoản cùng tổ chức |
 | `POST /api/v1/users` | tạo tài khoản | **Admin** |
 | `PATCH /api/v1/users/{id}` | sửa (tên, vai trò, khoá, dự án) | **Admin**; khoá ⇒ mọi phiên của tài khoản đó bị thu hồi |
 | `POST /api/v1/users/{id}/password` | đổi mật khẩu | Của chính mình thì không cần Admin; đổi xong mọi phiên bị thu hồi |
 | `GET /api/v1/users/{id}/sessions` | các phiên đang mở | Của chính mình thì không cần Admin |
 
-**Last-active Admin:** không thể hạ vai trò hoặc vô hiệu hoá Admin đang hoạt động cuối cùng **trong
-cùng tổ chức (`org_id`)**. API kiểm tra bằng `AppAccountRules.CanWeaken` và khóa toàn bộ hàng
-Admin đang hoạt động của tổ chức đó trong transaction để hai request đồng thời không cùng hạ
-Admin cuối cùng. Lỗi trả `422 rejected_by_rule`.
+Giữ Admin đang hoạt động cuối cùng trong từng org theo [luật tài khoản](../rust/wms-core/src/security/account_rules.rs).
+Đọc [quản trị](admin-panel.md) trước khi đổi vai trò, mật khẩu hay phiên.
+Admin ứng dụng đầu tiên dùng `wms-server --bootstrap-admin admin` với `WMS_BOOTSTRAP_PASSWORD`.
+`wms-manager setup` chỉ tạo SuperAdmin của manager.
 
-**Mật khẩu**: lưu bằng PBKDF2-HMAC-SHA256 600 000 vòng (`PasswordHasher`), **không bao giờ**
-ghi bản rõ. Đổi mật khẩu ⇒ **thu hồi mọi phiên**: một mật khẩu đổi mà token cũ vẫn sống
-không phải là đổi mật khẩu, mà là đổi tên.
+### 2.2 Vai trò và phạm vi dự án
 
-**Tài khoản đầu tiên** không tự tạo được: tạo bằng tay, một lần, trên máy chủ
-(`wms-manager setup --username <u>` — mật khẩu qua biến `WMS_MANAGER_PASSWORD`,
-hoặc tạo trong UI lần chạy đầu).
-Lý do: nếu tài khoản đầu tiên tự sinh, thì ai tới trước cũng chiếm được quyền quản trị.
-> **Lịch sử:** bản này từng hướng dẫn `dotnet run --project src/WMS.Server --
-> --create-admin`; lệnh đó không còn tồn tại (repo Rust-only từ 01/12/2026).
+- Tài khoản app có vai trò toàn cục `Admin` hoặc `Operator`. Vai trò dự án nằm trong `project_member`.
+- Tra mã dự án trong org hiện hành, loại bản ghi đã xóa trước khi xét quyền. Thiếu, ngoài org hoặc đã xóa trả 404. Thiếu membership hoặc quyền trong cùng org trả 403.
+- [Catalogue](../rust/wms-core/src/security/project_permissions.rs) quy định key có hiệu lực. `production.edit` để dành. Construction dùng `production.submit`, QC dùng `production.judge`. WPS dùng `wps.view` và `wps.edit`.
+- [permission_gate::ensure](../rust/wms-server/src/permission_gate.rs) kiểm tra phạm vi và quyền thao tác. QC dùng `quality.view`, `quality.edit` và `quality.approve` theo nghiệp vụ. Giữ luật maker-checker kể cả khi người dùng có quyền duyệt.
 
-**Phát hiện dùng lại token**: nếu một refresh token **đã được xoay** mà xuất hiện trở lại,
-đó là dấu hiệu token bị lấy trộm — mọi phiên của tài khoản đó bị thu hồi ngay
-(`SessionRules.ShouldRevokeAllSessions`). Một phiên bị thu hồi vì **đăng xuất** thì không
-dính — đó là client cũ, không phải trộm cắp.
+### 2.3 `GET /api/v1/me`
 
-### 2.3 Vai trò và phạm vi dự án
-
-- Vai trò: **`Admin`** / **`Operator`** — đúng `WMS.Domain.Security.UserRole`.
-- Quyền cấp công ty dùng **7 verb đóng** (`AccessRules`): `ManageUsers`, `ManagePeople`,
-  `ManageTasks`, `ExportSensitive`, `RestoreBackup`, `DeleteProject`, `ClearData`.
-  `Admin` có tất cả; `Operator` không có verb nào. `ManagePeople` bảo vệ ghi/import
-  welder và certificate; `ManageTasks` bảo vệ ghi task; `ExportSensitive` bảo vệ export
-  roster/certificate chứa dữ liệu cá nhân. Guard được gọi **trong service**, không chỉ ẩn nút.
-- **Phạm vi theo dự án**: mọi endpoint project-scoped kiểm tra user có trong `project_codes`
-  không. Ngoài phạm vi ⇒ `403 forbidden` (hoặc `404` nếu không được tiết lộ sự tồn tại).
-- Endpoint đọc công ty (`GET /welders`, `/certificates`, `/tasks`) yêu cầu đăng nhập,
-  không yêu cầu phạm vi dự án. Write/import/export theo bảng quyền ở trên.
-- **Permission key dự kiến:** `weldmap.edit`, `wps.view`, `wps.edit`, `people.view`,
-  `people.edit`, `task.view`, `task.edit`, `export.run` vẫn nằm trong catalogue để tương thích
-  dữ liệu cũ, nhưng chưa có endpoint thực thi. `ProjectPermissions.Allowed` từ chối các key này;
-  panel phải gắn nhãn “Dự kiến — chưa có endpoint thực thi”, không hứa quyền chỉ vì có checkbox.
-- **QC theo dự án:** mọi endpoint `/api/v1/projects/{code}/qc` đi qua
-  `ProjectsService.EnsureCanAccess` (thành viên dự án) rồi `EnsurePermission`. Quyền dùng đúng
-  catalogue `ProjectPermissions`: `quality.view` cho list inspections, list defects, list holds và
-  summary; `quality.edit` cho tạo request/result/defect/repair và set hold; `quality.approve` cho
-  release hold. Admin toàn cục bỏ qua theo `ProjectPermissions.Allowed`, người ngoài dự án, viewer
-  chỉ đọc hoặc editor không có `quality.approve` bị `403 forbidden` và không ghi fact/audit.
-
-### 2.4 `GET /api/v1/me`
+Ví dụ theo [MeBody và MeCapabilities](../rust/wms-server/src/routes/auth.rs) cho một Operator.
 
 ```json
 {
-  "userId": "u-102", "userName": "nva", "displayName": "Nguyễn Văn A", "email": "nva@company.vn",
-  "role": "Admin", "orgId": "org-1",
-  "projects": [ { "code": "P1234", "name": "Kết cấu nhà xưởng số 1", "role": "Operator" } ],
-  "permissions": ["ManageUsers", "ManagePeople", "ManageTasks", "ExportSensitive",
-    "RestoreBackup", "DeleteProject", "ClearData"],
-  "authentication": { "method": "Windows", "expiresAt": "2026-10-22T17:00:00Z" }
+  "id": 102,
+  "orgId": 1,
+  "username": "nva",
+  "displayName": "Nguyễn Văn A",
+  "role": "Operator",
+  "authenticationMethod": "Password",
+  "projectCodes": ["P1234"],
+  "can": {
+    "manageUsers": false,
+    "managePeople": false,
+    "manageTasks": false,
+    "exportSensitive": false,
+    "restoreBackup": false,
+    "deleteProject": false,
+    "clearData": false
+  }
 }
 ```
 
-`projects` là **danh sách dự án được phép** — client dùng nó để dựng bộ chọn dự án và để kiểm
-tra trước khi gọi endpoint project-scoped (tiết kiệm một vòng mạng trên điện thoại).
-
----
+`can` phản ánh quyền cấp công ty. Server trả các cờ này là true cho Admin.
+Client lấy danh sách hiển thị từ `GET /api/v1/projects`. Server kiểm tra quyền theo từng dự án ở §2.2.
 
 ## 3. Endpoint theo nhóm nghiệp vụ
+
+> Chỉ các cặp phương thức và đường dẫn trong §6 đã được đăng ký. Các phần mô tả khác giữ lại để tham khảo thiết kế.
 
 Quy ước dùng chung cho mọi nhóm:
 
@@ -490,7 +392,7 @@ Bảng: `welder` `certificate` `assignment` `register_entry` `welder_employment`
 `availability_block` `training_record` `attachment`
 
 Đọc danh sách/chi tiết chỉ cần đăng nhập. Mọi write/import welder hoặc certificate yêu cầu
-`ManagePeople`; mọi export roster/certificate yêu cầu `ExportSensitive` (§2.3).
+`ManagePeople`; mọi export roster/certificate yêu cầu `can.exportSensitive` (§2.3).
 
 | Method | Path | Query / Body chính | Response | Lỗi đặc thù |
 |---|---|---|---|---|
@@ -550,14 +452,9 @@ Bảng: `welder` `certificate` `assignment` `register_entry` `welder_employment`
 > `Expiring Soon` là **≤ 30 ngày** (`CertRules.ExpiringSoonDays`), tính theo **ngày
 > lịch địa phương** của máy chủ — không phải theo UTC.
 
-**Ghi chú port từ hệ thống cũ (đọc code app cũ, 22/10/2026):**
+**Khác biệt nghiệp vụ cần giữ khi thay đổi dữ liệu thợ và chứng chỉ**
 
-Những điều dưới đây là **hành vi thật** của app cũ, đọc từ
-`native/src/WMS.Infrastructure/Features/People/PeopleService.cs` và
-`Features/Certificates/CertificateService.cs`. Chúng được giữ lại, và những chỗ
-hệ thống mới **khác** thì nói rõ.
-
-| # | Hệ thống cũ | Hệ thống mới |
+| # | Hồ sơ trước đây | Cách xử lý |
 |---|---|---|
 | 1 | **Không có chức năng xoá thợ, cũng không có xoá chứng chỉ.** Không có method, không có nút; thợ bị vô hiệu bằng `status`, chứng chỉ bị vô hiệu bằng `superseded_by`. Cũng **không có** xoá mềm. | **Có** `DELETE`, theo §1.2 (mô hình B ⇒ xoá mềm + `version`). Đây là một **khả năng mới**, không phải port. Chặn bằng luật: thợ có mối hàn thì không xoá; chứng chỉ đã vào register dự án thì không xoá |
 | 2 | `valid_until` **không** do service tính — nó là input bắt buộc; **UI** điền `dateOfTest + 180 ngày`; service **kiểm** đúng 180 ngày, và **chỉ** khi origin ∈ {`New Qualified`, `Re-Qualified`} | **Server tính**: client gửi `validUntil` hoặc bỏ trống; bỏ trống thì server lấy `dateOfTest + 180 ngày` và ghi vào `warnings`. Gửi lệch ⇒ `422` với `validUntil` |
@@ -594,39 +491,13 @@ hệ thống mới **khác** thì nói rõ.
 - `register_entry.entryNo` **không** unique (số do client in ra giấy; khi trùng thì nối tiếp
   và cảnh báo — hành vi của `ExcelImportService`).
 
-### 3.2 Nhóm 2 — Bảng sản xuất trục `item`
+### 3.2 Dữ liệu sản xuất
 
-Bảng: `item` `item_activity` `weld_event`
+[Migration 0042](../db/migrations/0042_drop_deprecated_tables.sql) đã bỏ các bảng `item`, `item_activity` và `weld_event`. Dùng pipeline theo mối hàn ở §3.2b.
 
-| Method | Path | Query / Body chính | Response | Lỗi đặc thù |
-|---|---|---|---|---|
-| GET | `/api/v1/projects/{code}/items` | `status=`, `kind=`, `q=`, `system=`, `sort=`, `page` | list item + `activityCount`, `openActivityCount`, `weldCount` | — |
-| POST | `/api/v1/projects/{code}/items` | `{code, kind, systemRef, area, drawingNo, drawingRev, description, spec, qtyPlanned, status, folderRel}` | `201` + item | `unique_violation` trùng `code`; `rejected_by_rule` sai luật `ItemRules.Validate` |
-| GET | `/api/v1/items/{id}` | — | item + `activities[]` + `welds[]` + `progress` + `warnings[]` | — |
-| PATCH | `/api/v1/items/{id}` | `{version, …}` | item | `conflict` |
-| DELETE | `/api/v1/items/{id}` | `{version}` | `204` | `conflict`; xoá cascade `item_activity` + `weld_event` |
-| GET | `/api/v1/items/{id}/activities` | `kind=`, `status=` | list activity | — |
-| POST | `/api/v1/items/{id}/activities` | `{kind, ref, status, plannedDate, actualDate, actorId, notes}` | `201` + activity | `rejected_by_rule` (`ActivityKinds`/`ActivityStatuses` sai) |
-| GET | `/api/v1/items/{id}/welds` | `page` | list `weld_event` | — |
-| POST | `/api/v1/items/{id}/welds` | `{assignmentId, certId, wpsRevisionId, process, position, jointType, qty, consumable, preheatC, postweldHeatTreatment, weldedDate, result, notes}` | `201` + weld event | `rejected_by_rule` nếu `kind` không nhận weld; **cảnh báo** (không chặn) nếu chứng chỉ không hợp lệ tại ngày hàn |
-| GET | `/api/v1/projects/{code}/items/progress` | — | `{total, complete, hold, rejected, completionRate}` | `completionRate` = `null` khi `total = 0` (không phải 0, không phải 100) |
-| POST | `/api/v1/projects/{code}/items:import` | §4.1 | `201` | `import_failed` |
+### 3.2b Pipeline sản xuất theo mối hàn
 
-**Ghi chú:**
-
-- `item.kind` ∈ `Joint PipeSpool Beam Assembly Nozzle Part Csg`; chỉ `Joint` và `Nozzle` nhận weld
-  (`ItemKinds.AcceptsWeld`). Khác ⇒ `rejected_by_rule` (lỗi nhập liệu, không phải xung đột).
-- `item.code` được **chuẩn hoá** trước khi lưu (`ItemRules.NormalizeCode`: trim + gộp khoảng
-  trắng) ⇒ unique index trên cột thường, không cần `COLLATE NOCASE`.
-- `item.folderRel` phải là **đường dẫn tương đối**, không được chứa `..` — server từ chối.
-- **Một mối hàn = một `weld_event` + một `item_activity` loại `Weld`** (server tự sinh activity
-  kèm theo, client không gửi activity riêng).
-- `POST .../welds` là **append-only**: sửa kết quả hàn = `POST` mối hàn mới với `result` mới
-  (`Acceptable | Rejected | Repaired`).
-
-### 3.2b Nhóm 2b — Pipeline sản xuất theo mối hàn (bàn giao hai phe, 02/12/2026)
-
-Bảng: `joint_stage_event` (mô hình A — append-only, không `version`, không bao giờ 409)
+Bảng: `joint_stage_event` (mô hình A — append-only, không `version`, không xung đột version)
 
 **Bảy bước:** `Cutting` · `Dimension` (hiển thị "Dim Before Welding") · `FitUp` ·
 `Welding` · `Visual` · `NDT` · `DimensionAfterWelding` (hiển thị "Dim After Welding").
@@ -686,30 +557,11 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
   và ghi một dòng `export_log` (`discipline = 'JointProduction'`, `template` = format).
 - Change feed: entity `joint_stage_event`, append-only (mốc `created_at`, không có `deleted`).
 
-### 3.3 Nhóm 3 — NDT & chất lượng
+### 3.3 NDT và chất lượng
 
-Bảng: `ndt_result` `quality_event` `punch_item`
+Bảng `ndt_result` và `quality_event` đã được bỏ ở 0042. Dùng `qc_inspection_result` và `qc_repair` theo §3.3b.
 
-| Method | Path | Query / Body chính | Response | Lỗi đặc thù |
-|---|---|---|---|---|
-| GET | `/api/v1/projects/{code}/ndt-results` | `itemId=`, `method=RT\|UT\|MT\|PT\|VT\|PMI\|HT\|Other`, `result=`, `reportNo=`, `page` | list `ndt_result` | — |
-| GET | `/api/v1/ndt-results/{id}` | — | ndt result | — |
-| POST | `/api/v1/projects/{code}/ndt-results` | `{itemId, method, procedure, reportNo, result, acceptanceCode, clause, measurements…}` | `201` + ndt result | `unique_violation` (partial unique `report_no`) |
-| POST | `/api/v1/projects/{code}/ndt-results:import` | §4.1 | `201` | `import_failed` |
-| GET | `/api/v1/projects/{code}/quality-events` | `eventType=NDT\|Repair\|Reject\|Observation\|Other`, `welderId=`, `jointRef=`, `from=`, `to=` | list `quality_event` | — |
-| POST | `/api/v1/projects/{code}/quality-events` | `{welderId, jointRef, eventType, eventDate, …}` | `201` + quality event | `unique_violation` (`UNIQUE(welder_id, joint_ref, event_type, event_date)`) |
-| GET | `/api/v1/projects/{code}/punch-items` | `status=Open\|InProgress\|Closed\|Void`, `ndtResultId=`, `page` | list `punch_item` | — |
-| POST | `/api/v1/projects/{code}/punch-items` | `{ndtResultId, itemId, description, dueDate, owner, …}` | `201` + punch item | `unique_violation` (partial unique theo `ndt_result_id`) |
-| GET | `/api/v1/punch-items/{id}` | — | punch item | — |
-| PATCH | `/api/v1/punch-items/{id}` | `{version, status, …}` | punch item | `conflict` |
-| DELETE | `/api/v1/punch-items/{id}` | `{version}` | `204` | — |
-
-**Ghi chú:** `ndt_result.result` ∈ `Accept Pending Reject Repair Rework`; nhóm `Unresolved`
-(`Pending Reject Repair Rework`) làm item **chưa** hoàn thành, bất kể `item.status` nói gì
-(đây là điểm hai bản cũ từng lệch nhau — server phải dùng đúng `TraceRules.IsComplete`).
-Nếu RT bị Reject, mối hàn chỉ hoàn thành khi có lần sửa được Accept.
-
-### 3.3b Nhóm 3b — QC theo mối hàn (vertical slice API/lifecycle, 25/11/2026)
+### 3.3b QC theo mối hàn
 
 **Phạm vi đã hoàn thiện:** API + lifecycle server, màn QC trong Dioxus Desktop Rust
 (outbox/offline theo joint resource key), import/export Excel, job approval maker-checker,
@@ -911,19 +763,11 @@ Bảng: `material_item` `material_allocation` (thay cho `material_issue` cũ —
 theo field set của dự án (JSON, đối chiếu `EntityFieldSetRules`). Cột `mtc_blob_sha256` tồn tại
 trong DB nhưng CHƯA có API ghi — đính kèm file MTC là việc của tương lai, đừng code client theo nó.
 
-**Write pilot trên server Rust (28/11/2026):** `POST /api/v1/projects/{code}/materials`,
-`PATCH /api/v1/materials/{id}` và `DELETE /api/v1/materials/{id}` đã port sang
-`wms-server` — **duy nhất ba lệnh này**, và chỉ mount khi `WMS_ENABLE_WRITES=true`
-(mặc định flag thiếu/sai ⇒ server read-only, route vắng mặt khỏi router, POST khi
-tắt trả `405` với `Allow: GET,HEAD`). Semantics khớp .NET: transaction + audit cùng
-transaction (§1.9), version lệch ⇒ `409` kèm `conflict.current` (§1.3), trùng
-`heat_no` ⇒ `422 unique_violation` (D1), caller không thuộc dự án ⇒ `403`,
-project của org khác ⇒ `404`, idempotency scope method + path + body hash + user/org
-(§1.7). Import/export và allocations **chưa port** — chỉ .NET phục vụ; phần còn lại
-của contract (mọi endpoint khác) vẫn .NET là write owner duy nhất. Client không cần
-đổi gì: path/envelope/status giống hệt, server nào trả lời cũng vậy.
+Các route tạo, sửa, xóa và nhập vật tư chỉ có khi bật ghi. Đọc chi tiết, danh sách và xuất có trong cả hai chế độ.
+Xem [ghi vật tư](../rust/wms-server/src/materials/write.rs), [handler import](../rust/wms-server/src/routes/imports.rs) và [test](../rust/wms-server/tests/materials_write.rs).
+Giữ audit trong transaction, version theo §1.3 và idempotency theo §1.7.
 
-### 3.6 Nhóm 6 — ITP & nghiệm thu
+### 3.6 (đề xuất) Nhóm 6 — ITP & nghiệm thu
 
 Bảng: `itp_document` `itp_line` `itp_signoff`
 
@@ -946,7 +790,7 @@ Bảng: `itp_document` `itp_line` `itp_signoff`
 `Fabrication | HoldPoint | Witness | Review` — `HoldPoint` là điểm dừng bắt buộc, client nên
 hiển thị cảnh báo khi activity tương ứng chưa `Passed`.
 
-### 3.7 Nhóm 7 — HSE
+### 3.7 (đề xuất) Nhóm 7 — HSE
 
 Bảng: `permit` `toolbox_talk` `hse_event`
 
@@ -966,7 +810,7 @@ Bảng: `permit` `toolbox_talk` `hse_event`
 **Ghi chú:** HSE **không** gắn vào trục `item` (permit theo khu vực + thời gian, không theo mối
 hàn) — vì vậy không có endpoint nào ở nhóm này chứa `itemId`.
 
-### 3.8 Nhóm 8 — Nghiệm thu & thanh toán
+### 3.8 (đề xuất) Nhóm 8 — Nghiệm thu & thanh toán
 
 Bảng: `milestone`
 
@@ -991,7 +835,7 @@ Bảng: `milestone`
 
 Bảng: `task` `export_log` (+ `qac_import_batch`/`qac_source_row` đã ở §3.4)
 
-Đọc task chỉ cần đăng nhập; mọi write task yêu cầu `ManageTasks` (§2.3).
+Đọc task chỉ cần đăng nhập; mọi write task yêu cầu `can.manageTasks` (§2.3).
 
 | Method | Path | Query / Body chính | Response | Lỗi đặc thù |
 |---|---|---|---|---|
@@ -1180,7 +1024,7 @@ Quy tắc:
 - Muốn dùng mẫu khác: `PUT /api/v1/projects/{code}/register-template` (file `.xlsx` đã upload lên blob).
 - Weld Map dùng đúng luật này với `POST /api/v1/projects/{code}/weld-map:export`.
 
-### 4.3 Blob — lưu file, content-addressed
+### 4.3 (đề xuất) Blob — lưu file, content-addressed
 
 DB **không** chứa BLOB. Server lưu file trên file share theo `sha256`; DB giữ
 `sha256` + `sizeBytes` + `contentType` + `fileName`.
@@ -1234,7 +1078,7 @@ POST /api/v1/blobs/uploads/{uploadId}:complete
 dòng (vd. `attachment.blobSha256`, `drawing.fileBlobSha256`, `material_item.mtcBlobSha256`,
 `itp_signoff.evidenceBlobSha256`).
 
-### 4.4 Cảnh báo & thông báo — **do server gửi**
+### 4.4 (đề xuất) Cảnh báo & thông báo — **do server gửi**
 
 > **Khác biệt căn bản so với app cũ.** App cũ có timer cục bộ trong máy (`NotificationService`,
 > `notification_history`, kiểm tra mỗi lần mở app). Hệ thống mới **không** có timer cục bộ:
@@ -1273,119 +1117,24 @@ Shape của một alert:
 
 ---
 
-## 5. Hợp đồng cho app PWA
+## 5. Đồng bộ desktop
 
-Ba điều kiện ở plan §3.4 map thẳng thành ba cơ chế dưới đây:
+### 5.1 Hàng chờ ghi cục bộ
 
-| Plan §3.4 | Cơ chế |
-|---|---|
-| **C1** — phải là PWA | manifest + service worker (ngoài phạm vi API) |
-| **C2** — hàng chờ ghi + hàng chờ tải file | §5.1 (hàng chờ ghi) + §4.3 (chunked upload) |
-| **C3** — mọi file đính kèm phải lên server | §4.3 + §5.2 (cache tài liệu) |
+Dùng [quy tắc đồng bộ](desktop-sync-rules.md) cho thứ tự, retry, xử lý lỗi và kiểm tra UI.
+Khi server không trả lời, cùng một thao tác phải được gửi lại với đúng body và key theo §1.7.
+Không tự hợp nhất phiên bản. `409 conflict` cần người dùng xử lý, `409 idempotency_key_reuse` cần đối chiếu lệnh đã đóng gói.
 
-### 5.1 Hàng chờ ghi cục bộ (offline write queue)
+### 5.2 Cache đọc
 
-> **Trạng thái 27/10/2026 — đã triển khai cho DESKTOP.** Hàng chờ nằm trong
-> `WMS.Web.UI/Services/Sync/SyncService.cs`, kho là `ISyncStore`; desktop hiện thực bằng
-> **SQLite** (`%LOCALAPPDATA%\WMS\sync.db`), web đăng ký `NullSyncStore` (không lưu gì) và
-> giữ nguyên hành vi online-only. Đặc tả dưới đây là hợp đồng CHUNG; phần IndexedDB cho PWA
-> vẫn là việc của W3-02. Chi tiết triển khai: [`desktop-sync-plan.md`](./desktop-sync-plan.md).
+Dùng cache theo origin, chỉ fallback khi lỗi đường truyền. Mọi phản hồi HTTP từ server được chuyển về UI.
+Xem [cached_get](../rust/wms-api/src/outbox.rs) và [invalidate_for](../rust/wms-sync/src/cache_keys.rs).
 
-App giữ hàng chờ trong kho cục bộ của host — **SQLite** trên desktop, **IndexedDB**
-(`db: wms`, `store: outbox`) trên PWA. Khi mất mạng, thao tác ghi **không** bị ném đi mà được
-xếp vào hàng chờ; khi có mạng, app gửi lại.
+### 5.3 File
 
-**Bản ghi hàng chờ (mỗi mục = MỘT thao tác ghi):**
+Import, export và tải nội dung file cần kết nối với server. Xem [client file](../rust/wms-api/src/files.rs).
 
-```ts
-type OutboxEntry = {
-  clientOperationId: string;   // UUID v4 — khoá idempotent
-  method: "POST" | "PATCH" | "DELETE";
-  path: string;                // vd. "/api/v1/projects/P1234/items/412"
-  body: unknown;               // JSON, đã kèm "version" của lúc xếp hàng
-  createdAt: string;           // ISO
-  attempts: number;
-  state: "pending" | "sending" | "done" | "failed";
-  lastError?: { code: string; message: string };
-  baseVersion?: number;        // version lúc client đọc dòng
-};
-```
-**Quy tắc bắt buộc:**
-
-1. **Mỗi mục mang `clientOperationId` (UUID)**. Header `Idempotency-Key: <clientOperationId>`
-   kèm mọi request. **Gửi lại không tạo trùng** — server trả response cũ + `Idempotent-Replay: true`.
-2. **Thứ tự gửi: FIFO theo `createdAt`**, trong từng tài nguyên. Vì server là nguồn sự thật và
-   mọi ghi đều có `version`, thứ tự sai sẽ ra `409` chứ không làm hỏng dữ liệu.
-3. **Mỗi mục hàng chờ ánh xạ đúng MỘT endpoint.** Bảng ánh xạ:
-
-   | Thao tác trong app | Method + Path | Ghi chú |
-   |---|---|---|
-   | Ghi NDT kèm ảnh | `POST /api/v1/projects/{code}/ndt-results` | ảnh upload **trước** qua `POST /api/v1/blobs` (mô hình chunk) rồi mới POST dòng |
-   | Ghi mối hàn | `POST /api/v1/items/{id}/welds` | |
-   | Ghi hoạt động | `POST /api/v1/items/{id}/activities` | |
-   | Sửa trạng thái món | `PATCH /api/v1/items/{id}` | body kèm `version` |
-   | Đăng ký chứng chỉ | `POST /api/v1/projects/{code}/register-entries` | |
-   | Ký ITP | `POST /api/v1/projects/{code}/itp-signoffs` | |
-   | Nhập Excel | `POST /api/v1/projects/{code}/items:import` | **phải** chạy qua chunk upload rồi import bằng `fileBlobSha256` |
-   | Chụp ảnh hiện trường | `POST /api/v1/blobs/uploads` (+`:complete`) | xem §5.3 |
-
-4. **Upload file là một mục hàng chờ riêng**, phải **hoàn tất trước** mục ghi dòng tham chiếu nó.
-   Nếu chưa xong ⇒ mục ghi dòng phải **chờ**, không được gửi với `sha256` chưa có.
-5. **Xử lý `409` khi replay:** chỉ `error.code == "conflict"` mới đưa mục hàng chờ vào
-   trạng thái `Conflict`, kèm `error.conflict.current` để UI hiện “đã có người sửa” và cho user
-   chọn *ghi đè* (đọc `current.version` rồi gửi lại) hoặc *bỏ qua*. **Không tự merge.**
-   `idempotency_key_reuse` không có `conflict.current`: **không** mở “Keep mine”, không
-   ghi `conflict_json` và không tự đổi `Idempotency-Key`. Client hiện tại xử lý khác nhau:
-   desktop .NET giữ `Pending` với backoff ngắn (có thể là request đầu còn đang chạy), chuyển
-   `failed` khi quá 50 lần; desktop Rust đánh dấu `failed` ngay. Cả hai đều chặn các entry
-   sau trên cùng `resource_key` cho tới khi người dùng kiểm tra/reconcile với server.
-6. **Retry:** lỗi mạng / timeout / 408 / 425 / 429 / 5xx ⇒ backoff **1s → 5s → 15s → 60s → 5 phút**
-   (`SyncRules.NextAttemptDelay`), tối đa 50 lần rồi chuyển `failed` để người dùng xem.
-   Lỗi 4xx khác (trừ `conflict`) ⇒ `failed`, **không** thử lại mù — cần người dùng sửa.
-7. **Không bao giờ xoá mục hàng chờ khi chưa chắc server đã nhận.** Chỉ xoá khi nhận 2xx
-   (hoặc 2xx replay) **hoặc** khi server trả 404 cho chính thao tác đó (đã bị ai xoá).
-8. `clientOperationId` được sinh **một lần** khi xếp hàng và **giữ nguyên** qua mọi lần gửi lại.
-
-### 5.2 Cache tài liệu đã mở (Cache Storage API)
-
-App cache blob đã mở để **đọc lại khi mất mạng** (plan C3).
-
-- Dùng **Cache Storage API** (không phải IndexedDB) cho **nội dung file**:
-  - Tên cache: `wms-blobs-v1`.
-  - Key: **chính URL** `GET /api/v1/blobs/{sha256}`.
-  - Chỉ cache response `200` có `Content-Type` bắt đầu bằng `image/`, `application/pdf`,
-    `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` (và `text/plain`).
-- **Điều kiện bắt buộc:** chỉ cache khi **fetch thành công** ⇒ tức user **có quyền đọc** blob đó.
-  Không cache 403/404.
-- **Quy tắc xoá cache:**
-  1. **LRU theo người dùng**: client ghi `lastAccessedAt` vào index trong IndexedDB
-     (`store: blobCacheIndex`, key = `sha256`). Khi tổng dung lượng vượt **200 MB** hoặc
-     vượt **500 entry**, xoá entry có `lastAccessedAt` cũ nhất cho tới khi còn dưới ngưỡng.
-  2. **Server nói file không còn**: khi `HEAD /api/v1/blobs/{sha256}` trả `404` (file bị dọn
-     trên server), client **xoá** entry cache tương ứng.
-  3. **Logout / đổi user**: xoá **toàn bộ** `wms-blobs-v1` và `blobCacheIndex` — dữ liệu của
-     người trước không được đọc lại bởi người sau.
-  4. Xoá cache **không** làm mất dữ liệu: blob luôn còn trên server, chỉ mất bản sao cục bộ.
-- **Không cache** response JSON của API (chứa dữ liệu nghiệp vụ và dữ liệu kiểm soát quyền).
-  Muốn đọc lại khi offline thì dùng **read-model cục bộ** trong IndexedDB (tuỳ chọn), gắn
-  `fetchedAt` và cờ `stale`; mọi màn hình phải hiển thị "dữ liệu cũ từ <giờ>".
-- `sha256` là khoá bất biến ⇒ **cache hit là cache đúng**, không cần kiểm tra lại nội dung.
-  Nhưng nếu server cho phép xoá file thì bắt buộc revalidate theo quy tắc 2.
-
-### 5.3 Camera
-
-- PWA dùng `<input type="file" accept="image/*" capture="environment">` (mở camera sau).
-  Không dùng `getUserMedia` để chụp — thuận tiện hơn trên điện thoại cũ, màn hình nhỏ, đeo găng tay.
-- Ảnh nén **phía client** trước khi upload (JPEG, cạnh dài ≤ 1 600 px, chất lượng ~0.8) —
-  giảm số byte truyền trong mạng yếu. **Hash `sha256` phải tính trên bytes thực sự gửi đi.**
-- Upload qua **luồng chunk 4 MB** (§4.3). Ảnh NDT hiện trường thường < 4 MB ⇒ đi qua
-  `POST /api/v1/blobs` một lần là đủ; file lớn thì tự động chia chunk.
-- Server kiểm tra **magic bytes** (ảnh nhận theo magic bytes) — ảnh HEIC từ iPhone phải được
-  chuyển JPEG ở client, nếu không server sẽ trả `422`.
-- Sau khi có `sha256`, client ghi vào dòng nghiệp vụ (`ndt_result.evidenceBlobSha256`,
-  `itp_signoff.evidenceBlobSha256`, `attachment.blobSha256`).
-
-### 5.4 Change feed — "từ lúc tôi đọc, có gì đổi?" (đã triển khai 27/10/2026)
+### 5.4 Change feed
 
 Client giữ bản chụp những màn đã xem (§5.1) nên phải biết bản chụp đó đã cũ. Hai endpoint
 **chỉ đọc**, trả về **thông báo** chứ không trả dữ liệu:
@@ -1421,18 +1170,17 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
    được đọc riêng với `LIMIT`, danh sách gộp bị cắt ở `limit`, nên clock nằm TRƯỚC những hàng
    mà nhát cắt đã bỏ — dùng nó là nhảy qua đuôi backlog vĩnh viễn. `updated_at` là `now()` lúc
    **bắt đầu** transaction; một transaction mở trước lần hỏi trước có thể commit sau nó, nên
-   client lùi stamp **2 phút** (`SyncOptions.ChangeCursorOverlap`) **lúc GỬI**, không lưu giá
+   client lùi stamp **2 phút** **lúc GỬI**, không lưu giá
    trị đã lùi (lùi rồi lưu là mỗi lượt trôi ngược 2 phút).
 4. **`hasMore: true`** nghĩa là trang bị cắt: hỏi tiếp bằng **`cursor: nextCursor`**, `since`
-   giữ nguyên. Client lặp tới khi `hasMore: false` rồi mới ghi cursor đã lưu. Drain chạm trần
-   `MaxFeedPages` khi vẫn `hasMore` ⇒ **giữ cursor cũ** (những entry đã xoá cache vẫn áp, nhưng
+   giữ nguyên. Client lặp tới khi `hasMore: false` rồi mới ghi cursor đã lưu. Nếu ngừng đọc khi vẫn `hasMore` ⇒ **giữ cursor cũ** (những entry đã xoá cache vẫn áp, nhưng
    không được tuyên bố đã đọc hết backlog).
 5. **Thiếu `since` = "từ bây giờ"**, không phải "từ đầu": trả `changes: []` và `serverTime`,
    để lần hỏi đầu tiên của một máy mới không kéo cả lịch sử về.
 6. **`cursor` không đúng định dạng ⇒ 400 `validation_failed`.** Đoán một biên giới lạ là bỏ
    sót hoặc lặp hàng mà client không thể biết cái nào.
 7. **Quyền:** feed cấp công ty chỉ cần đăng nhập (giống mọi endpoint trên các bảng đó). Feed
-   cấp dự án đi qua `EnsureCanAccess` **và** lọc theo `drawing.view` / `material.view` /
+   cấp dự án đi qua `ensure_can_access` **và** lọc theo `drawing.view` / `material.view` /
    `weldmap.view` / `production.view` / `quality.view`: entity người dùng không được xem thì
    **bỏ qua**, không 403 cả request.
 8. **QC change feed:** năm entity `qc_inspection`, `qc_inspection_result`,
@@ -1452,334 +1200,194 @@ GET /api/v1/projects/{code}/changes?since=<ISO-8601 UTC>&cursor=<opaque>&limit=<
    ngay cả khi cursor nằm giữa thời điểm prepare và approve.
 10. Feed **không phải** replication. Nó không thay thế endpoint nào, không dựng lại được dữ
     liệu, và P1 (§0) vẫn nguyên: server là nguồn sự thật duy nhất.
-11. **Server Rust parity (28/11/2026):** `wms-server` phục vụ cả hai endpoint với cùng
-    wire shape và cùng luật scope — feed cấp công ty chỉ cần đăng nhập và có **org
-    fence** (hàng của org khác không bao giờ xuất hiện, khớp filter `org_id` của .NET).
-    Feed cấp dự án phải **lookup dự án theo `code + org_id + deleted_at IS NULL`
-    trước** membership/permission: cross-org, thiếu hoặc đã xoá ⇒ **404**; cùng org
-    nhưng không phải thành viên ⇒ **403**. Sau khi đã xác định được phạm vi dự án,
-    **lọc per-entity** theo quyền view (entity không được xem bị bỏ qua, không 403 cả
-    request). SQL của feed phải JOIN `project` và kiểm tra `p.org_id` — `project.code`
-    duy nhất toàn hệ thống nên chỉ `WHERE code` có thể lộ id/timestamp của dự án
-    thuộc tổ chức khác. Cursor là keyset `v1|ticks|tableOrder|id` mã hoá base64url với
-    `ticks` là .NET `DateTime.Ticks` (100 ns từ 0001-01-01 UTC, KHÔNG phải Unix epoch) —
-    hai server ghi vào cùng client store trong giai đoạn strangler, nên cursor do .NET
-    phát phải đọc được bởi Rust và ngược lại; trang bị cắt đặt tên **hàng cuối cùng đã
-    gửi**, trang đủ đặt tên clock. Client không phân biệt server nào trả lời feed.
----
+11. Feed công ty và dự án giới hạn theo org. Với dự án, xác minh `code + org_id + deleted_at IS NULL` trước membership. Loại entity không có quyền xem sau khi xác định phạm vi. Giữ thứ tự bảng của [catalogue](../rust/wms-server/src/changes/catalogue.rs) ngay cả khi lọc quyền.
+    Cursor `v1|ticks|tableOrder|id` mã hóa base64url không padding. Ticks tính theo đơn vị 100 ns từ 0001-01-01 UTC.
 
-## 6. Bảng tổng hợp — mọi endpoint (checklist implement)
+## 6. Bảng endpoint của server Rust
 
-`{code}` = mã dự án (không phân biệt hoa thường) · `{id}` = id số · `{sha256}` = hash hex ·
-`{kind}` = loại template · `{reportKey}` = loại báo cáo · `{alertKey}` = khoá cảnh báo ổn định ·
-`{uploadId}` = id phiên upload.
+[verify-api.py](../scripts/verify-api.py) đọc OpenAPI sau khi server khởi động. Cột phương thức ghi rõ các thao tác trên từng đường dẫn. Khi bật ghi, dùng cả hai bảng.
+`WMS_ENABLE_WRITES=false|0|no` chỉ giữ bảng đầu. Đăng nhập, làm mới và đăng xuất vẫn có mặt.
 
-| # | Method | Path | Mô tả 1 dòng | Nhóm | Nguồn (bảng/cơ chế) |
-|---|---|---|---|---|---|
-| 1 | POST | `/api/v1/auth/login` | Đổi code/assertion OIDC → access token | Auth | plan §3.2 |
-| 2 | POST | `/api/v1/auth/refresh` | Đổi refresh token → access token mới | Auth | plan §3.2 |
-| 3 | POST | `/api/v1/auth/logout` | Thu hồi refresh token | Auth | plan §3.2 |
-| 4 | GET | `/api/v1/me` | User + vai trò + phạm vi dự án + quyền | Auth | plan §3.2 |
-| 5 | GET | `/api/v1/projects` | Danh sách dự án user được phép | Auth | `project` |
-| 6 | GET | `/api/v1/projects/{code}` | Chi tiết dự án (code, name, client, template, rev) | Auth | `project` |
-| 7 | PATCH | `/api/v1/projects/{code}` | Sửa thông tin dự án | Auth | `project` |
-| 8 | GET | `/api/v1/projects/{code}/progress` | Roll-up tiến độ toàn dự án | Auth | `item` |
-| 9 | GET | `/api/v1/projects/{code}/register-template` | Metadata mẫu register | Nhóm 9 | `project.register_template` |
-| 10 | PUT | `/api/v1/projects/{code}/register-template` | Đặt mẫu register mới (từ blob) | Nhóm 9 | `project.register_template` |
-| 11 | GET | `/api/v1/welders` | Danh sách thợ (công ty) | Nhóm 1 | `welder` |
-| 12 | POST | `/api/v1/welders` | Thêm thợ | Nhóm 1 | `welder` |
-| 13 | GET | `/api/v1/welders/{id}` | Hồ sơ thợ + chứng chỉ rút gọn | Nhóm 1 | `welder` |
-| 14 | PATCH | `/api/v1/welders/{id}` | Sửa thợ (version) | Nhóm 1 | `welder` |
-| 15 | DELETE | `/api/v1/welders/{id}` | Xoá mềm thợ (version) | Nhóm 1 | `welder` |
-| 16 | GET | `/api/v1/welders/{id}/certificates` | Chứng chỉ của một thợ | Nhóm 1 | `certificate` |
-| 17 | POST | `/api/v1/welders/{id}/certificates` | Thêm chứng chỉ | Nhóm 1 | `certificate` |
-| 18 | GET | `/api/v1/certificates` | Tra cứu chứng chỉ (lọc status, ngày hết hạn) | Nhóm 1 | `certificate` |
-| 19 | GET | `/api/v1/certificates/{id}` | Chi tiết chứng chỉ | Nhóm 1 | `certificate` |
-| 20 | PATCH | `/api/v1/certificates/{id}` | Sửa chứng chỉ (version) | Nhóm 1 | `certificate` |
-| 21 | DELETE | `/api/v1/certificates/{id}` | Xoá chứng chỉ (version) | Nhóm 1 | `certificate` |
-| 22 | GET | `/api/v1/certificates/{id}/standing` | Trạng thái chứng chỉ tại một ngày | Nhóm 1 | `certificate` |
-| 23 | GET | `/api/v1/welders/{id}/employment` | Lịch sử việc làm | Nhóm 1 | `welder_employment` |
-| 24 | POST | `/api/v1/welders/{id}/employment` | Thêm hợp đồng | Nhóm 1 | `welder_employment` |
-| 25 | GET | `/api/v1/welders/{id}/availability` | Khoảng không sẵn sàng | Nhóm 1 | `availability_block` |
-| 26 | POST | `/api/v1/welders/{id}/availability` | Thêm khoảng không sẵn sàng | Nhóm 1 | `availability_block` |
-| 27 | GET | `/api/v1/welders/{id}/training` | Lịch sử đào tạo | Nhóm 1 | `training_record` |
-| 28 | POST | `/api/v1/welders/{id}/training` | Thêm đào tạo | Nhóm 1 | `training_record` |
-| 29 | GET | `/api/v1/attachments/{id}` | Metadata đính kèm (scan chứng chỉ) | Nhóm 1 | `attachment` |
-| 30 | DELETE | `/api/v1/attachments/{id}` | Xoá đính kèm (version) | Nhóm 1 | `attachment` |
-| 31 | GET | `/api/v1/projects/{code}/assignments` | Thợ trong dự án | Nhóm 1 | `assignment` |
-| 32 | POST | `/api/v1/projects/{code}/assignments` | Đưa thợ vào dự án | Nhóm 1 | `assignment` |
-| 33 | PATCH | `/api/v1/projects/{code}/assignments/{id}` | Sửa thông tin thợ trong dự án (version) | Nhóm 1 | `assignment` |
-| 34 | DELETE | `/api/v1/projects/{code}/assignments/{id}` | Xoá assignment (version) | Nhóm 1 | `assignment` |
-| 35 | GET | `/api/v1/projects/{code}/register-entries` | Chứng chỉ đã đăng ký trong dự án | Nhóm 1 | `register_entry` |
-| 36 | POST | `/api/v1/projects/{code}/register-entries` | Đăng ký chứng chỉ vào dự án | Nhóm 1 | `register_entry` |
-| 37 | PATCH | `/api/v1/projects/{code}/register-entries/{id}` | Sửa đăng ký (version) | Nhóm 1 | `register_entry` |
-| 38 | DELETE | `/api/v1/projects/{code}/register-entries/{id}` | Xoá đăng ký (version) | Nhóm 1 | `register_entry` |
-| 39 | POST | `/api/v1/projects/{code}/register-entries:import` | Nhập register hàng loạt (all-or-nothing) | Nhóm 1 | `register_entry` |
-| 40 | POST | `/api/v1/projects/{code}/register:export` | Xuất register điền vào mẫu khách | Nhóm 1 | `export_log` |
-| 41 | GET | `/api/v1/projects/{code}/items` | Danh sách món/mối hàn (lọc, phân trang) | Nhóm 2 | `item` |
-| 42 | POST | `/api/v1/projects/{code}/items` | Tạo món | Nhóm 2 | `item` |
-| 43 | GET | `/api/v1/items/{id}` | Chi tiết món + activities + welds + progress | Nhóm 2 | `item` |
-| 44 | PATCH | `/api/v1/items/{id}` | Sửa món (version) | Nhóm 2 | `item` |
-| 45 | DELETE | `/api/v1/items/{id}` | Xoá món (version, cascade) | Nhóm 2 | `item` |
-| 46 | GET | `/api/v1/items/{id}/activities` | Hoạt động của món | Nhóm 2 | `item_activity` |
-| 47 | POST | `/api/v1/items/{id}/activities` | Ghi hoạt động (append-only) | Nhóm 2 | `item_activity` |
-| 48 | GET | `/api/v1/items/{id}/welds` | Danh sách mối hàn | Nhóm 2 | `weld_event` |
-| 49 | POST | `/api/v1/items/{id}/welds` | Ghi mối hàn (append-only) | Nhóm 2 | `weld_event` |
-| 50 | GET | `/api/v1/projects/{code}/items/progress` | Roll-up tiến độ theo món | Nhóm 2 | `item` |
-| 51 | POST | `/api/v1/projects/{code}/items:import` | Nhập danh sách món hàng loạt | Nhóm 2 | `item` |
-| 52 | GET | `/api/v1/projects/{code}/ndt-results` | Danh sách kết quả NDT | Nhóm 3 | `ndt_result` |
-| 53 | GET | `/api/v1/ndt-results/{id}` | Chi tiết kết quả NDT | Nhóm 3 | `ndt_result` |
-| 54 | POST | `/api/v1/projects/{code}/ndt-results` | Ghi kết quả NDT (append-only) | Nhóm 3 | `ndt_result` |
-| 55 | POST | `/api/v1/projects/{code}/ndt-results:import` | Nhập NDT hàng loạt | Nhóm 3 | `ndt_result` |
-| 56 | GET | `/api/v1/projects/{code}/quality-events` | Nhật ký sự kiện chất lượng | Nhóm 3 | `quality_event` |
-| 57 | POST | `/api/v1/projects/{code}/quality-events` | Ghi sự kiện chất lượng (append-only) | Nhóm 3 | `quality_event` |
-| 58 | GET | `/api/v1/projects/{code}/punch-items` | Danh sách khuyết điểm | Nhóm 3 | `punch_item` |
-| 59 | POST | `/api/v1/projects/{code}/punch-items` | Tạo khuyết điểm | Nhóm 3 | `punch_item` |
-| 60 | GET | `/api/v1/punch-items/{id}` | Chi tiết khuyết điểm | Nhóm 3 | `punch_item` |
-| 61 | PATCH | `/api/v1/punch-items/{id}` | Sửa/đóng khuyết điểm (version) | Nhóm 3 | `punch_item` |
-| 62 | DELETE | `/api/v1/punch-items/{id}` | Xoá khuyết điểm (version) | Nhóm 3 | `punch_item` |
-| 63 | GET | `/api/v1/projects/{code}/drawings` | Danh sách bản vẽ (theo số + rev) | Nhóm 4 | `drawing` |
-| 64 | GET | `/api/v1/drawings/{id}` | Chi tiết bản vẽ | Nhóm 4 | `drawing` |
-| 65 | POST | `/api/v1/projects/{code}/drawings` | Thêm bản vẽ | Nhóm 4 | `drawing` |
-| 66 | PATCH | `/api/v1/drawings/{id}` | Sửa bản vẽ (version) | Nhóm 4 | `drawing` |
-| 67 | GET | `/api/v1/items/{id}/drawings` | Bản vẽ của món (kèm vai trò) | Nhóm 4 | `item_drawing` |
-| 68 | POST | `/api/v1/items/{id}/drawings` | Gắn bản vẽ vào món | Nhóm 4 | `item_drawing` |
-| 69 | DELETE | `/api/v1/items/{id}/drawings/{drawingId}` | Gỡ bản vẽ khỏi món (version) | Nhóm 4 | `item_drawing` |
-| 70 | GET | `/api/v1/projects/{code}/weld-map-rows` | Weld Map sống | Nhóm 4 | `weld_map_row` |
-| 71 | POST | `/api/v1/projects/{code}/weld-map-rows:import` | Nhập Weld Map (merge) | Nhóm 4 | `weld_map_row` |
-| 72 | POST | `/api/v1/projects/{code}/weld-map:export` | Xuất Weld Map theo mẫu | Nhóm 4 | `weld_map_row` |
-| 73 | GET | `/api/v1/projects/{code}/qac-batches` | Lịch sử file nguồn khách gửi | Nhóm 4 | `qac_import_batch` |
-| 74 | GET | `/api/v1/qac-batches/{id}/rows` | Dòng nguồn của batch (kèm cột lạ) | Nhóm 4 | `qac_source_row` |
-| 75 | GET | `/api/v1/projects/{code}/materials` | Danh sách vật tư / heat | Nhóm 5 | `material_item` |
-| 76 | POST | `/api/v1/projects/{code}/materials` | Thêm vật tư (heat, MTC) | Nhóm 5 | `material_item` |
-| 77 | GET | `/api/v1/materials/{id}` | Chi tiết vật tư | Nhóm 5 | `material_item` |
-| 78 | PATCH | `/api/v1/materials/{id}` | Sửa vật tư (version) | Nhóm 5 | `material_item` |
-| 79 | GET | `/api/v1/materials/{id}/allocations` | Món nào đã dùng heat này | Nhóm 5 | `material_allocation` |
-| 80 | POST | `/api/v1/materials/{id}/allocations` | Cấp vật tư cho món | Nhóm 5 | `material_allocation` |
-| 81 | DELETE | `/api/v1/materials/{id}/allocations/{itemId}` | Gỡ cấp vật tư (version) | Nhóm 5 | `material_allocation` |
-| 82 | GET | `/api/v1/items/{id}/materials` | Vật tư của một món | Nhóm 5 | `material_allocation` |
-| 83 | GET | `/api/v1/projects/{code}/itp-documents` | Danh sách ITP | Nhóm 6 | `itp_document` |
-| 84 | GET | `/api/v1/itp-documents/{id}` | Chi tiết ITP + các điểm kiểm tra | Nhóm 6 | `itp_document` |
-| 85 | POST | `/api/v1/projects/{code}/itp-documents` | Tạo ITP | Nhóm 6 | `itp_document` |
-| 86 | PATCH | `/api/v1/itp-documents/{id}` | Sửa ITP (version) | Nhóm 6 | `itp_document` |
-| 87 | GET | `/api/v1/itp-documents/{id}/lines` | Điểm kiểm tra của ITP | Nhóm 6 | `itp_line` |
-| 88 | POST | `/api/v1/itp-documents/{id}/lines` | Thêm điểm kiểm tra | Nhóm 6 | `itp_line` |
-| 89 | PATCH | `/api/v1/itp-lines/{id}` | Sửa điểm kiểm tra (version) | Nhóm 6 | `itp_line` |
-| 90 | DELETE | `/api/v1/itp-lines/{id}` | Xoá điểm kiểm tra (version) | Nhóm 6 | `itp_line` |
-| 91 | GET | `/api/v1/projects/{code}/itp-signoffs` | Danh sách điểm kiểm tra đã đạt | Nhóm 6 | `itp_signoff` |
-| 92 | GET | `/api/v1/itp-signoffs/{id}` | Chi tiết điểm kiểm tra đã đạt | Nhóm 6 | `itp_signoff` |
-| 93 | POST | `/api/v1/projects/{code}/itp-signoffs` | Ký điểm kiểm tra | Nhóm 6 | `itp_signoff` |
-| 94 | PATCH | `/api/v1/itp-signoffs/{id}` | Sửa ký (version) | Nhóm 6 | `itp_signoff` |
-| 95 | GET | `/api/v1/projects/{code}/permits` | Danh sách permit | Nhóm 7 | `permit` |
-| 96 | GET | `/api/v1/permits/{id}` | Chi tiết permit | Nhóm 7 | `permit` |
-| 97 | POST | `/api/v1/projects/{code}/permits` | Mở permit | Nhóm 7 | `permit` |
-| 98 | PATCH | `/api/v1/permits/{id}` | Sửa/đóng permit (version) | Nhóm 7 | `permit` |
-| 99 | GET | `/api/v1/projects/{code}/toolbox-talks` | Danh sách họp an toàn đầu ca | Nhóm 7 | `toolbox_talk` |
-| 100 | POST | `/api/v1/projects/{code}/toolbox-talks` | Ghi nhận họp an toàn | Nhóm 7 | `toolbox_talk` |
-| 101 | GET | `/api/v1/projects/{code}/hse-events` | Danh sách sự cố / near-miss | Nhóm 7 | `hse_event` |
-| 102 | GET | `/api/v1/hse-events/{id}` | Chi tiết sự kiện HSE | Nhóm 7 | `hse_event` |
-| 103 | POST | `/api/v1/projects/{code}/hse-events` | Ghi sự kiện HSE | Nhóm 7 | `hse_event` |
-| 104 | PATCH | `/api/v1/hse-events/{id}` | Cập nhật xử lý / đóng sự kiện (version) | Nhóm 7 | `hse_event` |
-| 105 | GET | `/api/v1/projects/{code}/milestones` | Danh sách milestone — **chỉ đọc** | Nhóm 8 | `milestone` |
-| 106 | GET | `/api/v1/milestones/{id}` | Chi tiết milestone — **chỉ đọc** | Nhóm 8 | `milestone` |
-| 107 | GET | `/api/v1/projects/{code}/acceptance/summary` | Tổng hợp khối lượng nghiệm thu | Nhóm 8 | `item` + `milestone` |
-| 108 | GET | `/api/v1/projects/{code}/acceptance/items` | Các món được tính khối lượng | Nhóm 8 | `item` |
-| 109 | GET | `/api/v1/tasks` | Danh sách công việc (công ty) | Nhóm 9 | `task` |
-| 110 | POST | `/api/v1/tasks` | Tạo công việc | Nhóm 9 | `task` |
-| 111 | GET | `/api/v1/tasks/{id}` | Chi tiết công việc | Nhóm 9 | `task` |
-| 112 | PATCH | `/api/v1/tasks/{id}` | Sửa công việc (version) | Nhóm 9 | `task` |
-| 113 | DELETE | `/api/v1/tasks/{id}` | Xoá công việc (version) | Nhóm 9 | `task` |
-| 114 | GET | `/api/v1/projects/{code}/export-logs` | Lịch sử xuất file | Nhóm 9 | `export_log` |
-| 115 | GET | `/api/v1/projects/{code}/reports` | Danh sách loại báo cáo server dựng được | Nhóm 9 | cơ chế report |
-| 116 | POST | `/api/v1/projects/{code}/reports/{reportKey}:generate` | Server dựng báo cáo → trả blob | Nhóm 9 | cơ chế report |
-| 117 | POST | `/api/v1/blobs` | Upload file một lần (≤ 4 MB) | Đặc biệt | cơ chế blob |
-| 118 | GET | `/api/v1/blobs/{sha256}` | Tải nội dung blob | Đặc biệt | cơ chế blob |
-| 119 | HEAD | `/api/v1/blobs/{sha256}` | Kiểm tra blob tồn tại + metadata | Đặc biệt | cơ chế blob |
-| 120 | POST | `/api/v1/blobs/uploads` | Mở phiên upload chunked | Đặc biệt | cơ chế blob |
-| 121 | PATCH | `/api/v1/blobs/uploads/{uploadId}` | Gửi 1 chunk (4 MB) | Đặc biệt | cơ chế blob |
-| 122 | POST | `/api/v1/blobs/uploads/{uploadId}:complete` | Chốt upload → trả sha256 | Đặc biết | cơ chế blob |
-| 123 | DELETE | `/api/v1/blobs/uploads/{uploadId}` | Huỷ upload đang dở | Đặc biệt | cơ chế blob |
-| 124 | GET | `/api/v1/alerts` | Cảnh báo đang mở (chứng chỉ, task, permit) | Đặc biệt | cơ chế alert |
-| 125 | POST | `/api/v1/alerts/{alertKey}:acknowledge` | Đánh dấu đã xem cảnh báo | Đặc biệt | cơ chế alert |
-| 126 | GET | `/api/v1/notifications` | Lịch sử thông báo đã gửi | Đặc biệt | `notification_history` |
-| 127 | POST | `/api/v1/push-subscriptions` | Đăng ký Web Push của thiết bị | Đặc biệt | cơ chế push |
-| 128 | DELETE | `/api/v1/push-subscriptions/{id}` | Huỷ đăng ký push | Đặc biệt | cơ chế push |
-| 129 | GET | `/api/v1/projects/{code}/joint-production` | Pipeline sản xuất của các mối hàn | Nhóm 2b | `joint_stage_event` |
-| 130 | GET | `/api/v1/projects/{code}/joint-production/events` | Lịch sử sự kiện của một mối hàn | Nhóm 2b | `joint_stage_event` |
-| 131 | POST | `/api/v1/projects/{code}/joint-production:record` | Ghi kết quả một bước (append-only) | Nhóm 2b | `joint_stage_event` |
-| 132 | GET | `/api/v1/projects/{code}/joint-production:export` | Xuất báo cáo tiến độ (xlsx/pdf/docx) | Nhóm 2b | `joint_stage_event` + `export_log` |
-| 133 | GET | `/api/v1/projects/{code}/dashboard` | Tổng quan dự án: tiến độ, mối kẹt, lỗi, cảnh báo toàn công ty | Nhóm 10 | `joint_stage_event` + `weld_map_row` + `certificate` + `task` |
-| 134 | POST | `/api/v1/projects/{code}/materials:import` | UPSERT cả BOM từ .xlsx (khóa heat_no); cả file hoặc không dòng nào | Nhóm 5 | `material_item` |
-| 135 | GET | `/api/v1/projects/{code}/materials:export` | BOM dạng .xlsx đúng shape import (`template=true` = 1 dòng ví dụ) | Nhóm 5 | `material_item` |
-| 136 | POST | `/api/v1/projects/{code}/drawings:import` | UPSERT cả register từ .xlsx (khóa number+revision); file links sống sót | Nhóm 4 | `drawing` |
-| 137 | GET | `/api/v1/projects/{code}/drawings:export` | Register dạng .xlsx đúng shape import | Nhóm 4 | `drawing` |
-| 138 | POST | `/api/v1/certificates:import` | UPSERT cả sổ chứng chỉ từ .xlsx (khóa welder name + code) | Nhóm 1 | `certificate` |
-| 139 | GET | `/api/v1/certificates:export` | Sổ chứng chỉ dạng .xlsx đúng shape import | Nhóm 1 | `certificate` |
-| 140 | POST | `/api/v1/projects/{code}/joint-stages:import` | Append cả file bước sản xuất, gate tuần tự theo thứ tự dòng | Nhóm 2b | `joint_stage_event` |
-| 141 | GET | `/api/v1/projects/{code}/joint-stages:export` | Sheet ghi bước: khóa điền sẵn, cột kết quả để trống | Nhóm 2b | `joint_stage_event` |
-| 142 | DELETE | `/api/v1/materials/{id}` | Xoá vật tư — version trong body (§1.3) | Nhóm 5 | `material_item` |
-| 143 | GET | `/api/v1/welders:export` | Sổ thợ dạng .xlsx (template=true = 1 dòng ví dụ) | Nhóm 1 | `welder` |
-| 144 | GET | `/api/v1/projects/{code}/field-sets/{entity}` | Field set của entity (cột thường + tùy chỉnh) | Đặc biệt | `project.field_set_json` |
-| 145 | PUT | `/api/v1/projects/{code}/field-sets/{entity}` | Đổi cột hiển thị (version) | Đặc biệt | `project.field_set_json` |
-| 146 | GET | `/api/v1/projects/{code}/weld-map-settings` | Bản ánh cột file khách của weld map | Nhóm 4 | `project.weld_map_json` |
-| 147 | PUT | `/api/v1/projects/{code}/weld-map-settings` | Đổi bản ánh xạ cột (version) | Nhóm 4 | `project.weld_map_json` |
-| 148 | GET | `/api/v1/welders/{id}/readiness` | Thợ sẵn sàng làm việc vào ngày `on` — tính từ luật | Nhóm 1 | `welder` + `certificate` |
-| 149 | GET | `/api/v1/welders/{id}/availability/blocks` | Các khoảng khả dụng/ngoài khả dụng | Nhóm 1 | `availability_block` |
-| 150 | POST | `/api/v1/tasks/{id}:done` | Đánh dấu xong / mở lại (version trong body) | Nhóm 9 | `task` |
-| 151 | POST | `/api/v1/tasks/{id}:folder` | Chuyển hồ sơ/đích lưu (version trong body) | Nhóm 9 | `task` |
-| 152 | POST | `/api/v1/notifications/{id}:reschedule` | Dời lần nhắc tiếp theo | Đặc biệt | `notification_history` |
-| 153 | GET | `/api/v1/audit` | Sổ kiểm tra: lọc entity/entityId/action/operationId | Đặc biệt | `audit_trail` |
-| 154 | GET | `/api/v1/audit/{id}` | Chi tiết một bản ghi audit | Đặc biệt | `audit_trail` |
-| 155 | GET | `/api/v1/changes` | Feed thay đổi toàn công ty (§5.4; chỉ cần đăng nhập) | Đặc biệt | `change_feed` |
-| 156 | GET | `/api/v1/projects/{code}/changes` | Feed thay đổi trong một dự án (§5.4; `EnsureCanAccess`) | Đặc biệt | `change_feed` |
-| 157 | GET | `/api/v1/users` | Danh sách tài khoản app | Auth | `app_user` |
-| 158 | POST | `/api/v1/users` | Tạo tài khoản app | Auth | `app_user` |
-| 159 | GET | `/api/v1/users/{id}` | Chi tiết một tài khoản app | Auth | `app_user` |
-| 160 | PATCH | `/api/v1/users/{id}` | Sửa tài khoản (tên, vai trò, khoá, dự án); khoá ⇒ thu hồi mọi phiên | Auth | `app_user` |
-| 161 | POST | `/api/v1/users/{id}/password` | Đặt lại mật khẩu (thu hồi mọi phiên) | Auth | `app_user` |
-| 162 | GET | `/api/v1/users/{id}/sessions` | Các phiên đang mở của tài khoản | Auth | `auth_session` |
-| 163 | POST | `/api/v1/projects` | Tạo dự án | Auth | `project` |
-| 164 | GET | `/api/v1/attachments` | Danh sách đính kèm | Nhóm 1 | `attachment` |
-| 165 | POST | `/api/v1/attachments` | Gắn đính kèm mới | Nhóm 1 | `attachment` |
-| 166 | PATCH | `/api/v1/attachments/{id}` | Sửa metadata đính kèm (version) | Nhóm 1 | `attachment` |
-| 167 | GET | `/api/v1/notifications/{id}` | Chi tiết một thông báo đã gửi | Đặc biệt | `notification_history` |
-| 168 | POST | `/api/v1/notifications/{id}:acknowledge` | Đánh dấu đã đọc | Đặc biệt | `notification_history` |
-| 169 | PATCH | `/api/v1/welders/{id}/employment/{periodId}` | Sửa giai đoạn việc làm (version) | Nhóm 1 | `welder_employment` |
-| 170 | DELETE | `/api/v1/welders/{id}/employment/{periodId}` | Xoá giai đoạn việc làm (version) | Nhóm 1 | `welder_employment` |
-| 171 | PATCH | `/api/v1/welders/{id}/availability/{blockId}` | Sửa khoảng bận (version) | Nhóm 1 | `availability_block` |
-| 172 | DELETE | `/api/v1/welders/{id}/availability/{blockId}` | Xoá khoảng bận (version) | Nhóm 1 | `availability_block` |
-| 173 | PATCH | `/api/v1/welders/{id}/training/{trainingId}` | Sửa khoá đào tạo (version) | Nhóm 1 | `training_record` |
-| 174 | DELETE | `/api/v1/welders/{id}/training/{trainingId}` | Xoá khoá đào tạo (version) | Nhóm 1 | `training_record` |
-| 175 | GET | `/api/v1/projects/{code}/qc/inspections` | List QC inspection request/result theo mối hàn (`quality.view`) | Nhóm 3b | `qc_inspection` + `qc_inspection_result` |
-| 176 | POST | `/api/v1/projects/{code}/qc/inspections` | Tạo inspection attempt hoặc request re-exam (`quality.edit`) | Nhóm 3b | `qc_inspection` |
-| 177 | POST | `/api/v1/projects/{code}/qc/inspections/{id}:result` | Append MỘT result cho request (`quality.edit`) | Nhóm 3b | `qc_inspection_result` + link `qc_inspection` |
-| 178 | GET | `/api/v1/projects/{code}/qc/inspections/{id}/defects` | List defect của inspection (`quality.view`) | Nhóm 3b | `qc_inspection_defect` |
-| 179 | POST | `/api/v1/projects/{code}/qc/inspections/{id}/defects` | Append defect cho result (`quality.edit`) | Nhóm 3b | `qc_inspection_defect` |
-| 180 | POST | `/api/v1/projects/{code}/qc/inspections/{id}/repairs` | Tạo repair/rework + method re-exam bắt buộc (`quality.edit`) | Nhóm 3b | `qc_repair` |
-| 181 | POST | `/api/v1/projects/{code}/qc/holds` | Append hold cho joint/spool (`quality.edit`) | Nhóm 3b | `qc_hold_event` |
-| 182 | POST | `/api/v1/projects/{code}/qc/holds/{id}:release` | Append release, maker-checker (`quality.approve`) | Nhóm 3b | `qc_hold_event` |
-| 183 | GET | `/api/v1/projects/{code}/qc/holds` | List hold/release event (`quality.view`) | Nhóm 3b | `qc_hold_event` |
-| 184 | GET | `/api/v1/projects/{code}/qc/joints/{drawingNo}/{jointNo}/summary` | Suy dẫn hoàn tất QC, reject/repair mở, hold (`quality.view`) | Nhóm 3b | `qc_*` + `weld_map_row` |
-| 185 | POST | `/api/v1/projects/{code}/qc/inspections:import` | Import .xlsx Inspections/Defects, all-or-nothing, `rowErrors` theo dòng (`quality.edit`) | Nhóm 3b | `qc_inspection` + `qc_inspection_result` + `qc_inspection_defect` |
-| 186 | GET | `/api/v1/projects/{code}/qc/inspections:export` | Xuất register/template đúng shape import (`quality.view`) | Nhóm 3b | `qc_inspection` + `export_log` |
-| 187 | GET | `/api/v1/projects/{code}/qc/report` | Báo cáo QC riêng xlsx/pdf/docx (`quality.view`) | Nhóm 3b | `qc_*` + `export_log` |
-| 188 | POST | `/api/v1/projects/{code}/qc/repairs/{id}:qualification` | Gate qualification-range tại ngày thao tác, thiếu dữ liệu ⇒ `NotJudged` (`quality.view`) | Nhóm 3b | `qc_repair` + certificate/WPS |
-| 189 | POST | `/api/v1/projects/{code}/qc/jobs` | Chuẩn bị QC job approval + snapshot evidence (`quality.edit`) | Nhóm 3b | `qc_job_approval` |
-| 190 | GET | `/api/v1/projects/{code}/qc/jobs/{id}` | Đọc job approval và snapshot bất biến (`quality.view`) | Nhóm 3b | `qc_job_approval` |
-| 191 | POST | `/api/v1/projects/{code}/qc/jobs/{id}:approve` | Approve/reject job, maker-checker (`quality.approve`) | Nhóm 3b | `qc_job_approval` |
-| 192 | GET | `/api/v1/projects/{code}/qc/jobs/{id}:report` | Báo cáo snapshot của job đã approve (`quality.view`) | Nhóm 3b | `qc_job_approval` + `export_log` |
-| 193 | POST | `/api/v1/projects/{code}/joint-production:submit-batch` | Gửi bước cho một lô mối hàn (`production.submit`) | Nhóm 2b | `joint_stage_event` |
-| 194 | GET | `/api/v1/projects/{code}/weld-summary` | Sổ tổng hợp chỉ đọc (identity + pipeline + QC) | Nhóm 2b | `joint_stage_event` + `qc_inspection` + `qc_hold_event` |
-| 195 | GET | `/api/v1/projects/{code}/weld-summary:report` | Báo cáo Weld Summary xlsx/pdf/docx | Nhóm 2b | `joint_stage_event` + `qc_inspection` |
-| 196 | POST | `/api/v1/projects/{code}/ndt-requests` | Tạo Request NDT từ các mối hàn ở hàng chờ | Nhóm 3b | `qc_ndt_request` + `qc_inspection` |
-| 197 | GET | `/api/v1/projects/{code}/ndt-requests` | Danh sách Request NDT | Nhóm 3b | `qc_ndt_request` |
-| 198 | GET | `/api/v1/projects/{code}/ndt-requests/{id}` | Chi tiết Request + dòng | Nhóm 3b | `qc_ndt_request` |
-| 199 | GET | `/api/v1/projects/{code}/ndt-requests/{id}/export` | Xuất workbook cho nhà thầu điền | Nhóm 3b | `qc_inspection` |
-| 200 | POST | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | Ghi verdict NDT vào pipeline | Nhóm 3b | `joint_stage_event` |
-| 201 | GET | `/api/v1/projects/{code}/data-control` | Sổ QC Data Control 104 cột (read-only) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
-| 202 | PATCH | `/api/v1/projects/{code}/data-control/rows` | Sửa metadata weld map + report document; **không** ghi `qc_inspection`/`qc_ndt_request` | Nhóm 3b | `weld_map_row` + `report_document` |
-| 203 | GET | `/api/v1/projects/{code}/qc-grid/{kind}` | Sổ workbook QC: `fit-up` (21), `visual` (31), `ndt` (23), `weld-summary` (36) cột; chỉ đọc | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
-| 204 | POST | `/api/v1/projects/{code}/qc/inspections:record` | Ghi báo cáo NDT cho một joint: tái dùng/mở attempt, result + defects | Nhóm 3b | `qc_inspection` + `qc_inspection_result` + `qc_inspection_defect` |
-| 205 | GET | `/api/v1/projects/{code}/data-control:export` | Xuất workbook 104 cột (template/register) | Nhóm 3b | `weld_map_row` + `qc_*` + `report_document` |
-| 206 | POST | `/api/v1/projects/{code}/data-control:import` | Nhập metadata 104 cột, all-or-nothing, dry-run | Nhóm 3b | `weld_map_row` + `report_document` + `qc_import_batch` |
-| 207 | PATCH | `/api/v1/projects/{code}/data-control/rows:batch` | Sửa nhiều dòng / 1 transaction | Nhóm 3b | `weld_map_row` + `report_document` |
-| 208 | POST | `/api/v1/projects/{code}/qc/amendments` | Đề xuất sửa kết quả QC (Prepared) | Nhóm 3b | `qc_inspection_result_amendment` |
-| 209 | POST | `/api/v1/projects/{code}/qc/amendments/{tail}` | Duyệt amend, maker-checker | Nhóm 3b | `qc_inspection_result_amendment` + `qc_report_number` |
-| 210 | GET | `/api/v1/projects/{code}/qc/amendments/list` | Lịch sử amend | Nhóm 3b | `qc_inspection_result_amendment` |
-| 211 | GET | `/api/v1/projects/{code}/qc/orphan-joints` | Queue joint mồ côi (QC evidence thiếu dòng cha) | Nhóm 3b | `joint` + sáu bảng QC |
+Từ gốc repo, chạy trên bản build vừa sửa. `--check-docs` đối chiếu các route ở chế độ đang chạy.
+`--update-docs` cần server thử bật ghi và chỉ thay nội dung giữa hai mốc OpenAPI.
 
-**WPS register (mới, ngoài hợp đồng .NET):**
+```powershell
+python scripts/verify-api.py http://127.0.0.1:5233 --update-docs
+python scripts/verify-api.py http://127.0.0.1:5233 --check-docs
+```
 
-| W# | Method | Path | Việc | Nhóm | Bảng |
-|---|---|---|---|---|---|
-| W1 | GET | `/api/v1/projects/{code}/wps` | Danh sách WPS (một dòng/WPS) | WPS | `wps_document` + `wps_revision` + `wps_file` |
-| W2 | GET | `/api/v1/projects/{code}/wps:export` | Xuất register/template .xlsx | WPS | `wps_document` + `wps_revision` |
-| W3 | POST | `/api/v1/projects/{code}/wps` | Tạo đầu mục WPS | WPS | `wps_document` |
-| W4 | POST | `/api/v1/projects/{code}/wps:import` | UPSERT revision từ .xlsx, all-or-nothing | WPS | `wps_document` + `wps_revision` |
-| W5 | GET | `/api/v1/wps/{id}` | Chi tiết WPS + mọi revision + files | WPS | 3 bảng WPS |
-| W6 | PATCH | `/api/v1/wps/{id}` | Sửa đầu mục (version) | WPS | `wps_document` |
-| W7 | DELETE | `/api/v1/wps/{id}` | Xoá mềm đầu mục + revision | WPS | `wps_document` + `wps_revision` |
-| W8 | POST | `/api/v1/wps/{id}/revisions` | Tạo revision (clone từ bản khác) | WPS | `wps_revision` |
-| W9 | PATCH | `/api/v1/wps/revisions/{id}` | Sửa revision `Draft` | WPS | `wps_revision` |
-| W10 | DELETE | `/api/v1/wps/revisions/{id}` | Xoá revision không dùng | WPS | `wps_revision` |
-| W11 | POST | `/api/v1/wps/revisions/{id}:approve` | Duyệt; bản Approved cũ → `Obsolete` | WPS | `wps_revision` |
-| W12 | POST | `/api/v1/wps/revisions/{id}:obsolete` | Huỷ hiệu lực bản Approved | WPS | `wps_revision` |
-| W13 | POST | `/api/v1/wps/revisions/{id}/files` | Upload PDF/file phụ | WPS | `wps_file` |
-| W14 | DELETE | `/api/v1/wps/files/{id}` | Xoá metadata file | WPS | `wps_file` |
-| W15 | GET | `/api/v1/wps/files/{id}/content` | Tải nội dung file | WPS | `wps_file` |
-| W16 | GET | `/api/v1/wps/{id}/usage` | Joint/bản vẽ đang dùng WPS | WPS | `joint` + `wps_revision` |
-| W17 | GET/POST | `/wps-review`, `/wps-review:resolve` | Hàng đợi + gán WPS cho joint chưa khớp | WPS | `joint` |
+<!-- wms-openapi:start -->
 
-**Tổng: 211 endpoint trong hợp đồng.** Trạng thái thực tế (đo bằng `scripts/verify-api.py` trên server Rust
-06/12/2026, sau wave chuẩn hoá mapping + Excel bulk entry + orphan queue): **110 path / 149 operation
-được mount và đều trả lời**. Trong đó **128 operation thuộc hợp đồng** (baseline 117
-+ `GET /data-control` + `PATCH /data-control/rows` + `GET /qc-grid/{kind}` +
-`POST /qc/inspections:record` + export/import/batch + 3 amend + `GET /qc/orphan-joints`) và 4 operation hạ tầng
-(`healthz`, `readyz`, `openapi`, catalogue) cộng **17 operation WPS mới** (`/wps`, file, review); **83 endpoint còn lại là contract-only, chưa có route**. Số liệu lấy từ `/openapi/v1.json` của chính instance
-đang chạy — catalogue thu hẹp theo `WMS_WRITE_MODULES`, không ước lượng.
+### Có ở cả hai chế độ (75 operation)
 
-| Nhóm | Đã phục vụ | Contract-only | Bảng liên quan (chưa có route) |
-|---|---|---|---|
-| Auth | 14 | 1 | — (thiếu `GET …/projects/{code}/progress`) |
-| Nhóm 1 | 34 | 10 | `assignment`, `register_entry` |
-| Nhóm 2 | 0 | 11 | `item`, `item_activity`, `weld_event` |
-| Nhóm 2b | 9 | 0 | — |
-| Nhóm 3 | 0 | 11 | `ndt_result`, `quality_event`, `punch_item` |
-| Nhóm 3b | 25 | 0 | — |
-| Nhóm 4 | 12 | 4 | `item_drawing` |
-| Nhóm 5 | 7 | 4 | `material_allocation` |
-| Nhóm 6 | 0 | 12 | `itp_document`, `itp_line`, `itp_signoff` |
-| Nhóm 7 | 0 | 10 | `hse_event`, `permit`, `toolbox_talk` |
-| Nhóm 8 | 0 | 4 | `milestone`, nghiệm thu |
-| Nhóm 9 | 7 | 5 | `project.register_template`, `export_log`, báo cáo server |
-| Nhóm 10 | 1 | 0 | — |
-| Đặc biệt | 10 | 10 | `blob`, `blob_upload`, `push_subscription` |
-| WPS (mới) | 17 | 0 | - |
+| Nhóm | Đường dẫn | Phương thức |
+|---|---|---|
+| Attachments | `/api/v1/attachments` | GET |
+| Attachments | `/api/v1/attachments/{id}` | GET |
+| Audit | `/api/v1/audit` | GET |
+| Audit | `/api/v1/audit/{id}` | GET |
+| Auth | `/api/v1/auth/login` | POST |
+| Auth | `/api/v1/auth/logout` | POST |
+| Auth | `/api/v1/auth/refresh` | POST |
+| Auth | `/api/v1/me` | GET |
+| Dashboard | `/api/v1/projects/{code}/dashboard` | GET |
+| DataControl | `/api/v1/projects/{code}/data-control` | GET |
+| DataControl | `/api/v1/projects/{code}/data-control:export` | GET |
+| Drawings | `/api/v1/drawings/{id}` | GET |
+| Drawings | `/api/v1/projects/{code}/drawings` | GET |
+| Drawings | `/api/v1/projects/{code}/drawings:export` | GET |
+| Materials | `/api/v1/materials/{id}` | GET |
+| Materials | `/api/v1/projects/{code}/materials` | GET |
+| Materials | `/api/v1/projects/{code}/materials:export` | GET |
+| Notifications | `/api/v1/notifications` | GET |
+| Notifications | `/api/v1/notifications/{id}` | GET |
+| Production | `/api/v1/projects/{code}/joint-production` | GET |
+| Production | `/api/v1/projects/{code}/joint-production/events` | GET |
+| Production | `/api/v1/projects/{code}/joint-stages:export` | GET |
+| Production | `/api/v1/projects/{code}/qac-batches` | GET |
+| Production | `/api/v1/projects/{code}/weld-map-rows` | GET |
+| Production | `/api/v1/projects/{code}/weld-summary` | GET |
+| Production | `/api/v1/qac-batches/{id}/rows` | GET |
+| Projects | `/api/v1/projects` | GET |
+| Projects | `/api/v1/projects/{code}` | GET |
+| Projects | `/api/v1/projects/{code}/field-sets/{entity}` | GET |
+| Projects | `/api/v1/projects/{code}/weld-map-settings` | GET |
+| QC | `/api/v1/projects/{code}/ndt-requests` | GET |
+| QC | `/api/v1/projects/{code}/ndt-requests/{id}` | GET |
+| QC | `/api/v1/projects/{code}/ndt-requests/{id}/export` | GET |
+| QC | `/api/v1/projects/{code}/qc-grid/{kind}` | GET |
+| QC | `/api/v1/projects/{code}/qc/amendments/list` | GET |
+| QC | `/api/v1/projects/{code}/qc/holds` | GET |
+| QC | `/api/v1/projects/{code}/qc/inspections` | GET |
+| QC | `/api/v1/projects/{code}/qc/inspections/{id}/defects` | GET |
+| QC | `/api/v1/projects/{code}/qc/inspections:export` | GET |
+| QC | `/api/v1/projects/{code}/qc/jobs/{id}` | GET |
+| QC | `/api/v1/projects/{code}/qc/jobs/{id}:report` | GET |
+| QC | `/api/v1/projects/{code}/qc/joints/{drawingNo}/{jointNo}/summary` | GET |
+| QC | `/api/v1/projects/{code}/qc/orphan-joints` | GET |
+| Reports | `/api/v1/projects/{code}/joint-production:export` | GET |
+| Reports | `/api/v1/projects/{code}/qc/report` | GET |
+| Reports | `/api/v1/projects/{code}/weld-summary:report` | GET |
+| Sync | `/api/v1/changes` | GET |
+| Sync | `/api/v1/projects/{code}/changes` | GET |
+| System | `/healthz` | GET |
+| System | `/openapi/v1.json` | GET |
+| System | `/readyz` | GET |
+| Tasks | `/api/v1/tasks` | GET |
+| Tasks | `/api/v1/tasks/{id}` | GET |
+| Users | `/api/v1/users` | GET |
+| Users | `/api/v1/users/{id}` | GET |
+| Users | `/api/v1/users/{id}/sessions` | GET |
+| WPS | `/api/v1/projects/{code}/wps` | GET |
+| WPS | `/api/v1/projects/{code}/wps-review` | GET |
+| WPS | `/api/v1/projects/{code}/wps:export` | GET |
+| WPS | `/api/v1/wps/files/{id}/content` | GET |
+| WPS | `/api/v1/wps/{id}` | GET |
+| WPS | `/api/v1/wps/{id}/usage` | GET |
+| Workforce | `/api/v1/certificates` | GET |
+| Workforce | `/api/v1/certificates/{id}` | GET |
+| Workforce | `/api/v1/certificates/{id}/standing` | GET |
+| Workforce | `/api/v1/certificates:export` | GET |
+| Workforce | `/api/v1/welders` | GET |
+| Workforce | `/api/v1/welders/{id}` | GET |
+| Workforce | `/api/v1/welders/{id}/availability` | GET |
+| Workforce | `/api/v1/welders/{id}/availability/blocks` | GET |
+| Workforce | `/api/v1/welders/{id}/certificates` | GET |
+| Workforce | `/api/v1/welders/{id}/employment` | GET |
+| Workforce | `/api/v1/welders/{id}/readiness` | GET |
+| Workforce | `/api/v1/welders/{id}/training` | GET |
+| Workforce | `/api/v1/welders:export` | GET |
 
-Chi tiết từng endpoint: dòng 1–211 của bảng trên (W1–W17 là WPS mới); cột "Còn thiếu" của bản cũ đã bị
-xoá vì liệt kê 83 URL làm bảng không đọc được — probe `verify-api.py` in ra danh sách
-đầy đủ.
+<!-- wms-openapi:writes -->
 
-**Những endpoint contract-only đó có bảng trong DB nhưng không có route:**
-`itp_document`/`itp_line`/`itp_signoff` (12), `hse_event`/`permit`/`toolbox_talk` (10),
-`item`/`item_activity`/`weld_event` (11), `ndt_result`/`quality_event`/`punch_item` (11),
-`assignment`/`register_entry` (10), `material_allocation` (4), `blob`/`blob_upload` (10),
-`milestone` (2), `acceptance` (2), `push_subscription` (2), `alerts` (2),
-`register-template`/`export-logs`/`reports` (5). Trước khi xây, nhóm 2/3/1 cần quyết
-định nghiệp vụ: **xây trục `item` hay retire nó** cho khớp pipeline weld-map mà §3.2b
-đã chốt (§D17/D18).
+### Chỉ khi bật ghi (75 operation)
 
-**Catalogue đang phục vụ:** `GET /openapi/v1.json` — mô tả đúng những route mà
-instance này đang mount, nên nó thu hẹp theo `WMS_WRITE_MODULES`. Script
-`scripts/verify-api.py` đọc tài liệu này và gọi từng operation: mọi route trả
-đúng (401/400/415/204), **0 lỗi 500**.
+| Nhóm | Đường dẫn | Phương thức |
+|---|---|---|
+| Attachments | `/api/v1/attachments` | POST |
+| Attachments | `/api/v1/attachments/{id}` | DELETE, PATCH |
+| DataControl | `/api/v1/projects/{code}/data-control/rows` | PATCH |
+| DataControl | `/api/v1/projects/{code}/data-control/rows:batch` | PATCH |
+| DataControl | `/api/v1/projects/{code}/data-control:import` | POST |
+| Drawings | `/api/v1/drawings/{id}` | DELETE, PATCH |
+| Drawings | `/api/v1/projects/{code}/drawings` | POST |
+| Drawings | `/api/v1/projects/{code}/drawings:import` | POST |
+| Materials | `/api/v1/materials/{id}` | DELETE, PATCH |
+| Materials | `/api/v1/projects/{code}/materials` | POST |
+| Materials | `/api/v1/projects/{code}/materials:import` | POST |
+| Notifications | `/api/v1/notifications/{id}:acknowledge` | POST |
+| Notifications | `/api/v1/notifications/{id}:reschedule` | POST |
+| Production | `/api/v1/projects/{code}/joint-production:record` | POST |
+| Production | `/api/v1/projects/{code}/joint-production:submit-batch` | POST |
+| Production | `/api/v1/projects/{code}/joint-stages:import` | POST |
+| Production | `/api/v1/projects/{code}/weld-map-rows:import` | POST |
+| Projects | `/api/v1/projects` | POST |
+| Projects | `/api/v1/projects/{code}` | PATCH |
+| Projects | `/api/v1/projects/{code}/field-sets/{entity}` | PUT |
+| Projects | `/api/v1/projects/{code}/weld-map-settings` | PUT |
+| QC | `/api/v1/projects/{code}/ndt-requests` | POST |
+| QC | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | POST |
+| QC | `/api/v1/projects/{code}/qc/amendments` | POST |
+| QC | `/api/v1/projects/{code}/qc/amendments/{tail}` | POST |
+| QC | `/api/v1/projects/{code}/qc/holds` | POST |
+| QC | `/api/v1/projects/{code}/qc/holds/{id}:release` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections/{id}/defects` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections/{id}/repairs` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections/{id}:result` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections:import` | POST |
+| QC | `/api/v1/projects/{code}/qc/inspections:record` | POST |
+| QC | `/api/v1/projects/{code}/qc/jobs` | POST |
+| QC | `/api/v1/projects/{code}/qc/jobs/{id}:approve` | POST |
+| QC | `/api/v1/projects/{code}/qc/repairs/{id}:qualification` | POST |
+| Tasks | `/api/v1/tasks` | POST |
+| Tasks | `/api/v1/tasks/{id}` | DELETE, PATCH |
+| Tasks | `/api/v1/tasks/{id}:done` | POST |
+| Tasks | `/api/v1/tasks/{id}:folder` | POST |
+| Users | `/api/v1/users` | POST |
+| Users | `/api/v1/users/{id}` | PATCH |
+| Users | `/api/v1/users/{id}/password` | POST |
+| WPS | `/api/v1/projects/{code}/wps` | POST |
+| WPS | `/api/v1/projects/{code}/wps-review:resolve` | POST |
+| WPS | `/api/v1/projects/{code}/wps:import` | POST |
+| WPS | `/api/v1/wps/files/{id}` | DELETE |
+| WPS | `/api/v1/wps/revisions/{id}` | DELETE, PATCH |
+| WPS | `/api/v1/wps/revisions/{id}/files` | POST |
+| WPS | `/api/v1/wps/revisions/{id}:approve` | POST |
+| WPS | `/api/v1/wps/revisions/{id}:obsolete` | POST |
+| WPS | `/api/v1/wps/{id}` | DELETE, PATCH |
+| WPS | `/api/v1/wps/{id}/revisions` | POST |
+| Workforce | `/api/v1/certificates/{id}` | DELETE, PATCH |
+| Workforce | `/api/v1/certificates:import` | POST |
+| Workforce | `/api/v1/welders` | POST |
+| Workforce | `/api/v1/welders/{id}` | DELETE, PATCH |
+| Workforce | `/api/v1/welders/{id}/availability` | POST |
+| Workforce | `/api/v1/welders/{id}/availability/{blockId}` | DELETE, PATCH |
+| Workforce | `/api/v1/welders/{id}/certificates` | POST |
+| Workforce | `/api/v1/welders/{id}/employment` | POST |
+| Workforce | `/api/v1/welders/{id}/employment/{periodId}` | DELETE, PATCH |
+| Workforce | `/api/v1/welders/{id}/training` | POST |
+| Workforce | `/api/v1/welders/{id}/training/{trainingId}` | DELETE, PATCH |
 
-**Hai probe `/healthz` + `/readyz` nằm ngoài `/api/v1` (§1.10), không tính vào tổng này.**
-Server Rust (`wms-server`) phục vụ đúng bề mặt API của server .NET và thêm **hai** endpoint
-mới: `POST …/joint-production:submit-batch` và `GET …/weld-summary` (02/12/2026). Nó cũng
-đã phủ Weld Map reads (settings, rows, batches, source rows) và các route ghi Materials
-create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắt, kể cả khi URL đúng.
+Tổng khi bật ghi **112 path / 150 operation**, bao gồm các route hệ thống.
 
-> **Lịch sử:** trước 02/12/2026 dòng này ghi *"109 đã triển khai trong
-> `src/WMS.Server/Endpoints/`"*. Thư mục đó không còn tồn tại (repo Rust-only từ
-> 01/12/2026, xem `docs/dotnet-removed.md`), nên con số không còn ai kiểm chứng được.
-> Bảng trên là kết quả probe trực tiếp, đo lại được bằng
-> `python scripts/verify-api.py http://127.0.0.1:5233`.
----
+<!-- wms-openapi:end -->
 
 ## 7. Phụ lục quyết định
 
-### 7.1 Các quyết định đã chọn (kèm lý do)
+### 7.1 Quyết định thiết kế
+
+Các quyết định về tính năng chưa có trong §6 chỉ mô tả thiết kế dự kiến.
 
 | # | Quyết định | Lý do |
 |---|---|---|
-| **D1** | `409` **chỉ** dành cho lệch `version`; trùng khóa và vi phạm luật ⇒ `422` với `code` khác | Client nhận 409 thì biết chắc phải `GET` lại rồi hỏi user; nếu 409 trộn lẫn nhiều nghĩa thì client phải đoán. Tách ra cũng khớp plan §3.2: *"Ràng buộc nghiệp vụ → lỗi rõ ràng, không phải conflict"* |
-| **D2** | `version` nằm trong **body** của `PATCH`/`DELETE`, không phải query string | Body là nơi duy nhất mọi client (kể cả PWA offline) đã gửi được metadata của thao tác; query string dễ bị mất khi app tái tạo URL |
+| **D1** | Lệch version trả `409 conflict`. Key dùng sai trả `409 idempotency_key_reuse`. Vi phạm nghiệp vụ trả 422 | Chỉ mở xử lý xung đột phiên bản khi có conflict |
+| **D2** | `version` nằm trong **body** của `PATCH`/`DELETE`, không phải query string | Body là nơi duy nhất mọi client (kể cả desktop offline) đã gửi được metadata của thao tác; query string dễ bị mất khi app tái tạo URL |
 | **D3** | Body của 409 chứa **bản ghi server hiện tại đầy đủ** (`conflict.current`), không chỉ mã lỗi | Client vẽ lại form ngay mà không cần gọi thêm — quan trọng trên mạng yếu |
-| **D4** | Danh sách trả `{items, total, page, pageSize}` **bọc trực tiếp**; đọc 1 dòng trả **đối tượng thẳng**; ghi trả **envelope `MutationResult`** | Bám đúng yêu cầu; và envelope ghi bám đúng `WMS.Application.Contracts.MutationResult<T>` để server/client nói chung một ngôn ngữ |
-| **D5** | Tách **append-only** (sự kiện) và **version-checked** (dữ liệu chính); phân loại từng bảng ở §1.2 | Theo plan §3.2. Hệ quả: 409 chỉ có thể xảy ra ở dữ liệu chính — sự kiện **không bao giờ** xung đột, nên code hiện trường ghi NDT không cần xử lý 409 |
+| **D4** | Danh sách trả `{items, total, page, pageSize}` **bọc trực tiếp**; đọc 1 dòng trả **đối tượng thẳng**; ghi trả **envelope `MutationResult`** | Bám đúng yêu cầu; và envelope ghi bám đúng `MutationResult<T>` để server/client nói chung một ngôn ngữ |
+| **D5** | Tách bằng chứng và dữ liệu có version theo §1.2 | Không kiểm tra version trên sự kiện chỉ thêm |
 | **D6** | Hành động không phải CRUD dùng **hậu tố `:verb`** (`items:import`, `register:export`, `alerts/{key}:acknowledge`) | Giữ nguyên đường REST cho resource, vẫn cho phép hành động có tham số. Cùng ngôn ngữ với `plan-rebuild §3.2` đã dùng `items:import` |
-| **D7** | `Idempotency-Key` là **UUID do client sinh**, lưu 24 giờ; server trả response cũ khi trùng key | Bắt buộc cho PWA gửi lại khi mất mạng (§5.1). UUID chứ không phải timestamp vì nhiều thiết bị có thể gửi cùng lúc |
+| **D7** | `Idempotency-Key` là **UUID do client sinh**, lưu 24 giờ; server trả response cũ khi trùng key | Bắt buộc cho desktop gửi lại khi mất mạng (§5.1). UUID chứ không phải timestamp vì nhiều thiết bị có thể gửi cùng lúc |
 | **D8** | Import là **all-or-nothing mặc định**, trả về **mọi** lỗi dòng, **không** ghi gì khi có lỗi | Giữ đúng hành vi cũ (một weld map 4 000 dòng lỗi dòng 2 000 không được để lại dự án nửa vời) và plan §3.2 |
 | **D9** | `material_allocation` **thay** `material_issue` trong API; `material_item` là bảng gốc | `plan-platform-v2 §2.4` đã tách vật tư thành 2 bảng có vòng đời riêng. `material_issue` cũ là bảng tương đương cấp phối — xem §7.2 Q6 |
 | **D10** | Blob **content-addressed** + upload **chunk 4 MB** có resume | Bắt buộc cho C2/C3 (plan §3.4). `sha256` làm khoá cache bất biến (§5.2) và tự dedupe |
@@ -1787,15 +1395,15 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D12** | Mẫu Excel nằm **trên server** (`register_template` JSONB trên `project`); server parse, server điền, browser chỉ tải về | Plan §3.3: "mẫu chuyển lên server, 1 bản/dự án"; Wave 3: "mẫu nằm trên server, export trả file về máy". Với 30 người dùng, 1 template/dự án tốt hơn 1 template/máy |
 | **D13** | `milestone` **chỉ GET**; mọi lệnh ghi trả `405` | Plan §3.2: "Server-only, không mở API ghi cho client — số tiền không thể bị ghi từ máy cũ" |
 | **D14** | Certificate `status` **tính lúc đọc** (server), client **không** được ghi | `CertRules.TryComputeStatus` đã định nghĩa thứ tự ưu tiên; ghi tay sẽ tạo 2 nguồn sự thật |
-| **D15** | `POST /items/{id}/welds` **không chặn** khi chứng chỉ không hợp lệ tại ngày hàn — trả `warnings` | `ItemRules.WeldWarnings` + nguyên tắc "mối hàn đã xảy ra là sự thật, không thể bỏ". Chặn sẽ mất dữ liệu thực tế |
+| **D15** | Luồng cũ dựa trên item đã ngừng dùng | Xem §3.2b và §3.3b |
 | **D16** | `GET /api/v1/blobs/{sha256}` có `Cache-Control: immutable`; cache client bị xoá khi server báo 404 hoặc khi logout | Không có endpoint xoá blob ⇒ file có thể bị dọn ngoài ý muốn; phải có đường gỡ cache |
-| **D17** | Pipeline sản xuất (31/10/2026) neo vào **natural key của weld map** (`weld_map_drawing_no` + `joint_no`), KHÔNG vào `weld_map_row.id` hay trục `item` | Sổ weld map nhập lại theo batch (một mối hàn = nhiều dòng id khác nhau) và trục `item` còn 2 câu hỏi mở chặn W2-05. Neo natural key thì trạng thái bước sống qua mọi lần import, không phụ thuộc quyết định chưa chốt |
-| **D18** | Trạng thái pipeline **suy dẫn, không lưu**: bước hiện tại = bước đầu tiên chưa đạt, tính mỗi lần đọc bằng `JointStageRules` | Lưu trạng thái là giữ hai sự thật (sự kiện + trạng thái) phải tự đồng bộ mãi. Suy dẫn còn cho phép mở lại bước đã đạt (ghi Failed vào bước đó) mà không cần logic "rollback" |
-| **D19** | Quyền mới `production.view` / `production.edit` — catalogue là code, bản gán seed trong 0008 | Nhóm quyền riêng cho pipeline (không mượn `quality.*`): người ghi kết quả cắt/ráp là xưởng, người phê duyệt NDE là QC — hai việc, hai vai trò. Seed 0008 gán theo đúng tinh thần 0006 |
+| **D17** | Pipeline neo vào khóa tự nhiên của weld map theo dự án, bản vẽ và số mối | ID của `weld_map_row` có thể đổi khi nhập lô mới |
+| **D18** | Trạng thái pipeline **suy dẫn, không lưu**: bước hiện tại = bước đầu tiên chưa đạt, tính mỗi lần đọc bằng `wms_core::derive_flow` | Lưu trạng thái là giữ hai sự thật (sự kiện + trạng thái) phải tự đồng bộ mãi. Suy dẫn còn cho phép mở lại bước đã đạt (ghi Failed vào bước đó) mà không cần logic "rollback" |
+| **D19** | Bản gán ở 0008 và 0023. Quyền đọc là `production.view`, ghi theo D24 | Các thao tác bàn giao có quyền riêng |
 | **D20** | Báo cáo tiến độ xuất **3 định dạng xlsx/pdf/docx** tại `GET …:export` (mẫu `GET /welders:export`), không đi qua blob store | Blob store (W2-13) chưa dựng; báo cáo là file dùng một lần, tải về là xong. Nội dung gom MỘT chỗ (`JointProductionReportBuilder`) để 3 format không lệch nhau; chữ trong báo cáo là tiếng Việt vì khách đọc |
 | **D21** | Dashboard dự án (05/11/2026) **suy dẫn khi đọc**, không có bảng tổng hợp; phần cảnh báo chứng chỉ/task là **toàn công ty** và UI phải ghi rõ | Cùng lý do D18: một bảng tổng hợp là sự thật thứ hai phải đồng bộ với mọi write. `certificate` và `task` không có `project_id`, nên gán số của chúng cho dự án sẽ là bịa ra một liên kết schema không có. Dashboard dùng chung `JointProductionMapping` với màn Production để hai nơi không thể lệch |
 | **D22** | QC vertical slice (25/11/2026) là **evidence layer append-only theo natural key weld map**, không phải trạng thái pipeline thứ hai; chưa phải toàn bộ QC plan | `weld_map_row.id` đổi khi import lại, nên hồ sơ QC phải sống theo `(project_id, weld_map_drawing_no, joint_no)`. Request/result/defect/repair/hold là fact; chỉ hai link suy dẫn `result_inspection_id`/`reexam_inspection_id` chuyển `NULL → fact id` trong transaction ghi. Summary suy dẫn bằng `InspectionLifecycleRules`; QC không tự ghi `joint_stage_event`. Maker-checker chặn người đặt hold tự release nó. Idempotency áp dụng cả bảy write và ràng buộc user-scope từ 0010. Chỉ ghi nhận API/lifecycle; UI, import/export, qualification-range gate và job approval vẫn chưa làm |
-| **D23** | Write pilot Rust (28/11/2026): **Materials create/update/delete** và `joint-production:record` được phép ghi từ `wms-server`, mount khi `WMS_ENABLE_WRITES=true`; không thêm endpoint mới vào hợp đồng | Strangler một module một lần: registers đã parity đọc, nên Materials là bảng ghi đầu tiên; Production là sự kiện append-only nên là bảng thứ hai, dùng chung `wms_core` pipeline rule với dashboard. Flag đọc "permissive" (`true`/`1`/`yes`) — giá trị sai KHÔNG bật ghi ngầm; route vắng mặt khỏi router khi flag tắt (không phải 403) để một deployment chưa qua gate không lộ đường ghi. Path/envelope/status giống hệt .NET ⇒ client không đổi code; **chưa** port import/export/allocations, mọi bảng khác vẫn .NET ghi duy nhất |
+| **D23** | [wms-server](../rust/wms-server/src/config.rs) bật ghi mặc định. Đặt `WMS_ENABLE_WRITES=false\|0\|no` để bảo trì | Router và OpenAPI cùng bỏ các route ghi nghiệp vụ. Tắt ghi export_log |
 | **D24** | Bàn giao hai phe (02/12/2026): `joint_stage_event.status` thêm `Submitted`; `:record` chọn quyền theo status; pipeline 7 bước (thêm `DimensionAfterWelding`); REJ về bước trước, riêng Visual giữ Visual; `:submit-batch` cho lô | Một người ghi không còn là "QC nghiệm thu": Construction gửi, QC chấm, mỗi nửa một quyền. Bước hiện tại vẫn suy dẫn, không lưu. `Dimension` giữ mã lưu để không phá 18 dòng cũ và file import; nhãn hiển thị mới là "Dim Before Welding". `production.edit` thành reserved, thay bằng `production.submit` + `production.judge` |
 | **D25** | Sổ tổng hợp chỉ đọc (02/12/2026): `GET …/weld-summary` suy dẫn từ CÙNG ledger pipeline + bảng QC (4 query cho toàn dự án, không query theo dòng); desktop có 3 mục nav Weld Map / Weld Production Control / Weld Summary, màn QC chi tiết mở từ board | Không lưu trạng thái thứ hai. Mọi ghi pipeline/QC phải invalidate prefix `weld-summary` — nếu sót, sổ tổng hợp phục vụ dữ liệu cũ vô thời hạn |
 | **D26** | Request NDT (02/12/2026): `qc_ndt_request` là header + các `qc_inspection` Pending; xuất workbook đúng shape import QC để nhà thầu điền rồi import lại; `:apply` mới ghi verdict NDT. Thêm method PAUT (weld map có PAUTPercent) vào catalogue + CHECK DB | Không lưu kết quả trên header — một sự thật là `qc_inspection_result`. Một file đi hai chiều (xuất/nhập) nên không có định dạng thứ hai. REJ ở NDT vẫn xử lý qua QC repair, không tạo bước pipeline mới |
@@ -1807,7 +1415,7 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **D31** | Chuẩn hoá joint/requirement (05/12/2026): `joint` + `spool` canonical (0026/0039), `joint_ndt_requirement` numeric là **nguồn số duy nhất** với trigger `0039` đồng bộ mọi writer (`'1'` = 100%, ô mơ hồ `needs_review`), `inspector_user_id` FK theo tài khoản thao tác (0028 + ghi), amend 2 bước maker-checker (0029/0038), `qc_inspection.attempt_no` (0034), `GET /qc/orphan-joints` | Không còn parser phần trăm thứ hai trong service: Data Control, QC summary, NDT request và Weld Summary đều đọc cùng phép chiếu số qua `wms_core::quality::required_methods` (LAM closes on UT). Trigger thay vì service sync vì fixture SQL/import đều phải giữ bất biến. Inspector free-text của file nhà thầu bị bỏ qua + warning: người nhập là inspector của hồ sơ. Orphan chỉ đọc để người quyết, không tạo joint giả |
 | **D32** | `LAM` = UT lamination check (05/12/2026): `inspection_method("LAM") = "UT"` (không thêm method NDT thứ 11); khi `%LAM > 0`, `Status` chỉ `Completed` khi có **UT `Accept`** **và** `report_document` kind `Lamination` mang `report_no`, thiếu ⇒ `Error Info` = `Missing lamination report`. Luật nằm trong `wms-core`, dùng chung cho Data Control, QC summary/job approval và Weld Summary | Khách nhận báo cáo lamination riêng dù kỹ thuật là UT, nên yêu cầu phải có 2 nửa: chứng từ thi hành (UT) + deliverable (báo cáo). Gộp LAM thẳng thành UT rồi bỏ qua báo cáo sẽ cho phép `Completed` sớm khi Joint chỉ có UT mối hàn. `laminationRequestNo/Date`, `laminationResult` vẫn chưa có nguồn — chỉ làm khi mở module Lamination (thêm method `LAM` vào catalogue + CHECK DB + UI) |
 
-### 7.2 Những chỗ **không chắc**, cần người khác xác nhận
+### 7.2 Các câu hỏi thiết kế trước đây (chỉ tham khảo)
 
 | # | Câu hỏi | Vì sao quan trọng | Gợi ý mặc định đã dùng |
 |---|---|---|---|
@@ -1818,26 +1426,13 @@ create/update/delete (§3.5); mọi route ghi vắng khỏi router khi flag tắ
 | **Q5** | Tiến độ tính theo **số mối hàn** hay **giá trị hợp đồng**? (plan Q3) | Quyết định ý nghĩa `GET /projects/{code}/progress` và `weightPct` | Đã tách: `progress` = số món; `acceptance/summary` = khối lượng × `weightPct` |
 | **Q6** | `material_issue` (bảng cũ) có **bỏ hẳn** hay giữ làm bảng tương thích trong lúc ETL? | Quyết định có endpoint riêng cho `material_issue` không | Đã chọn: **API chỉ phục vụ `material_item` + `material_allocation`**; ETL gộp `material_issue` → `material_allocation` |
 | **Q7** | Vật tư có cần **số lượng tồn kho** và cảnh báo thiếu? (plan Q6) | Nếu có, `material_item.qty` thành số tồn biến động ⇒ cần cơ chế trừ kho, khác hẳn "sổ cấp" | Đã chọn: **chỉ truy vết "đã dùng ở đâu"** theo plan Q6 |
-| **Q8** | IdP nào: Keycloak của CNTT hay ASP.NET Core Identity + OpenIddict? (plan §3.5) | Quyết định endpoint `POST /auth/login` nhận code hay assertion, và claim `project_codes` lấy ở đâu | Đã viết theo OIDC chuẩn, **không** phụ thuộc IdP |
+| **Q8** | Có cần tích hợp IdP của tổ chức? | Có thể thay đổi cơ chế đăng nhập | Xem §2.1 cho API hiện hành |
 | **Q9** | Ngưỡng cảnh báo "sắp hết hạn" = 30 ngày — có cấu hình theo dự án không? | Ảnh hưởng `GET /alerts` | Đã dùng `CertRules.ExpiringSoonDays` = 30, **server** quyết định, client không hard-code |
 | **Q10** | Import/xuất có cần mô hình **job bất đồng bộ** (`202` + polling) không? | Một weld map 40 000 dòng có thể vượt timeout của reverse proxy | Đã chọn **đồng bộ**; nếu cần thì thêm `GET /api/v1/jobs/{id}` — đây là **thay đổi hợp đồng**, cần duyệt |
 | **Q11** | Có cần endpoint xem lịch sử thay đổi? | Có — `GET /api/v1/audit` (lọc) + `GET /api/v1/audit/{id}` đã mở; bảng tổng §6 | **Đã mở** (đường `/audit`, không phải `/audit-logs`); vẫn giữ nguyên "không mở endpoint GHI cho client" |
 | **Q12** | `register_template` / `weld_map_template` là **2 cột JSONB trên `project`** hay **1 bảng `project_template`**? | Quyết định shape của `GET/PUT /projects/{code}/register-template` | Đã chọn **2 cột JSONB** (khớp key `registerTemplate`/`weldMap` của `project.json` cũ) |
 | **Q13** | Xoá mềm áp dụng cho **bảng nào**? | Quyết định `DELETE` trả 204 + xoá mềm hay xoá cứng, và có `deletedAt` trong response không | Đã chọn: **xoá mềm cho toàn bộ mô hình B** (plan §3.1), xoá cứng cho mô hình A vì chúng là log append-only |
 
-### 7.3 Việc phải bổ sung vào schema (ngoài 40 bảng trong plan)
+### 7.3 Thay đổi schema
 
-| Cần thêm | Vì sao | Gợi ý shape |
-|---|---|---|
-| `idempotency_record` | Không có bảng này thì `Idempotency-Key` không thể idempotent | `key` (PK, uuid), `user_id`, `method`, `path`, `request_hash`, `response_status`, `response_body`, `created_at`; index `(user_id, key)`; dọn sau 24 h |
-| `app_user` (đã có ở hệ thống cũ, **cần mang sang**) | Nguồn sự thật cho `created_by/updated_by/deleted_by` và cho map Windows identity | thêm `windows_sid`/`upn`, `oidc_subject` |
-| Cột `version` trên **mọi** bảng mô hình B | Cơ chế xung đột duy nhất | `version INTEGER NOT NULL DEFAULT 1` (plan §3.1 đã chốt) |
-| `push_subscription` | `POST /push-subscriptions` cần chỗ lưu endpoint VAPID | `id`, `user_id`, `endpoint` (unique), `p256dh`, `auth`, `created_at`, `last_success_at` |
-| `audit_log` (đã có, cần mở rộng) | Plan §3.1 yêu cầu ghi cả **ai** | thêm `actor_id`, `operation_id`, `project_id` |
-| Cột `version` cho `itp_signoff` | Vì đã xếp vào mô hình B (§7.2 Q1) | |
-
----
-
-*Đây là hợp đồng API cho **Wave 0**. Khi schema PostgreSQL và model `WMS.Domain` ổn định, mọi
-thay đổi tên field hay endpoint trong tài liệu này phải được ghi lại ở §7.1 — hợp đồng chỉ
-đổi được bằng quyết định có lý do, không bằng thói quen.*
+Theo [quy tắc migration](../db/AGENTS.md). Cập nhật quyết định liên quan ở §7.1 và đo lại §6 sau khi đổi API.

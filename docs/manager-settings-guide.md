@@ -3,7 +3,9 @@
 Trang **Settings** là nơi khai báo manager quản lý server nào, kết nối PostgreSQL nào, và
 backup ghi vào đâu. Mọi trường được kiểm tra **hai lần** bằng cùng một bộ luật: một lần khi
 bấm *Save configuration*, một lần nữa khi lưu vào kho cấu hình
-(`wms-core::manager::config::validate_config`).
+([validate_config](../rust/wms-core/src/manager/config.rs)). Đối chiếu tên ô với
+[màn Settings](../rust/wms-manager/src/ui/pages/settings_page.rs) và quyền với
+[hướng dẫn quản trị](admin-panel.md).
 
 > **Vì sao vừa cài đã thấy lỗi:** cấu hình mặc định **cố ý chưa hợp lệ**. `Server executable`
 > để rỗng và `Log path` mặc định là `logs/server.log` (đường dẫn tương đối). Chỉ cần điền
@@ -34,6 +36,10 @@ bấm *Save configuration*, một lần nữa khi lưu vào kho cấu hình
 | Backup directory | `D:\MyProject\welding-management-system\backups` |
 
 Port PostgreSQL của máy dev là **5433**. `5432` là bản copy cũ — đừng dùng.
+Đặt `WMS_MANAGER_DATABASE_URL` cho manager và `WMS_DATABASE_URL` cho server trong
+môi trường khởi chạy. Các ô PostgreSQL bên dưới cấu hình công cụ backup.
+Với CLI `wms-manager config`, khai rõ `--pgdata`, `--db-host`, `--db-port`,
+`--db-username` và `--db-name` để chọn đúng cluster.
 
 ---
 
@@ -48,9 +54,11 @@ Port PostgreSQL của máy dev là **5433**. `5432` là bản copy cũ — đừ
 | **Extra arguments** | `--urls http://127.0.0.1:5233` | Chỉ nhận `--urls`, `--environment`, `--contentroot`, mỗi flag phải có giá trị; giá trị `--urls` phải là http(s) | `--migrate`, `--create-admin`, `--username`, `--password`, `-u`, `-p`, `--login`… bị chặn theo tên |
 | **Health timeout (ms)** | `2500` | Số nguyên từ **500** đến **30000** | `0` hoặc `60000` |
 
-Lưu ý về Working directory: server đọc `db/migrations` tương đối so với thư mục làm việc, nên
-nếu thư mục đó không phải nơi có `db\migrations` thì server sẽ báo không tìm thấy migration
-lúc khởi động.
+[Manager](../rust/wms-manager/src/service.rs) tìm thư mục `migrations` cạnh file exe và
+truyền đường dẫn qua `WMS_MIGRATIONS_DIR` nếu có. Khi chạy bản build từ mã nguồn mà
+thiếu biến này, đặt Working directory ở gốc repo để tìm được `db/migrations`.
+API URL là địa chỉ manager gọi. [Server](../rust/wms-server/src/config.rs) lắng nghe theo
+`WMS_BIND` (mặc định `127.0.0.1:5233`). Đổi API URL trong manager cần khớp với địa chỉ đó.
 
 ---
 
@@ -85,6 +93,9 @@ việc chặn này có tác dụng, đừng coi việc bỏ trống là "đã an
 ---
 
 ## 5. Thẻ Security
+
+Panel bind address và Panel port là trường cấu hình tương thích với panel cũ.
+Mở manager bằng `wms-manager.exe ui`. Giá trị 5240 không phải địa chỉ API của WMS.
 
 | Ô | Ví dụ | Luật |
 |---|---|---|

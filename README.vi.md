@@ -30,7 +30,7 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 | Weld map | Sổ bản vẽ và mối hàn (`weld_map_drawing_no` + `joint_no`), import theo bước |
 | Pipeline mối hàn | Bảy bước append-only: Cutting → Dimension (trước hàn) → Fit-up → Welding → Visual → NDT → Dimension (sau hàn) |
 | Bàn giao hai phe | Construction gửi (`production.submit`), QC chấm (`production.judge`); ACC đưa mối sang bước sau, REJ trả về bước sửa đã chỉ định |
-| QC Data Control | 19 endpoint bằng chứng append-only, khóa tự nhiên theo dự án + số bản vẽ + số mối; hold, repair, inspection và maker-checker |
+| QC Data Control | Bằng chứng chỉ thêm, khóa tự nhiên theo dự án + số bản vẽ + số mối; hold, repair, inspection và maker-checker |
 | NDT | Yêu cầu và kết quả NDT gắn với mối hàn |
 | Vật liệu & bản vẽ | Sổ vật liệu theo heat number, cấp phát và xuất kho, revision bản vẽ |
 | ITP | Tài liệu ITP, các dòng kiểm tra và ký duyệt |
@@ -71,7 +71,7 @@ và cả server lẫn manager đọc cùng một logic.
 | `wms-storage` | Cache/outbox SQLite và token store cục bộ |
 | `wms-ui` | Design token và component Dioxus dùng chung |
 | `wms-file` | Codec XLSX / PDF / DOCX |
-| `wms-desktop` | Client desktop Dioxus; `grid.rs` là engine bảng dùng chung |
+| `wms-desktop` | Client Dioxus, điều hướng trong `app/`, control trong `ui/` và lưới chung trong `grid/` |
 | `wms-server` | API Axum: auth, idempotency, audit, change feed, write gate |
 | `wms-manager` | Panel quản trị và quản lý server |
 | `wms-smoke` | Gate HTTP: parity, ghi, QC, idempotency |
@@ -97,6 +97,8 @@ PostgreSQL 17 binaries, Python 3 và PowerShell.
 ```powershell
 git clone https://github.com/nguyenhoang287/welding-management-system.git
 cd welding-management-system
+$env:CARGO_BUILD_JOBS = '2'
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP "wms-target-$PID"
 
 .\wms.ps1 doctor      # kiểm tra PostgreSQL, cargo, python
 .\wms.ps1 db init     # tạo cluster PostgreSQL 17 cục bộ (một lần)
@@ -109,19 +111,11 @@ cd welding-management-system
 
 ### Tài khoản đầu tiên
 
-Database trống không có `app_user`, mà mọi route tạo tài khoản đều cần một Admin
-đã đăng nhập. Tạo tay một lần:
-
-```powershell
-# Mật khẩu đọc từ biến môi trường, không nằm trên argv.
-$env:WMS_BOOTSTRAP_PASSWORD = "<mat-khau>"
-dist\rust\server\wms-server.exe --bootstrap-admin admin
-Remove-Item Env:\WMS_BOOTSTRAP_PASSWORD
-```
-
-Lệnh này từ chối chạy khi `org` hoặc `app_user` đã có dòng, nên không thể ghi đè
-một hệ thống đang chạy. Panel manager giữ bảng tài khoản riêng (`admin_user`),
-tạo bằng `wms-manager setup --username admin`.
+`.\wms.ps1 up` chạy migration và hỗ trợ tạo Admin đầu tiên. Với bản đóng gói, đặt
+`WMS_DATABASE_URL`, `WMS_MIGRATIONS_DIR` trỏ tới thư mục SQL và `WMS_BOOTSTRAP_PASSWORD`
+qua môi trường trước khi chạy `dist\rust\server\wms-server.exe --bootstrap-admin admin`.
+Lệnh từ chối nếu đã có org hoặc app_user. Xoá biến mật khẩu sau khi chạy.
+[Manager](docs/admin-panel.md) dùng tài khoản riêng, tạo bằng `wms-manager setup --username admin`.
 
 ## Chạy từng phần bằng tay
 
@@ -150,12 +144,14 @@ Mỗi response mang `X-Request-Id`; `/healthz` và `/readyz` không ghi access l
 
 ## Cổng chất lượng
 
+Nếu chỉ sửa tài liệu, chạy `python scripts/check-baseline.py --quick` để kiểm tra liên kết, schema, danh sách crate và tổng test đã ghi mà không biên dịch. Khi sửa mã, thiết lập `WMS_TEST_CONNECTION` cho PostgreSQL thử đã migrate theo [AGENTS.md](AGENTS.md) rồi chạy đầy đủ.
+
 ```powershell
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo check --manifest-path rust/Cargo.toml --workspace --all-targets
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo deny --manifest-path rust/Cargo.toml --config deny.toml check
-cargo test --manifest-path rust/Cargo.toml --workspace -j 2
+cargo test --manifest-path rust/Cargo.toml --workspace -j 2 -- --nocapture
 python scripts/check-baseline.py
 ```
 
@@ -171,11 +167,13 @@ cho advisory, license và source.
 
 | Chủ đề | File |
 |---|---|
-| API contract và bảng endpoint | `docs/api-contract.md` |
-| Vai trò, quyền và panel quản trị | `docs/admin-panel.md` |
-| Quy tắc UI cho màn desktop mới | `docs/desktop-ui-rules.md` |
-| Hướng dẫn điền Settings của Manager | `docs/manager-settings-guide.md` |
-| Sync desktop, cache và change feed | `docs/desktop-sync-plan.md` |
+| Hướng dẫn cho agent và kiểm tra | [AGENTS.md](AGENTS.md) |
+| Migration và ledger | [db/AGENTS.md](db/AGENTS.md) |
+| API contract và bảng endpoint | [docs/api-contract.md](docs/api-contract.md) |
+| Vai trò, quyền và panel quản trị | [docs/admin-panel.md](docs/admin-panel.md) |
+| Quy tắc UI cho màn desktop mới | [docs/desktop-ui-rules.md](docs/desktop-ui-rules.md) |
+| Hướng dẫn điền Settings của Manager | [docs/manager-settings-guide.md](docs/manager-settings-guide.md) |
+| Sync desktop, cache và change feed | [docs/desktop-sync-rules.md](docs/desktop-sync-rules.md) |
 
 ## Trạng thái
 

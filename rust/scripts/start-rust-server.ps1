@@ -1,12 +1,11 @@
-﻿# Dev launcher for the Rust shadow server.
+﻿# Dev launcher for the Rust API server.
 #
 # Three repo rules shape this script:
 #   1. Every script that starts a process must hide its console window
 #      (CreateNoWindow + Hidden) — the user complained about consoles blinking.
 #   2. The caller gets a hard failure instead of a half-started server: the
 #      script waits for /readyz before reporting success.
-#   3. Writes stay OFF unless -EnableWrites is explicit. A deployment that has
-#      not passed its write gate must not expose a mutating route by accident.
+#   3. Business writes default to ON. Use -ReadOnly for maintenance mode.
 #
 # Credentials are never baked in. The connection string must arrive through
 # WMS_DATABASE_URL (env or config) or the -ConnectionString parameter; scripts
@@ -43,7 +42,9 @@ if ([string]::IsNullOrWhiteSpace($ConnectionString)) {
     $ConnectionString = ConvertTo-PostgresUrl -InputText $ConnectionString
 }
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$exe = Join-Path $root "rust\target\$Profile\wms-server.exe"
+# Use the same target as the build, including the agent's external target.
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'rust\target' }
+$exe = Join-Path $targetRoot "$Profile\wms-server.exe"
 if (-not (Test-Path $exe)) { throw "Missing $exe" }
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
 $psi.FileName = $exe
