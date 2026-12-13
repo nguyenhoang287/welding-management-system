@@ -304,8 +304,7 @@ pub fn WeldMap(
         .iter()
         .filter(|column| !hidden().contains(&column.key))
         .count();
-    let active_cell = (sheet.active)();
-    let window = sheet.window_for(row_window(), &rows_now, active_cell.as_ref());
+    let window = row_window();
 
     let keyboard = use_callback(move |event: KeyboardEvent| {
         let all = sheet_rows();

@@ -584,7 +584,11 @@ pub(crate) fn copy_selection<R: SheetRow, C: SheetColumn>(
     let text = selection_tsv(rows, columns, bounds);
     let cells = (bounds.1 - bounds.0 + 1) * (bounds.3 - bounds.2 + 1);
     match crate::clipboard::write_text(&text) {
-        Ok(()) => on_notice.call(format!("Copied {cells} cell(s).")),
+        Ok(()) => {
+            let notice = try_consume_context::<crate::window::ClipboardNotice>()
+                .map_or(on_notice, |local| local.0);
+            notice.call(format!("Copied {}.", crate::ui::counted(cells, "cell")));
+        }
         Err(error) => on_error.call(error),
     }
 }

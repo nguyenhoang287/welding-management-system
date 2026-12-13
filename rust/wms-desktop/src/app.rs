@@ -547,6 +547,12 @@ pub(crate) fn App() -> Element {
         });
     });
 
+    use_context_provider(|| {
+        window::ClipboardNotice(EventHandler::new(move |message: String| {
+            push_toast(toast, message, false);
+        }))
+    });
+
     // Every save a screen reports also wakes the other windows: the notice is
     // the one place all of them already pass through.
     let notify: EventHandler<String> = EventHandler::new(move |message| {

@@ -136,6 +136,12 @@ fn parse_optional_number(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DraftExit {
+    Close,
+    Method(InspectionMethod),
+}
+
 #[component]
 pub fn NdtReportDialog(
     row: DataControlRowDto,
@@ -152,7 +158,8 @@ pub fn NdtReportDialog(
     let mut load_error = use_signal(|| None::<String>);
     let mut method = use_signal(|| default_method(&row));
     let mut report_no = use_signal(String::new);
-    let mut report_date = use_signal(|| crate::today::local_today().format("%Y-%m-%d").to_string());
+    let initial_date = use_hook(|| crate::today::local_today().format("%Y-%m-%d").to_string());
+    let mut report_date = use_signal(|| initial_date.clone());
     let mut result = use_signal(|| InspectionResult::Accept);
     let mut inspector = use_signal(String::new);
     let mut standard = use_signal(String::new);
@@ -173,6 +180,38 @@ pub fn NdtReportDialog(
     let mut history_generation = use_signal(|| 0u64);
     let mut errors = use_signal(BTreeMap::<String, String>::new);
     let mut busy = use_signal(|| false);
+
+    let mut discard = use_signal(|| None::<DraftExit>);
+    crate::ui::use_modal_focus("ndt-report-panel", ".dc-scroll");
+    let request_exit = use_callback(move |action: DraftExit| {
+        if busy() || matches!(action, DraftExit::Method(next) if next == method()) {
+            return;
+        }
+        let dirty = [
+            &report_no,
+            &inspector,
+            &standard,
+            &clause,
+            &notes,
+            &defect_type,
+            &defect_location,
+            &defect_length,
+            &defect_unit,
+        ]
+        .iter()
+        .any(|field| !field.read().is_empty())
+            || report_date() != initial_date
+            || result() != InspectionResult::Accept
+            || !defects.read().is_empty();
+        if dirty {
+            discard.set(Some(action));
+        } else {
+            match action {
+                DraftExit::Close => on_close.call(()),
+                DraftExit::Method(next) => method.set(next),
+            }
+        }
+    });
 
     let drawing = row.drawing_no.clone();
     let joint = row.joint_no.clone();
@@ -432,11 +471,24 @@ pub fn NdtReportDialog(
     });
 
     rsx! {
-        div { class: "scrim", onclick: move |_| if !busy() { on_close.call(()) },
+        div { class: "scrim", onclick: move |_| request_exit.call(DraftExit::Close),
             div {
+                id: "ndt-report-panel",
                 class: "dialog ndt-dialog",
                 role: "dialog",
                 "aria-modal": "true",
+                "aria-label": "NDT report",
+                tabindex: "-1",
+                onkeydown: move |event| {
+                    if event.key() == Key::Escape {
+                        event.stop_propagation();
+                        if discard.read().is_some() {
+                            discard.set(None);
+                        } else {
+                            request_exit.call(DraftExit::Close);
+                        }
+                    }
+                },
                 onclick: move |event| event.stop_propagation(),
                 header {
                     div {
@@ -448,7 +500,7 @@ pub fn NdtReportDialog(
                             }
                         }
                     }
-                    button { class: "btn ghost sm", disabled: busy(), onclick: move |_| on_close.call(()), "Close" }
+                    button { class: "btn ghost sm", disabled: busy(), onclick: move |_| request_exit.call(DraftExit::Close), "Close" }
                 }
                 div { class: "dialog-body",
                     if loading() {
@@ -464,7 +516,7 @@ pub fn NdtReportDialog(
                                     r#type: "button",
                                     "aria-pressed": if method_option == selected { "true" } else { "false" },
                                     disabled: busy(),
-                                    onclick: move |_| method.set(method_option),
+                                    onclick: move |_| request_exit.call(DraftExit::Method(method_option)),
                                     "{method_option.label()}"
                                     if required(&row, method_option) {
                                         span { class: "ndt-required", "•" }
@@ -661,12 +713,35 @@ pub fn NdtReportDialog(
                     }
                 }
                 div { class: "dialog-actions",
-                    button { class: "btn", onclick: move |_| on_close.call(()), "Cancel" }
-                    button {
-                        class: "btn primary",
-                        disabled: busy() || loading(),
-                        onclick: submit,
-                        if busy() { "Saving…" } else { "Save report" }
+                    if let Some(action) = discard() {
+                        span { class: "draft-discard-message", role: "alert",
+                            if action == DraftExit::Close { "Close and discard the unsaved report?" }
+                            else { "Changing method will discard the current report draft." }
+                        }
+                        button { class: "btn", disabled: busy(), onclick: move |_| discard.set(None), "Keep editing" }
+                        button {
+                            class: "btn danger-solid", disabled: busy(),
+                            onclick: move |_| {
+                                if busy() { return; }
+                                discard.set(None);
+                                match action {
+                                    DraftExit::Close => on_close.call(()),
+                                    DraftExit::Method(next) => {
+                                        report_date.set(crate::today::local_today().format("%Y-%m-%d").to_string());
+                                        method.set(next);
+                                    }
+                                }
+                            },
+                            "Discard draft"
+                        }
+                    } else {
+                        button { class: "btn", disabled: busy(), onclick: move |_| request_exit.call(DraftExit::Close), "Cancel" }
+                        button {
+                            class: "btn primary",
+                            disabled: busy() || loading() || load_error.read().is_some(),
+                            onclick: submit,
+                            if busy() { "Saving…" } else { "Save report" }
+                        }
                     }
                 }
             }

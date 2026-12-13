@@ -2,7 +2,7 @@ use dioxus::prelude::Key;
 use wms_contract::columns::ColumnSpec;
 
 use super::model::{
-    ActiveCell, SheetRow, active_at, fold_typed, row_edge, row_window, window_with_active,
+    ActiveCell, SheetRow, active_at, fold_typed, row_edge, row_window, virtual_rows,
 };
 use super::state::{SheetNav, sheet_nav, starts_selection};
 
@@ -102,7 +102,7 @@ fn folding_the_same_text_is_not_a_change() {
 }
 
 #[test]
-fn shared_sheet_navigation_and_window_widening_match_excel_rules() {
+fn shared_sheet_navigation_and_pinned_rows_match_excel_rules() {
     let rows = [
         StubRow {
             id: "r1",
@@ -149,5 +149,8 @@ fn shared_sheet_navigation_and_window_widening_match_excel_rules() {
         Some("b".to_string())
     );
     let last_row = active_at(&rows, COLS, 2, 0, false).expect("last row");
-    assert_eq!(window_with_active((0, 1), &rows, Some(&last_row)), (0, 3));
+    assert_eq!(
+        virtual_rows((0, 1), &rows, Some(&last_row)),
+        vec![(0, 0), (2, 1)]
+    );
 }

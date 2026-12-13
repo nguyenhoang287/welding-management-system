@@ -371,18 +371,36 @@ pub(crate) fn row_edge<R: SheetRow, C: SheetColumn>(
     active_at(rows, columns, row, column, false)
 }
 
-/// Widen a row window so the active cell stays mounted even when the viewport
-/// has scrolled away from it; unmounting its input would drop the keystroke.
-pub(crate) fn window_with_active<R: SheetRow>(
+/// Keep the viewport plus at most one off-screen active row. A selected
+/// cell can retain focus (and an editor stay mounted) without rendering the
+/// intervening rows. Each index carries the number of skipped rows before it.
+pub(crate) fn virtual_rows<R: SheetRow>(
     window: (usize, usize),
     rows: &[R],
     active: Option<&ActiveCell>,
-) -> (usize, usize) {
-    let (start, end) = window;
-    match active.and_then(|cell| rows.iter().position(|row| row_key(row) == cell.row)) {
-        Some(index) => (start.min(index), end.max(index + 1)),
-        None => (start, end),
+) -> Vec<(usize, usize)> {
+    let start = window.0.min(rows.len());
+    let end = window.1.clamp(start, rows.len());
+    let pinned = active
+        .and_then(|cell| rows.iter().position(|row| row_key(row) == cell.row))
+        .filter(|index| !(start..end).contains(index));
+    let mut visible: Vec<_> = (start..end).collect();
+    if let Some(index) = pinned {
+        if index < start {
+            visible.insert(0, index);
+        } else {
+            visible.push(index);
+        }
     }
+    let mut next = 0;
+    visible
+        .into_iter()
+        .map(|index| {
+            let skipped = index - next;
+            next = index + 1;
+            (index, skipped)
+        })
+        .collect()
 }
 
 /// The rows of a long table that must exist in the DOM: everything the viewport

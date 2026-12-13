@@ -86,8 +86,7 @@ pub fn Registers(
 
     let rows_now = sheet_rows();
     let columns_now = grid::visible_columns(columns_for(current), &hidden());
-    let active_cell = (sheet.active)();
-    let window = sheet.window_for(row_window(), &rows_now, active_cell.as_ref());
+    let window = row_window();
 
     let keyboard = use_callback(move |event: KeyboardEvent| {
         let all = sheet_rows();

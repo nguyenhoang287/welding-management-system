@@ -229,14 +229,8 @@ pub fn Quality(
 
     let inspection_rows_now = inspection_rows();
     let hold_rows_now = hold_rows();
-    let inspection_active_now = (inspection_sheet.active)();
-    let hold_active_now = (hold_sheet.active)();
-    let inspection_win = inspection_sheet.window_for(
-        inspection_window(),
-        &inspection_rows_now,
-        inspection_active_now.as_ref(),
-    );
-    let hold_win = hold_sheet.window_for(hold_window(), &hold_rows_now, hold_active_now.as_ref());
+    let inspection_win = inspection_window();
+    let hold_win = hold_window();
 
     let hold_selectable = &HOLD_SHEET_COLUMNS[..HOLD_SHEET_COLUMNS.len() - 1];
 

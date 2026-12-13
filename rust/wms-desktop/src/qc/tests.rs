@@ -2,7 +2,7 @@ use chrono::NaiveDate;
 use dioxus::prelude::Key;
 use wms_contract::qc::{HoldDto, InspectionDto, InspectionMethod, InspectionResult};
 
-use crate::grid::{self, CellRef, SheetNav, SheetRow, sheet_nav, window_with_active};
+use crate::grid::{self, CellRef, SheetNav, SheetRow, sheet_nav, virtual_rows};
 
 use super::io::*;
 use super::rows::*;
@@ -477,15 +477,22 @@ fn tab_walks_to_the_next_cell_and_wraps_to_the_next_row() {
 }
 
 #[test]
-fn the_row_window_widens_to_keep_the_active_cell_rendered() {
+fn the_viewport_keeps_one_distant_active_row_and_skips_the_gap() {
     let rows = attempt_rows(6);
     let active = grid::active_at(&rows, &INSPECTION_SHEET_COLUMNS, 2, 1, false).unwrap();
-    // Above the window: the start moves up to it.
-    assert_eq!(window_with_active((4, 6), &rows, Some(&active)), (2, 6));
-    // Below the window: the end moves down past it.
-    assert_eq!(window_with_active((0, 2), &rows, Some(&active)), (0, 3));
-    // No active cell: the window is exactly what the viewport asked for.
-    assert_eq!(window_with_active((0, 2), &rows, None), (0, 2));
+    assert_eq!(
+        virtual_rows((4, 6), &rows, Some(&active)),
+        vec![(2, 2), (4, 1), (5, 0)]
+    );
+    assert_eq!(
+        virtual_rows((0, 1), &rows, Some(&active)),
+        vec![(0, 0), (2, 1)]
+    );
+    assert_eq!(
+        virtual_rows((2, 4), &rows, Some(&active)),
+        vec![(2, 2), (3, 0)]
+    );
+    assert_eq!(virtual_rows((0, 2), &rows, None), vec![(0, 0), (1, 0)]);
 }
 
 #[test]

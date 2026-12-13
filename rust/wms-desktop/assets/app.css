@@ -423,7 +423,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
 .sb-nav .nav-item > .soon, .sb-nav .grp-btn > .soon {
     flex: 0 0 auto; height: 18px; padding: 0 6px; border-radius: 9px;
     background: var(--neutral-soft); color: var(--neutral);
-    font-size: 11px; font-weight: 500; line-height: 18px; white-space: nowrap;
+    font-size: 12px; font-weight: 500; line-height: 18px; white-space: nowrap;
 }
 @media (prefers-reduced-motion: reduce) {
     .grp-panel, .sb-nav .grp-btn > .chev { transition: none; }
@@ -797,6 +797,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
    grid is ~240px of absolutely-positioned box: it belongs to the scroll area, so
    without this the two buttons a person needs to finish are pushed off the
    bottom of the dialog and covered by the calendar itself. */
+.draft-discard-message { margin-inline-end: auto; color: var(--bad-ink); font-size: 12px; }
 .dialog-actions {
     position: sticky; bottom: 0; z-index: 35;
     display: flex; justify-content: flex-end; gap: 8px;
@@ -1010,7 +1011,7 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border-bottom: 1px solid var(--border);
     border-right: 1px solid var(--border);
     padding: 0 8px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;

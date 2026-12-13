@@ -14,6 +14,7 @@ use super::model::{
     selection_bounds,
 };
 use super::state::SheetState;
+use super::virtual_rows;
 
 pub(crate) type CellToneFn<'a, R, C> = &'a dyn Fn(&R, &C) -> Option<&'static str>;
 pub(crate) type HeadRenderFn<'a, C> = &'a dyn Fn(&C, bool, Option<&str>) -> Element;
@@ -290,8 +291,8 @@ fn render_pane<R: SheetRow + Clone + 'static, C: GridColumn>(
     frozen_pane: bool,
     options: &SplitSheetOptions<'_, R, C>,
     ctx: &CellRenderCtx<'_, R, C>,
+    visible: &[(usize, usize)],
 ) -> Element {
-    let (window_start, window_end) = options.window;
     let active_key = ctx.active_cell.map(|cell| cell.key.as_str());
     let pane_columns: Vec<(usize, &C)> = options
         .columns
@@ -317,23 +318,15 @@ fn render_pane<R: SheetRow + Clone + 'static, C: GridColumn>(
                     }
                 }
                 tbody {
-                    if window_start > 0 {
-                        tr {
-                            td {
-                                class: "dc-spacer",
-                                colspan: "{colspan}",
-                                style: "height:{window_start as f64 * ROW_HEIGHT}px",
+                    for &(row_index, gap) in visible {
+                        if gap > 0 {
+                            tr { key: "gap-{row_index}", "aria-hidden": "true",
+                                td { class: "dc-spacer", colspan: "{colspan}",
+                                    style: "height:{gap as f64 * ROW_HEIGHT}px" }
                             }
                         }
-                    }
-                    for (row_index, row) in options
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .skip(window_start)
-                        .take(window_end.saturating_sub(window_start))
-                    {
                         {
+                            let row = &options.rows[row_index];
                             let row_id = row_key(row);
                             let row_active = ctx
                                 .active_cell
@@ -375,8 +368,9 @@ pub(crate) fn render_split_sheet<R: SheetRow + Clone + 'static, C: GridColumn>(
         (Some(anchor), Some(focus)) => selection_bounds(anchor, focus, options.rows, selectable),
         _ => None,
     };
-    let trailing =
-        ((options.rows.len().saturating_sub(options.window.1)) as f64 * ROW_HEIGHT) as i64;
+    let visible = virtual_rows(options.window, options.rows, active_cell.as_ref());
+    let last = visible.last().map_or(0, |&(index, _)| index + 1);
+    let trailing = (options.rows.len().saturating_sub(last) as f64 * ROW_HEIGHT) as i64;
     let on_keydown = options.on_keydown;
     let mut scroll_top = options.state.scroll_top;
     let mut viewport_h = options.state.viewport_h;
@@ -419,8 +413,8 @@ pub(crate) fn render_split_sheet<R: SheetRow + Clone + 'static, C: GridColumn>(
                 }
             },
             div { class: "dc-grid-inner", style: "padding-bottom:{trailing}px",
-                { render_pane("dc-left", "tbl data-control-table dc-left-table", true, &options, &ctx) }
-                { render_pane("dc-right", "tbl data-control-table dc-right-table", false, &options, &ctx) }
+                { render_pane("dc-left", "tbl data-control-table dc-left-table", true, &options, &ctx, &visible) }
+                { render_pane("dc-right", "tbl data-control-table dc-right-table", false, &options, &ctx, &visible) }
             }
         }
     }

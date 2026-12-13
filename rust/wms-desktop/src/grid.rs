@@ -14,7 +14,7 @@ pub(crate) use master::{MasterGrid, MasterGridKind};
 pub(crate) use model::{
     ActiveCell, ActiveCellInput, CellRef, GridColumn, ROW_HEIGHT, ROW_OVERSCAN, SheetColumn,
     SheetRow, active_at, cell_class, fold_draft, move_selection, row_edge, row_key, row_window,
-    selection_bounds, selection_tsv, tab_target, visible_columns, width_style, window_with_active,
+    selection_bounds, selection_tsv, tab_target, virtual_rows, visible_columns, width_style,
 };
 #[allow(unused_imports)]
 pub(crate) use outbox::{

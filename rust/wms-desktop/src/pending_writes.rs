@@ -125,7 +125,7 @@ pub fn PendingWrites(
                         crate::ui::EmptyState {
                             title: "Nothing is waiting".to_string(),
                             detail: Some(
-                                "Every change made on this computer has reached the server.".to_string()
+                                "There are no changes waiting to be sent.".to_string()
                             ),
                         }
                     }

@@ -27,6 +27,10 @@ use crate::{ScreenProps, screen};
 /// The serial of the window that owns the login and the project gate.
 pub(crate) const MAIN_WINDOW: u64 = 0;
 
+/// Clipboard feedback is local to this window and never broadcasts a data change.
+#[derive(Clone, Copy)]
+pub(crate) struct ClipboardNotice(pub(crate) EventHandler<String>);
+
 /// What one window tells the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowEventKind {
@@ -202,6 +206,12 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
                 }
             }
         }
+    });
+
+    use_context_provider(|| {
+        ClipboardNotice(EventHandler::new(move |text: String| {
+            notice.set(Some((text, false)));
+        }))
     });
 
     let title_route = route();

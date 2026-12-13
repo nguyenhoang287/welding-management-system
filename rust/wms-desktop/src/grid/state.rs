@@ -8,7 +8,7 @@ use dioxus::prelude::*;
 
 use super::model::{
     ActiveCell, CellRef, ROW_HEIGHT, ROW_OVERSCAN, SheetColumn, SheetRow, active_at,
-    move_selection, row_edge, row_window, tab_target, window_with_active,
+    move_selection, row_edge, row_window, tab_target,
 };
 use super::outbox::copy_selection;
 
@@ -88,15 +88,6 @@ impl SheetState {
     pub(crate) fn clear_selection(mut self) {
         self.active.set(None);
         self.anchor.set(None);
-    }
-
-    pub(crate) fn window_for<R: SheetRow>(
-        self,
-        window: (usize, usize),
-        rows: &[R],
-        active: Option<&ActiveCell>,
-    ) -> (usize, usize) {
-        window_with_active(window, rows, active)
     }
 }
 

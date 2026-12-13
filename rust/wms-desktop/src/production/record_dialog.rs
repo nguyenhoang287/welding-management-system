@@ -53,38 +53,59 @@ pub(super) fn RecordDialog(
         .collect();
 
     let mut stage = use_signal(|| default_stage);
-    let mut status = use_signal(|| {
-        if current_stage.is_none() {
-            JointStageStatus::Failed
-        } else if current_stage
-            .is_some_and(|stage| wms_core::owner(stage) == wms_core::StageOwner::Construction)
-        {
-            JointStageStatus::Submitted
-        } else {
-            JointStageStatus::Passed
-        }
-    });
-    let mut work_date = use_signal(crate::today::local_today_text);
+    let initial_status = if current_stage.is_none() {
+        JointStageStatus::Failed
+    } else if current_stage
+        .is_some_and(|stage| wms_core::owner(stage) == wms_core::StageOwner::Construction)
+    {
+        JointStageStatus::Submitted
+    } else {
+        JointStageStatus::Passed
+    };
+    let mut status = use_signal(|| initial_status);
+    let initial_date = use_hook(crate::today::local_today_text);
+    let mut work_date = use_signal(|| initial_date.clone());
     let mut notes = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut problem = use_signal(|| None::<String>);
+
+    let mut discard = use_signal(|| false);
+    crate::ui::use_modal_focus("production-record-panel", ".dc-scroll");
+    let request_close = use_callback(move |_: ()| {
+        if busy() {
+            return;
+        }
+        if !notes.read().is_empty()
+            || work_date() != initial_date
+            || stage() != default_stage
+            || status() != initial_status
+        {
+            discard.set(true);
+        } else {
+            on_close.call(());
+        }
+    });
 
     let drawing = row.weld_map_drawing_no.clone();
     let joint = row.joint_no.clone();
 
     rsx! {
-        div { class: "scrim", onclick: move |_| on_close.call(()),
+        div { class: "scrim", onclick: move |_| request_close.call(()),
             div {
+                id: "production-record-panel",
                 class: "dialog",
                 role: "dialog",
                 "aria-modal": "true",
                 "aria-label": "Record a production step",
                 tabindex: "-1",
-                autofocus: true,
                 onkeydown: move |event| {
                     if event.key() == Key::Escape {
                         event.stop_propagation();
-                        on_close.call(());
+                        if discard() {
+                            discard.set(false);
+                        } else {
+                            request_close.call(());
+                        }
                     }
                 },
                 onclick: move |event| event.stop_propagation(),
@@ -198,9 +219,15 @@ pub(super) fn RecordDialog(
                 }
 
                 div { class: "dialog-actions",
+                    if discard() {
+                        span { class: "draft-discard-message", role: "alert", "Close and discard the unsaved step?" }
+                        button { class: "btn", disabled: busy(), onclick: move |_| discard.set(false), "Keep editing" }
+                        button { class: "btn danger-solid", disabled: busy(), onclick: move |_| if !busy() { on_close.call(()) }, "Discard draft" }
+                    } else {
                     button {
                         class: "btn",
-                        onclick: move |_| on_close.call(()),
+                        disabled: busy(),
+                        onclick: move |_| request_close.call(()),
                         "Cancel"
                     }
                     button {
@@ -319,6 +346,7 @@ pub(super) fn RecordDialog(
                         } else {
                             "Record {crate::stage_label(stage())}"
                         }
+                    }
                     }
                 }
             }
