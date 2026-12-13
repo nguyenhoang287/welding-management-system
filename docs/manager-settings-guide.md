@@ -82,6 +82,22 @@ Windows hiện tại — tức là vào nhầm cluster cũ.
 
 ## 4. Thẻ Backup
 
+Từ bản có backup WPS, hãy đặt biến môi trường **WMS_FILE_ROOT** của tiến trình
+Manager thành đường dẫn tuyệt đối tới đúng kho tệp của máy chủ được sao lưu. Nếu
+PostgreSQL tham chiếu tệp WPS mà kho chưa cấu hình, thiếu tệp, sai kích thước hoặc
+sai SHA-256, Manager từ chối tạo backup. Manager không sửa kho nguồn.
+
+Giữ nguyên cả thư mục **.wms-backup**, không chỉ tệp **.dump**. Gói gồm PostgreSQL
+dump, **manifest.json** và nội dung WPS theo cùng snapshot. Verify kiểm tra cả
+dump lẫn từng tệp; backup **.dump** cũ chỉ xác minh được dữ liệu PostgreSQL.
+Verify/Restore trong Manager vẫn cần bản ghi lịch sử của gói. Khi mất kho
+quản trị, giữ nguyên manifest ngoài DB để đối chiếu dump và tệp khi phục hồi riêng.
+
+Restore vẫn chỉ tạo database mới tên **wms_restore_***. Gói mới còn đặt tệp vào
+thư mục **<database>.files** mới cạnh gói backup. Dùng đường dẫn Manager báo làm
+WMS_FILE_ROOT của **server thử nghiệm** kết nối clone. Không trỏ server thử vào
+kho nguồn. Backup legacy không tự khôi phục tệp WPS.
+
 | Ô | Ví dụ | Luật | Lỗi thường gặp |
 |---|---|---|---|
 | **Backup directory** | `D:\backups\wms` | Đường dẫn **tuyệt đối** và **không được nằm trong PGDATA** (cả hai chiều: backup ⊄ PGDATA và PGDATA ⊄ backup) | `D:\pgdata-wms\dump` · `D:\` khi PGDATA là `D:\pgdata-wms` |

@@ -1,4 +1,5 @@
-use std::io::Read;
+#[path = "backup_bundle.rs"]
+mod backup_bundle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -430,7 +431,8 @@ impl ManagerService {
     pub fn create_backup(&mut self, options: &BackupOptions) -> Result<BackupRecord> {
         self.db
             .ensure_permission(&self.session, wms_core::manager::access::BACKUP_MANAGE)?;
-        if !options.database_name.is_ascii()
+        if options.database_name.is_empty()
+            || !options.database_name.is_ascii()
             || !options
                 .database_name
                 .chars()
@@ -448,7 +450,7 @@ impl ManagerService {
             // the second rename replaced the first. A short random suffix makes
             // every backup its own file; the timestamp still sorts sensibly.
             file_name: format!(
-                "wms_{}_{}_{}.dump",
+                "wms-v1-bundle_{}_{}_{}.dump",
                 options.database_name,
                 Utc::now().format("%Y%m%d_%H%M%S"),
                 &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -474,7 +476,6 @@ impl ManagerService {
             )));
         }
         std::fs::create_dir_all(&self.config.backup.directory)?;
-        let temp_path = output_path.with_extension("dump.part");
         let environment = std::env::var("PGPASSWORD").ok();
         let mut command = Command::new(&pg_dump);
         command
@@ -484,35 +485,20 @@ impl ManagerService {
             .args([
                 "--format=custom",
                 "--no-owner",
+                "--no-password",
                 "--dbname",
                 &options.database_name,
-                "--file",
             ])
-            .arg(&temp_path)
             .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         if let Some(password) = environment {
             command.env("PGPASSWORD", password);
         }
-        let status = run_tool(command, "pg_dump")?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(Error::Message(format!("pg_dump failed with {status}.")));
-        }
-        let mut file = std::fs::File::open(&temp_path)?;
-        let mut hasher = Sha256::new();
-        let mut size_bytes = 0i64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-            size_bytes += count as i64;
-        }
-        drop(file);
-        let sha256 = hex::encode(hasher.finalize());
-        std::fs::rename(&temp_path, &output_path)?;
+        let (output_path, sha256, size_bytes) = backup_bundle::create(
+            &output_path,
+            &self.config.postgres,
+            &options.database_name,
+            command,
+        )?;
         let record = BackupRecord {
             id: 0,
             file_path: output_path.to_string_lossy().into_owned(),
@@ -544,6 +530,9 @@ impl ManagerService {
                 "Backup is not present in this manager's history.".into(),
             ));
         };
+        if backup_bundle::is_bundled(path) {
+            return Ok(backup_bundle::verified(path, &record.sha256)?.is_some());
+        }
         Ok(backup_sha256(path)? == record.sha256)
     }
 
@@ -591,11 +580,19 @@ impl ManagerService {
                     "Restore source is not present in this manager's backup history.".into(),
                 )
             })?;
-        if backup_sha256(&backup_path)? != record.sha256 {
-            return Err(Error::Message(
-                "Backup SHA-256 does not match the recorded value.".into(),
-            ));
-        }
+        let integrity_error =
+            || Error::Message("Backup SHA-256 does not match the recorded value.".into());
+        let manifest = if backup_bundle::is_bundled(&backup_path) {
+            Some(
+                backup_bundle::verified(&backup_path, &record.sha256)?
+                    .ok_or_else(integrity_error)?,
+            )
+        } else {
+            if backup_sha256(&backup_path)? != record.sha256 {
+                return Err(integrity_error());
+            }
+            None
+        };
         if !pg_restore.is_file() {
             return Err(Error::Message(format!(
                 "pg_restore not found: {}",
@@ -628,6 +625,8 @@ impl ManagerService {
                 "--command",
                 &create_sql,
             ])
+            // Do not prefix structured CLI output with psql's command tag.
+            .stdout(std::process::Stdio::null())
             .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         let create_status = run_tool(create, "psql (create clone)")?;
         if !create_status.success() {
@@ -648,7 +647,9 @@ impl ManagerService {
                 "--dbname",
                 &target_database,
             ])
-            .arg(&backup_path)
+            .stdin(std::process::Stdio::from(std::fs::File::open(
+                &backup_path,
+            )?))
             .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
         if let Ok(password) = std::env::var("PGPASSWORD") {
             command.env("PGPASSWORD", password);
@@ -663,6 +664,17 @@ impl ManagerService {
             )?;
             return Err(Error::Message(format!("pg_restore failed with {status}.")));
         }
+        let storage = if let Some(manifest) = &manifest {
+            let root = backup_bundle::restore_files(&backup_path, &target_database, manifest)
+                .map_err(|e| {
+                    Error::Message(format!(
+                        "Clone database restored but WPS file restore failed: {e}"
+                    ))
+                })?;
+            format!(" Clone WMS_FILE_ROOT: {}.", root.display())
+        } else {
+            " This is a legacy database-only backup; WPS files were not restored.".into()
+        };
         self.db.write_audit(
             &self.session,
             "backup.restore.clone",
@@ -670,7 +682,7 @@ impl ManagerService {
             Some(&record.sha256),
         )?;
         Ok(format!(
-            "Restored clone database {target_database} from {} (SHA-256 verified).",
+            "Restored clone database {target_database} from {} (SHA-256 verified).{storage}",
             backup_path.display()
         ))
     }

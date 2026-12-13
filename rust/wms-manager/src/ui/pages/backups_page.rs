@@ -70,14 +70,14 @@ pub(crate) fn BackupsPage(
         Some(BackupConfirm::ProductionBackup { database }) => (
             "Back up the production database".to_string(),
             format!(
-                "This creates a dump of \"{database}\" — the live database. It can take minutes and holds locks while pg_dump runs."
+                "This backs up the WPS files and a PostgreSQL dump of \"{database}\" — the live database. It can take minutes and holds locks while pg_dump runs."
             ),
             "Create production backup".to_string(),
         ),
         Some(BackupConfirm::Restore { backup, target }) => (
             "Restore into a clone database".to_string(),
             format!(
-                "pg_restore will write \"{backup}\" into a NEW database \"{target}\". The file's SHA-256 is verified against the manager's history first. Production restore and live swap do not exist."
+                "Manager will restore \"{backup}\" into a NEW database \"{target}\". New bundles also restore WPS files into a separate new store. The source is verified before restore. Production restore and live swap do not exist."
             ),
             "Restore clone".to_string(),
         ),
@@ -121,7 +121,7 @@ pub(crate) fn BackupsPage(
     rsx! {
         PageHead {
             title: "Backups",
-            sub: Some("Dumps are hashed, recorded and verified before any restore.".into()),
+            sub: Some("New backups include the database and its WPS files. Keep the whole backup folder.".into()),
             button {
                 class: "btn",
                 disabled: busy.is_some(),
@@ -133,7 +133,7 @@ pub(crate) fn BackupsPage(
         div { class: "grid2",
             Card {
                 title: "Create backup",
-                hint: Some("Never writes inside PGDATA; production dumps additionally need the config switch and a confirmation here.".into()),
+                hint: Some("WMS_FILE_ROOT must point at this database's WPS file store. Production backups need the config switch and confirmation.".into()),
                 Field {
                     label: "Database name".to_string(),
                     hint: Some("ASCII letters, digits and underscore.".into()),
@@ -165,7 +165,7 @@ pub(crate) fn BackupsPage(
                     class: if is_production { "btn danger-solid" } else { "btn primary" },
                     disabled: busy.is_some() || database().trim().is_empty(),
                     onclick: ask_create,
-                    if busy == Some("backup") { "Dumping…" } else { "Create backup" }
+                    if busy == Some("backup") { "Creating backup…" } else { "Create backup" }
                 }
             }
 
