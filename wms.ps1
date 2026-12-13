@@ -238,8 +238,12 @@ function Invoke-Db {
     if (Test-PgRunning $pgBin) {
         Write-Note 'cluster is already running'
     } else {
-        $log = Join-Path $PgData 'wms-server.log'
-        $ctlOut = Join-Path $PgData 'wms-ctl.log'
+        # The log must NOT live inside PGDATA: crash recovery fsyncs the data
+        # directory and cannot reopen a file the postmaster holds open. That
+        # produced a "sharing violation", killed the startup process and left
+        # every later start failing. Keep it beside the data directory.
+        $log = "$PgData.log"
+        $ctlOut = "$PgData.ctl.log"
         # pg_ctl start returns once postgres.exe is up; the server keeps running on
         # its own. WaitForExit is on pg_ctl, never on its postgres.exe descendant.
         $proc = Start-Process -FilePath $pgCtl `
