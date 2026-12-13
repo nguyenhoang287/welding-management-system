@@ -319,20 +319,19 @@ pub fn SyncBanner(
 
     let mut parts: Vec<String> = Vec::new();
     if offline {
-        parts.push("No server connection: what you see may be out of date.".into());
+        parts.push("Offline. Displayed data may be out of date.".into());
     }
     if pending > 0 {
         parts.push(format!(
-            "{pending} change{} waiting to be sent.",
-            if pending == 1 { "" } else { "s" }
+            "{} saved here, waiting to sync.",
+            counted(pending, "draft")
         ));
     }
     if blocked > 0 {
-        // One change "needs"; several "need". The old line said "1 change need".
         parts.push(if blocked == 1 {
-            "1 change needs your attention.".to_string()
+            "1 draft needs attention.".to_string()
         } else {
-            format!("{blocked} changes need your attention.")
+            format!("{blocked} drafts need attention.")
         });
     }
     let text = parts.join(" ");

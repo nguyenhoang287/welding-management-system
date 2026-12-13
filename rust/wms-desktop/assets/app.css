@@ -806,6 +806,30 @@ textarea.inp { height: auto; min-height: 76px; padding: 8px 10px; resize: vertic
     border-radius: 0 0 calc(var(--r-lg) - 1px) calc(var(--r-lg) - 1px);
 }
 
+/* Local draft review keeps the comparison beside its field, not beside a
+   technical request path. */
+.dialog.sync-review { width: min(640px, 100%); }
+.sync-draft-body { display: grid; gap: var(--space-2); min-width: 0; }
+.sync-draft-title, .sync-draft-actions {
+    display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2);
+}
+.sync-draft-title { justify-content: space-between; }
+.sync-draft-title h3, .sync-field { font-size: 14px; font-weight: 600; }
+.sync-draft-target { font-weight: 500; overflow-wrap: anywhere; }
+.sync-next-step { color: var(--muted-ink); }
+.sync-compare {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2); padding: var(--space-3);
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.sync-field { grid-column: 1 / -1; }
+.sync-compare dd { margin: 0; min-width: 0; }
+.sync-value-label { display: block; font-size: 12px; font-weight: 600; color: var(--muted-ink); }
+.sync-value { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+    .sync-compare { grid-template-columns: 1fr; }
+}
+
 /* ------------------------------------------------------------------- sign in ---
  * The one screen with nothing else on it, so the form may be a size larger than
  * every other form in the app (budgets.md). */

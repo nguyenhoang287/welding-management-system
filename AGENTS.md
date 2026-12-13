@@ -62,12 +62,13 @@ git diff --check
 ## Mốc kiểm chứng
 
 Server tới 0044 (60 bảng nghiệp vụ + ledger = 61). Manager có ledger riêng.
-Danh mục workspace **715 registered tests** (wms-server 206, wms-core 189, wms-desktop 157,
+Danh mục workspace **716 registered tests** (wms-server 206, wms-core 189, wms-desktop 158,
 wms-sync 36, wms-manager 34, wms-contract 27, wms-api 28, wms-file 17, wms-storage 14, wms-smoke 4, wms-ui 3).
 Số đếm dùng `cargo test -- --list`, gồm một smoke đồng bộ mặc định bị bỏ qua; đây không phải số test đã chạy.
 Ngày 13/12/2026, lượt workspace đầy đủ gần nhất đạt 710 test trên PostgreSQL thử biệt lập và smoke chạy riêng đã đạt.
-Bản thử Excel và bàn phím sau đó đạt 184 test chọn lọc (157 Desktop, 27 API) và thử trên hai hồ sơ WebView2
-cùng máy. Chưa chạy lại toàn workspace hoặc xác nhận chọn và gửi tệp qua hộp thoại Windows.
+Bản thử giao diện đồng bộ và xem trước Excel đạt 185 test chọn lọc (158 Desktop, 27 API). Hai hồ sơ WebView2
+trên cùng máy kiểm thử luồng lưu ngoại tuyến, chờ máy chủ xác nhận và thao tác bàn phím ở bảng xem trước.
+Chưa chạy lại toàn workspace hoặc xác nhận chọn và gửi tệp qua hộp thoại Windows.
 
 Khi đổi schema hoặc số test, cập nhật mốc ở đây, [README.md](README.md) và [README.vi.md](README.vi.md) trong cùng commit.
 Khi đổi endpoint, cập nhật bảng API §6 từ OpenAPI của chính bản build và chạy `scripts/verify-api.py`.

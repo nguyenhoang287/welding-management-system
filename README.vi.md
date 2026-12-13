@@ -17,9 +17,9 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 | **Manager** | Rust · panel quản trị, kho PostgreSQL `admin_*` |
 | **Luật** | `wms-core` — hàm thuần, không IO, server và manager dùng chung |
 | **Schema** | migration `0001`–`0044`, 61 bảng (60 nghiệp vụ + ledger) |
-| **Chất lượng** | **715 test đã đăng ký**, gồm một smoke đồng bộ thường chạy riêng |
+| **Chất lượng** | **716 test đã đăng ký**, gồm một smoke đồng bộ thường chạy riêng |
 
-Lượt workspace đầy đủ gần nhất đạt 710 test trên PostgreSQL thử biệt lập; smoke đồng bộ chạy riêng cũng đã đạt. Bản thử xem trước Excel và thao tác bàn phím đạt 184 test chọn lọc (157 Desktop, 27 API) và được thử với hai hồ sơ trên cùng máy Windows. Chưa xác nhận thao tác chọn và gửi tệp qua hộp thoại Windows.
+Lượt workspace đầy đủ gần nhất đạt 710 test trên PostgreSQL thử biệt lập; smoke đồng bộ chạy riêng cũng đã đạt. Bản thử giao diện đồng bộ và xem trước Excel đạt 185 test chọn lọc (158 Desktop, 27 API). Hai hồ sơ trên cùng máy Windows đã kiểm tra bản nháp ngoại tuyến, chờ máy chủ xác nhận và thao tác bàn phím ở bảng xem trước. Chưa xác nhận thao tác chọn và gửi tệp qua hộp thoại Windows.
 
 ## Phạm vi nghiệp vụ
 

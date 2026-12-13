@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use dioxus::prelude::*;
+use serde_json::Value;
 use wms_api::WmsApi;
 use wms_contract::ConflictBody;
 use wms_storage::SqliteStore;
@@ -44,6 +45,16 @@ impl QueueScope {
         // per-account because the app supplies that signed-in user's store.
         entry.origin.as_ref() == Some(&self.origin)
             && entry.project_code.as_deref() == Some(self.project_code.as_str())
+    }
+
+    fn review_rows(&self, mut rows: Vec<OutboxEntry>) -> Vec<OutboxEntry> {
+        rows.retain(|entry| self.contains(entry));
+        rows.sort_by_key(|entry| match entry.status {
+            OutboxStatus::Conflict => 0,
+            OutboxStatus::Failed if entry.next_retry_at.is_none() => 1,
+            _ => 2,
+        });
+        rows
     }
 }
 
@@ -125,6 +136,7 @@ pub fn PendingWrites(
     store: ReadSignal<Arc<SqliteStore>>,
     project_code: String,
     on_close: EventHandler<()>,
+    on_changed: EventHandler<()>,
 ) -> Element {
     let api = api.read().clone();
     let store = store.read().clone();
@@ -148,13 +160,7 @@ pub fn PendingWrites(
                 timer.tick().await;
                 match store.pending().await {
                     Ok(rows) => {
-                        let mut rows: Vec<_> =
-                            rows.into_iter().filter(|e| scope.contains(e)).collect();
-                        rows.sort_by_key(|e| match e.status {
-                            OutboxStatus::Conflict => 0,
-                            OutboxStatus::Failed if e.next_retry_at.is_none() => 1,
-                            _ => 2,
-                        });
+                        let rows = scope.review_rows(rows);
                         if entries.peek().as_ref() != Some(&rows) {
                             entries.set(Some(rows));
                         }
@@ -184,14 +190,17 @@ pub fn PendingWrites(
             let (api, store, scope) = (api.clone(), store.clone(), scope.clone());
             spawn(async move {
                 let result = apply_decision(&api, store.as_ref(), &scope, &entry, decision).await;
-                // Hide the just-acted-on snapshot immediately. The timer
-                // reloads the true state (including a possible second 409).
                 if result.is_ok() {
-                    entries.with_mut(|rows| {
-                        if let Some(rows) = rows {
-                            rows.retain(|row| row.id != entry.id);
+                    // Keeping mine is not delivery: read the actual queued
+                    // state instead of briefly making this list look empty.
+                    match store.pending().await {
+                        Ok(rows) => {
+                            entries.set(Some(scope.review_rows(rows)));
+                            load_error.set(None);
                         }
-                    });
+                        Err(error) => load_error.set(Some(error.to_string())),
+                    }
+                    on_changed.call(());
                 }
                 notice.set(Some(result));
                 confirm.set(None);
@@ -222,49 +231,25 @@ pub fn PendingWrites(
             } else if let Some(rows) = entries() {
                 if rows.is_empty() {
                     crate::ui::EmptyState {
-                        title: "No queued changes for this project".to_string(),
-                        detail: Some("The banner can also include changes for another project or server.".into()),
+                        title: "No local drafts waiting here".to_string(),
+                        detail: Some("This list is not a confirmation that the server is up to date.".into()),
                     }
                 }
                 for entry in rows {
-                    div { class: "card", key: "{entry.id}",
-                        div { class: "card-body",
-                            StatePill { status: entry.status, retrying: entry.next_retry_at.is_some() }
-                            p { class: "row-meta", "{entry.method} {entry.path} / {made_at(&entry)}" }
-                            if entry.status == OutboxStatus::Conflict {
-                                p { "{conflict_summary(&entry)}" }
-                                if let Some(draft) = report_draft(&entry) {
-                                    p { "Your draft: {draft}" }
-                                }
-                            } else if let Some(next) = entry.next_retry_at {
-                                p { "Will try again at {retry_at(next)}." }
-                            } else if let Some(message) = entry.last_error.as_ref() {
-                                p { "{message}" }
-                            }
-                            div { class: "toolbar",
-                                if Decision::KeepMine.available(&scope, &entry) {
-                                    button {
-                                        class: "btn sm",
-                                        r#type: "button",
-                                        disabled: busy(),
-                                        onclick: {
-                                            let entry = entry.clone();
-                                            move |_| decide.call((Decision::KeepMine, entry.clone()))
-                                        },
-                                        "Keep mine"
-                                    }
-                                }
-                                if Decision::Discard.available(&scope, &entry) {
-                                    button {
-                                        class: "btn sm danger",
-                                        r#type: "button",
-                                        disabled: busy(),
-                                        onclick: move |_| confirm.set(Some(entry.clone())),
-                                        "Discard draft"
-                                    }
-                                }
-                            }
-                        }
+                    DraftCard {
+                        key: "{entry.id}",
+                        can_keep: Decision::KeepMine.available(&scope, &entry),
+                        can_discard: Decision::Discard.available(&scope, &entry),
+                        busy: busy(),
+                        on_keep: {
+                            let entry = entry.clone();
+                            move |_| decide.call((Decision::KeepMine, entry.clone()))
+                        },
+                        on_discard: {
+                            let entry = entry.clone();
+                            move |_| confirm.set(Some(entry.clone()))
+                        },
+                        entry,
                     }
                 }
             } else {
@@ -272,16 +257,27 @@ pub fn PendingWrites(
             }
         }
         } else if let Some(entry) = confirmation {
-            wms_ui::ConfirmDialog {
-                open: true,
-                title: "Discard this draft?".to_string(),
-                message: "This removes the saved draft from this computer. It does not undo a change already on the server.".to_string(),
-                confirm_label: "Discard draft".to_string(),
-                danger: true,
-                busy: busy(),
-                on_confirm: move |_| decide.call((Decision::Discard, entry.clone())),
-                on_cancel: move |_| {
-                    if !busy() { confirm.set(None); }
+            div {
+                id: "sync-discard-focus-scope",
+                tabindex: "-1",
+                onmounted: move |_| crate::ui::focus_mounted_modal("sync-discard-focus-scope", "#sync-review-panel, #review-sync-changes, main button"),
+                onkeydown: move |event| {
+                    if event.key() == Key::Escape && !busy() {
+                        event.stop_propagation();
+                        confirm.set(None);
+                    }
+                },
+                wms_ui::ConfirmDialog {
+                    open: true,
+                    title: "Discard this draft?".to_string(),
+                    message: "The saved draft will be removed from this computer. This will not undo a change that already reached the server.".to_string(),
+                    confirm_label: "Discard draft".to_string(),
+                    danger: true,
+                    busy: busy(),
+                    on_confirm: move |_| decide.call((Decision::Discard, entry.clone())),
+                    on_cancel: move |_| {
+                        if !busy() { confirm.set(None); }
+                    }
                 }
             }
         }
@@ -302,7 +298,7 @@ fn QueuePanel(project_code: String, on_close: EventHandler<()>, children: Elemen
             div {
                 id: "sync-review-panel",
                 onmounted: move |_| crate::ui::focus_mounted_modal("sync-review-panel", "#review-sync-changes, main button"),
-                class: "dialog",
+                class: "dialog sync-review",
                 role: "dialog",
                 "aria-modal": "true",
                 "aria-label": "Review sync changes",
@@ -311,7 +307,7 @@ fn QueuePanel(project_code: String, on_close: EventHandler<()>, children: Elemen
                 header {
                     div {
                         h2 { "Review sync changes" }
-                        p { class: "hint", "Project {project_code}. Waiting changes are saved on this computer and have not been confirmed on the server." }
+                        p { class: "hint", "Project {project_code} on the current server. The banner can also count drafts from other projects or servers." }
                     }
                     button { class: "btn sm", r#type: "button", onclick: move |_| on_close.call(()), "Close" }
                 }
@@ -368,54 +364,269 @@ fn report_draft(entry: &OutboxEntry) -> Option<String> {
     (!changes.is_empty()).then(|| changes.join("; "))
 }
 
-/// Names who changed the row, when the 409 body told us. A conflict the person
-/// cannot see the other side of is a conflict they cannot decide.
-fn conflict_summary(entry: &OutboxEntry) -> String {
-    let fallback = "Somebody else changed this row first.".to_string();
-    let Some(json) = entry.conflict_json.as_deref() else {
-        return fallback;
-    };
-    let Ok(conflict) = serde_json::from_str::<ConflictBody>(json) else {
-        return fallback;
-    };
+#[derive(Debug, PartialEq, Eq)]
+struct FieldComparison {
+    field: &'static str,
+    draft: String,
+    server: Option<String>,
+}
 
-    if conflict.resource == "report_document" {
-        let current = conflict.current.as_ref();
-        let number = current
-            .and_then(|doc| doc["reportNo"].as_str())
-            .unwrap_or("not linked");
-        let date = current
-            .and_then(|doc| doc["reportDate"].as_str())
-            .unwrap_or("no date");
-        let notes = current
-            .and_then(|doc| doc["notes"].as_str())
-            .unwrap_or("no notes");
-        let action = if report_draft(entry).is_some() {
-            "Review the current values before choosing Keep mine."
-        } else {
-            "Reload the joint before editing that report again. Your queued draft is still here."
-        };
-        return format!("Current report: {number}, {date}, {notes}. {action}");
+#[derive(Debug, PartialEq, Eq)]
+struct DraftDetails {
+    area: &'static str,
+    target: Option<String>,
+    report: Option<String>,
+    comparisons: Vec<FieldComparison>,
+}
+
+fn nonblank(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+fn field_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => Some("Blank".to_string()),
+        Value::String(text) if text.is_empty() => Some("Blank".to_string()),
+        Value::String(text) => Some(text.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(value.to_string()),
+        _ => None,
     }
+}
 
-    let who = conflict
-        .changed_by
+fn comparable_report_value<'a>(report: &'a Value, kind: &str, field: &str) -> Option<&'a Value> {
+    let key = match (kind, field) {
+        ("Summary", "summaryReportNo")
+        | ("Traceability", "traceabilityReportNo")
+        | ("IRN", "irnReportNo")
+        | ("Hardness", "hardnessReportNo")
+        | ("Lamination", "laminationReportNo") => "reportNo",
+        ("Summary", "summaryReportDate")
+        | ("IRN", "irnReportDate")
+        | ("Lamination", "laminationReportDate") => "reportDate",
+        ("Summary", "summaryRemark") => "notes",
+        _ => return None,
+    };
+    report.get(key)
+}
+
+fn draft_details(entry: &OutboxEntry) -> DraftDetails {
+    let body: Value = serde_json::from_slice(&entry.body).unwrap_or_default();
+    let path = entry.path.as_str();
+    let single_data_control = path.ends_with("/data-control/rows");
+    let area = if path.ends_with("/data-control/rows:batch") {
+        "Data Control batch"
+    } else if single_data_control {
+        "Data Control"
+    } else if path.contains("/joint-production") {
+        "Production"
+    } else if path.contains("/qc/") {
+        "Quality control"
+    } else if path.contains("/weld-map-rows") {
+        "Weld Map"
+    } else if path.contains("/drawings") {
+        "Drawings"
+    } else if path.contains("/materials") {
+        "Materials"
+    } else if path.contains("/welders") {
+        "Welders"
+    } else if path.contains("/wps") {
+        "WPS"
+    } else {
+        "Saved change"
+    };
+    let identity = body.get("joint").unwrap_or(&body);
+    let drawing =
+        nonblank(&identity["drawingNo"]).or_else(|| nonblank(&identity["weldMapDrawingNo"]));
+    let joint = nonblank(&identity["jointNo"]);
+    let target = match (drawing, joint) {
+        (Some(drawing), Some(joint)) => Some(format!("Drawing {drawing} / Joint {joint}")),
+        (Some(drawing), None) => Some(format!("Drawing {drawing}")),
+        (None, Some(joint)) => Some(format!("Joint {joint}")),
+        (None, None) if area == "Data Control batch" => body["rows"]
+            .as_array()
+            .map(|rows| crate::ui::counted(rows.len(), "joint change")),
+        (None, None) => None,
+    };
+    let conflict: Option<ConflictBody> = if entry.status == OutboxStatus::Conflict {
+        entry
+            .conflict_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+    } else {
+        None
+    };
+    let report = conflict
         .as_ref()
-        .map(|user| user.display_name.clone())
-        .unwrap_or_else(|| "Somebody else".into());
-    let when = conflict
-        .changed_at
-        .map(|at| {
-            at.with_timezone(&chrono::Local)
-                .format(" on %d-%m-%Y at %H:%M")
-                .to_string()
-        })
-        .unwrap_or_default();
+        .filter(|conflict| conflict.resource == "report_document")
+        .and_then(|conflict| conflict.current.as_ref());
+    let kind = report
+        .and_then(|report| nonblank(&report["reportKind"]))
+        .unwrap_or("");
+    let report_label = report.map(|report| {
+        let label = match kind {
+            "Summary" => "Summary report",
+            "Traceability" => "Traceability report",
+            "IRN" => "IRN report",
+            "Hardness" => "Hardness report",
+            "Lamination" => "Lamination report",
+            _ => "Report",
+        };
+        match nonblank(&report["reportNo"]) {
+            Some(number) => format!("{label} / {number}"),
+            None => label.to_string(),
+        }
+    });
+    let comparisons = if entry.status == OutboxStatus::Conflict && single_data_control {
+        wms_contract::columns::DATA_CONTROL_COLUMNS
+            .iter()
+            .filter_map(|column| {
+                let draft = field_text(body["values"].get(column.key)?)?;
+                let server = report
+                    .and_then(|report| comparable_report_value(report, kind, column.key))
+                    .and_then(field_text);
+                Some(FieldComparison {
+                    field: column.header,
+                    draft,
+                    server,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    DraftDetails {
+        area,
+        target,
+        report: report_label,
+        comparisons,
+    }
+}
 
-    format!(
-        "{who} changed this row{when}. Yours was written against version {}; the server is on {}.",
-        conflict.expected_version, conflict.current_version
-    )
+#[component]
+fn DraftCard(
+    entry: OutboxEntry,
+    can_keep: bool,
+    can_discard: bool,
+    busy: bool,
+    on_keep: EventHandler<()>,
+    on_discard: EventHandler<()>,
+) -> Element {
+    let details = draft_details(&entry);
+    let retry = scheduled_retry(&entry);
+    rsx! {
+        article { class: "card sync-draft",
+            div { class: "card-body sync-draft-body",
+                div { class: "sync-draft-title",
+                    h3 { "{details.area}" }
+                    StatePill { status: entry.status, retrying: retry.is_some() }
+                }
+                div {
+                    if let Some(target) = details.target {
+                        p { class: "sync-draft-target", "{target}" }
+                    }
+                    if let Some(report) = details.report {
+                        p { class: "sync-draft-target", "{report}" }
+                    }
+                    p { class: "row-meta", "Saved locally {made_at(&entry)}" }
+                }
+                if entry.status == OutboxStatus::Conflict {
+                    if details.comparisons.is_empty() {
+                        p { "The server and draft values are not available side by side for this change." }
+                    }
+                    for item in details.comparisons {
+                        dl { class: "sync-compare", key: "{item.field}",
+                            dt { class: "sync-field", "{item.field}" }
+                            dd {
+                                span { class: "sync-value-label", "My draft" }
+                                p { class: "sync-value", "{item.draft}" }
+                            }
+                            dd {
+                                span { class: "sync-value-label", "Server" }
+                                p { class: "sync-value",
+                                    if let Some(server) = item.server {
+                                        "{server}"
+                                    } else {
+                                        "Not provided"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p { class: "sync-next-step",
+                        if can_keep {
+                            "Keep mine queues only this saved report edit. The server will check it again before applying it."
+                        } else {
+                            "This draft can't be sent as-is. Note the values you want to keep, reload the affected screen and enter them again. Discard this saved draft only when you no longer need it."
+                        }
+                    }
+                } else if let Some(message) = delivery_status(entry.status, retry, chrono::Utc::now()) {
+                    p { class: "sync-next-step", "{message}" }
+                    if entry.status == OutboxStatus::Failed && retry.is_none()
+                        && let Some((code, message)) = entry.last_error.as_deref().and_then(|error| error.split_once(": "))
+                        && matches!(code, "validation_failed" | "forbidden" | "not_found" | "idempotency_key_reuse")
+                    {
+                        p { class: "sync-value", "{message}" }
+                    }
+                }
+                if can_keep || can_discard {
+                    div { class: "sync-draft-actions",
+                        if can_keep {
+                            button {
+                                class: "btn sm",
+                                r#type: "button",
+                                disabled: busy,
+                                onclick: move |_| on_keep.call(()),
+                                "Keep mine"
+                            }
+                        }
+                        if can_discard {
+                            button {
+                                class: "btn sm danger",
+                                r#type: "button",
+                                disabled: busy,
+                                onclick: move |_| on_discard.call(()),
+                                "Discard draft"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scheduled_retry(entry: &OutboxEntry) -> Option<chrono::DateTime<chrono::Utc>> {
+    // While Sending, next_retry_at is a crash-recovery lease, not a retry time.
+    if entry.status == OutboxStatus::Failed {
+        entry.next_retry_at
+    } else {
+        None
+    }
+}
+
+fn delivery_status(
+    status: OutboxStatus,
+    retry: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let message = match status {
+        OutboxStatus::Pending => "Waiting to sync. No server confirmation yet.",
+        OutboxStatus::Sending => "Sending. Waiting for the server to confirm.",
+        OutboxStatus::Conflict => return None,
+        OutboxStatus::Failed => match retry {
+            Some(next) if next > now => {
+                return Some(format!(
+                    "Waiting to retry at {}. No server confirmation yet.",
+                    retry_at(next)
+                ));
+            }
+            Some(_) => "Ready to retry. No server confirmation yet.",
+            None => {
+                "This draft will not retry automatically. Check the original screen before entering the change again."
+            }
+        },
+    };
+    Some(message.to_string())
 }
 
 /// Formats an instant in the machine's own timezone: an outbox entry is a record
@@ -424,7 +635,7 @@ fn made_at(entry: &OutboxEntry) -> String {
     entry
         .created_at
         .with_timezone(&chrono::Local)
-        .format("%d-%m-%Y %H:%M")
+        .format("%Y-%m-%d %H:%M")
         .to_string()
 }
 
@@ -440,11 +651,11 @@ fn retry_at(next: chrono::DateTime<chrono::Utc>) -> String {
 #[component]
 fn StatePill(status: OutboxStatus, #[props(default = false)] retrying: bool) -> Element {
     let (tone, label) = match status {
-        OutboxStatus::Pending => ("neutral", "Saved here, waiting to sync"),
+        OutboxStatus::Pending => ("neutral", "Saved locally"),
         OutboxStatus::Sending => ("info", "Sending"),
-        OutboxStatus::Conflict => ("warn", "Needs your decision"),
+        OutboxStatus::Conflict => ("warn", "Needs attention"),
         OutboxStatus::Failed if retrying => ("info", "Waiting to retry"),
-        OutboxStatus::Failed => ("bad", "Needs review"),
+        OutboxStatus::Failed => ("bad", "Needs attention"),
     };
     rsx! {
         crate::ui::Pill { tone: tone.to_string(), label: label.to_string() }
@@ -590,14 +801,93 @@ mod tests {
     }
 
     #[test]
+    fn sync_card_pairs_only_comparable_values_and_hides_transport_identifiers() {
+        let api = WmsApi::new("http://127.0.0.1:6123").unwrap();
+        let mut row = report_conflict(&api.origin());
+        let mut body: Value = serde_json::from_slice(&row.body).unwrap();
+        body["drawingNo"] = serde_json::json!("DWG/7");
+        body["jointNo"] = serde_json::json!("J-18");
+        body["values"]["irnReportNo"] = Value::Null;
+        row.body = serde_json::to_vec(&body).unwrap();
+        let mut conflict: Value =
+            serde_json::from_str(row.conflict_json.as_deref().unwrap()).unwrap();
+        conflict["current"]["reportNo"] = serde_json::json!("SUM-5");
+        row.conflict_json = Some(conflict.to_string());
+        let details = draft_details(&row);
+        assert_eq!(details.area, "Data Control");
+        assert_eq!(
+            details.target.as_deref(),
+            Some("Drawing DWG/7 / Joint J-18")
+        );
+        assert_eq!(details.report.as_deref(), Some("Summary report / SUM-5"));
+        let remark = details
+            .comparisons
+            .iter()
+            .find(|f| f.field == "Summary Remark")
+            .unwrap();
+        assert_eq!(remark.draft, "my draft");
+        assert_eq!(remark.server.as_deref(), Some("server"));
+        assert!(
+            details
+                .comparisons
+                .iter()
+                .any(|f| f.draft == "Blank" && f.server.is_none())
+        );
+        assert!(!format!("{details:?}").contains("/api/v1/"));
+        assert!(
+            report_draft(&row).is_none(),
+            "displayed fields must not relax replay eligibility"
+        );
+    }
+
+    #[test]
     fn the_sidebar_and_the_queue_agree_on_what_needs_attention() {
+        let now = chrono::Utc::now();
+        let mut pending = entry(OutboxStatus::Pending);
+        pending.next_retry_at = Some(now + chrono::Duration::minutes(5));
+        let mut sending = entry(OutboxStatus::Sending);
+        sending.next_retry_at = Some(now + chrono::Duration::minutes(5));
+        let terminal = entry(OutboxStatus::Failed);
         let mut retryable = entry(OutboxStatus::Failed);
-        retryable.next_retry_at = Some(chrono::Utc::now() + chrono::Duration::seconds(30));
+        let deadline = now + chrono::Duration::seconds(30);
+        retryable.next_retry_at = Some(deadline);
+
+        let describe = |draft: &OutboxEntry| {
+            delivery_status(draft.status, scheduled_retry(draft), now).unwrap()
+        };
+        assert_eq!(scheduled_retry(&sending), None);
+        assert_eq!(
+            describe(&sending),
+            "Sending. Waiting for the server to confirm."
+        );
+        assert_eq!(scheduled_retry(&pending), None);
+        assert_eq!(
+            describe(&pending),
+            "Waiting to sync. No server confirmation yet."
+        );
+        assert_eq!(scheduled_retry(&retryable), Some(deadline));
+        assert_eq!(
+            describe(&retryable),
+            format!(
+                "Waiting to retry at {}. No server confirmation yet.",
+                retry_at(deadline)
+            )
+        );
+        assert_eq!(
+            delivery_status(retryable.status, Some(deadline), deadline).as_deref(),
+            Some("Ready to retry. No server confirmation yet.")
+        );
+        assert_eq!(scheduled_retry(&terminal), None);
+        assert_eq!(
+            describe(&terminal),
+            "This draft will not retry automatically. Check the original screen before entering the change again."
+        );
+
         let rows = vec![
-            entry(OutboxStatus::Pending),
-            entry(OutboxStatus::Sending),
+            pending,
+            sending,
             entry(OutboxStatus::Conflict),
-            entry(OutboxStatus::Failed),
+            terminal,
             retryable,
         ];
         let counts = QueueCounts::from_entries(&rows);

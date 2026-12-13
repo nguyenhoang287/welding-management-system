@@ -730,6 +730,7 @@ pub(crate) fn App() -> Element {
                         store,
                         project_code: chosen.code.clone(),
                         on_close: move |_| review_sync.set(false),
+                        on_changed: move |_| refresh_local_queue(),
                     }
                 }
 

@@ -19,9 +19,9 @@ overwritten in place.
 | **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0044`, 61 tables (60 business + ledger) |
-| **Quality** | **715 registered tests**, including one sync smoke normally run separately |
+| **Quality** | **716 registered tests**, including one sync smoke normally run separately |
 
-The last full workspace run passed 710 tests on isolated PostgreSQL, plus the separate sync smoke. The later Excel preview/keyboard QA build passed 184 scoped tests (157 Desktop, 27 API) and packaged QA with two profiles on one Windows host. Submitting through the native Excel file picker remains unverified.
+The last full workspace run passed 710 tests on isolated PostgreSQL, plus the separate sync smoke. The later sync and Excel preview QA build passed 185 scoped tests (158 Desktop, 27 API). Two packaged profiles on one Windows host verified offline drafts, a delayed server acknowledgment, and Excel panel keyboard controls. Submitting through the native Excel file picker remains unverified.
 
 ## What it covers
 
