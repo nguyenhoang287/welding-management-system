@@ -176,6 +176,8 @@ directory or ZIP. Failed publication attempts roll back to the prior artifacts.
 Use -OutputDirectory for a separate Debug directory; the packager refuses to
 replace an installed package of another declared profile. The smoke gate uses
 a temporary loopback port and does not stop an existing WMS process.
+The packaged server writes startup logs to WMS/server-logs under LOCALAPPDATA;
+use -LogDirectory to select another location.
 
 ## Documentation
 

@@ -181,7 +181,8 @@ try {
 param(
     [string]$DatabaseUrl = '',
     [string]$Bind = '127.0.0.1:5233',
-    [switch]$ReadOnly
+    [switch]$ReadOnly,
+    [string]$LogDirectory = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ConnectionString.ps1')
@@ -192,18 +193,42 @@ if ([string]::IsNullOrWhiteSpace($DatabaseUrl)) {
     throw 'No connection string: pass -DatabaseUrl or set WMS_DATABASE_URL. Release packages must not carry database credentials.'
 }
 $DatabaseUrl = ConvertTo-PostgresUrl -InputText $DatabaseUrl
-$psi = [System.Diagnostics.ProcessStartInfo]::new()
-$psi.FileName = Join-Path $PSScriptRoot 'wms-server.exe'
-$psi.WorkingDirectory = $PSScriptRoot
-$psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
-$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-$psi.EnvironmentVariables['WMS_DATABASE_URL'] = $DatabaseUrl
-$psi.EnvironmentVariables['WMS_BIND'] = $Bind
-$psi.EnvironmentVariables['WMS_MIGRATIONS_DIR'] = Join-Path $PSScriptRoot 'migrations'
-$psi.EnvironmentVariables['WMS_ENABLE_WRITES'] = if ($ReadOnly) { 'false' } else { 'true' }
-$psi.EnvironmentVariables['RUST_LOG'] = 'wms_server=info'
-$process = [System.Diagnostics.Process]::Start($psi)
+if ([string]::IsNullOrWhiteSpace($LogDirectory)) {
+    $stateRoot = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($stateRoot)) { $stateRoot = [IO.Path]::GetTempPath() }
+    $LogDirectory = Join-Path $stateRoot 'WMS\server-logs'
+}
+$null = New-Item -ItemType Directory -Path $LogDirectory -Force
+$run = 'server-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+$launch = @{
+    FilePath = Join-Path $PSScriptRoot 'wms-server.exe'
+    WorkingDirectory = $PSScriptRoot
+    RedirectStandardOutput = Join-Path $LogDirectory "$run.out.log"
+    RedirectStandardError = Join-Path $LogDirectory "$run.err.log"
+    WindowStyle = 'Hidden'
+    PassThru = $true
+}
+# Give the background child its own log handles. Otherwise a caller capturing
+# launcher output stays attached to the server's inherited stdout pipe.
+$settings = @{
+    WMS_DATABASE_URL = $DatabaseUrl
+    WMS_BIND = $Bind
+    WMS_MIGRATIONS_DIR = Join-Path $PSScriptRoot 'migrations'
+    WMS_ENABLE_WRITES = if ($ReadOnly) { 'false' } else { 'true' }
+    RUST_LOG = 'wms_server=info'
+}
+$previous = @{}
+try {
+    foreach ($key in $settings.Keys) {
+        $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+        [Environment]::SetEnvironmentVariable($key, $settings[$key], 'Process')
+    }
+    $process = Start-Process @launch
+} finally {
+    foreach ($key in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')
+    }
+}
 $ready = $false
 for ($i = 0; $i -lt 100; $i++) {
     if ($process.HasExited) { break }
@@ -217,8 +242,9 @@ if (-not $ready) {
     if ($process.HasExited) {
         throw "Rust server exited with code $($process.ExitCode) before /readyz answered."
     }
-    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-    throw "Rust server did not become ready at $Bind."
+    $process.Kill()
+    $process.WaitForExit()
+    throw "Rust server did not become ready at $Bind. See $($launch.RedirectStandardError)."
 }
 Write-Output "Rust server ready at $Bind (PID $($process.Id))."
 '@ | Set-Content (Join-Path $destination 'start-rust-server.ps1') -Encoding UTF8

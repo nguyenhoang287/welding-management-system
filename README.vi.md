@@ -166,7 +166,8 @@ cho advisory, license và source.
 Gói Rust trên Windows được tạo và đối chiếu SHA-256 trước khi thay thư mục hay
 ZIP hiện có. Nếu bước công bố lỗi, script khôi phục các tệp cũ. Dùng
 -OutputDirectory để đóng Debug vào thư mục riêng. Luồng kiểm thử dùng một cổng
-loopback tạm và không dừng WMS đang chạy.
+loopback tạm và không dừng WMS đang chạy. Server đóng gói ghi log khởi động ở
+WMS/server-logs trong LOCALAPPDATA; dùng -LogDirectory nếu cần đổi thư mục.
 
 ## Tài liệu
 
