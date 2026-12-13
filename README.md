@@ -19,7 +19,7 @@ overwritten in place.
 | **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0044`, 61 tables (60 business + ledger) |
-| **Quality** | **691 PASS / 0 fail**, including PostgreSQL integration tests on an isolated cluster |
+| **Quality** | **700 PASS / 0 fail**, including PostgreSQL integration tests on an isolated cluster |
 
 ## What it covers
 
