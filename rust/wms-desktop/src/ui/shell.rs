@@ -137,6 +137,7 @@ pub fn Shell(
     project_name: String,
     on_navigate: EventHandler<Route>,
     on_sign_out: EventHandler<()>,
+    on_review_sync: EventHandler<()>,
     children: Element,
 ) -> Element {
     let mut drawer_open = use_signal(|| false);
@@ -243,6 +244,7 @@ pub fn Shell(
                     offline,
                     pending: pending_count,
                     blocked: blocked_count,
+                    on_review: on_review_sync,
                 }
                 main { class: "{page_class}", {children} }
             }
@@ -309,6 +311,7 @@ pub fn SyncBanner(
     #[props(default = false)] offline: bool,
     #[props(default = 0)] pending: usize,
     #[props(default = 0)] blocked: usize,
+    on_review: EventHandler<()>,
 ) -> Element {
     if !offline && pending == 0 && blocked == 0 {
         return rsx! {};
@@ -344,6 +347,13 @@ pub fn SyncBanner(
             span { class: "dot", "aria-hidden": "true" }
             span { "{text}" }
             span { class: "spacer" }
+            button {
+                id: "review-sync-changes",
+                class: "btn sm",
+                r#type: "button",
+                onclick: move |_| on_review.call(()),
+                "Review changes"
+            }
         }
     }
 }

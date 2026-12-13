@@ -44,6 +44,7 @@ mod pending;
 mod pending_writes;
 mod production;
 mod production_sheet;
+mod qa_profile;
 mod qc;
 mod qc_grid;
 mod qc_pending;
@@ -131,11 +132,22 @@ pub fn stage_label(stage: wms_contract::JointStage) -> &'static str {
 }
 
 fn main() {
+    let qa = match qa_profile::QaProfile::from_env() {
+        Ok(qa) => qa,
+        Err(message) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{message}");
+            std::process::exit(2);
+        }
+    };
     // First, before anything can fail: a release build has no console, so a
     // panic during startup would otherwise be a window that never appears with
     // no record anywhere. The hook is installed even when the log file cannot be
     // opened, and `tracing` events follow the same sink afterwards.
-    let log_path = logging::install();
+    let log_path = logging::install(
+        qa.as_ref()
+            .map_or_else(logging::log_file_path, qa_profile::QaProfile::log_path),
+    );
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         log = log_path.as_deref().map(|path| path.display().to_string()),
@@ -151,7 +163,8 @@ fn main() {
     }
 
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(desktop_config("WMS".to_string(), true))
+        .with_cfg(desktop_config("WMS".to_string(), true, qa.as_ref()))
+        .with_context(qa_profile::LaunchMode(qa))
         .launch(App);
 }
 
@@ -173,37 +186,77 @@ fn devtools_args() -> String {
 }
 
 /// The window configuration the main window launches with.
-fn desktop_config(title: String, maximized: bool) -> dioxus::desktop::Config {
-    dioxus::desktop::Config::new()
+fn desktop_config(
+    title: String,
+    maximized: bool,
+    qa: Option<&qa_profile::QaProfile>,
+) -> dioxus::desktop::Config {
+    let config = dioxus::desktop::Config::new()
         .with_custom_head(head_css())
         // No native menu bar: the Window/Edit/Help strip is Dioxus's default,
         // and nothing in it is this app's (the grid has its own keyboard
         // handling for copy/paste).
         .with_menu(None)
-        .with_windows_browser_args(devtools_args())
+        .with_windows_browser_args(browser_args(qa))
         .with_window(
             dioxus::desktop::WindowBuilder::new()
-                .with_title(title)
+                .with_title(qa_title(title, qa))
                 // Open maximized, not borderless: the workshop still needs the
                 // native close/minimize/restore buttons.
                 .with_maximized(maximized)
                 .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
-        )
+        );
+    profile_webview(config, qa)
+}
+
+fn qa_title(title: String, qa: Option<&qa_profile::QaProfile>) -> String {
+    match qa {
+        Some(profile) => profile.window_title(title),
+        None => title,
+    }
+}
+
+fn browser_args(qa: Option<&qa_profile::QaProfile>) -> String {
+    if qa.is_none() {
+        return devtools_args();
+    }
+    // QA may expose the same opt-in diagnostic capability, but do not allow
+    // arbitrary WebView2 flags to replace its data directory.
+    std::env::var("WMS_DEVTOOLS_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port > 1024)
+        .map(|port| format!("--remote-debugging-port={port}"))
+        .unwrap_or_default()
+}
+
+fn profile_webview(
+    config: dioxus::desktop::Config,
+    qa: Option<&qa_profile::QaProfile>,
+) -> dioxus::desktop::Config {
+    match qa {
+        Some(profile) => config.with_data_directory(profile.webview_directory()),
+        None => config,
+    }
 }
 
 /// A popped-out screen: its own window, titled with what it shows and sized so
 /// two of them fit side by side on a 1920-wide desk.
-pub(crate) fn secondary_config(route: Route) -> dioxus::desktop::Config {
-    dioxus::desktop::Config::new()
+pub(crate) fn secondary_config(
+    route: Route,
+    qa: Option<&qa_profile::QaProfile>,
+) -> dioxus::desktop::Config {
+    let config = dioxus::desktop::Config::new()
         .with_custom_head(head_css())
         .with_menu(None)
-        .with_windows_browser_args(devtools_args())
+        .with_windows_browser_args(browser_args(qa))
         .with_window(
             dioxus::desktop::WindowBuilder::new()
-                .with_title(window::window_title(route))
+                .with_title(qa_title(window::window_title(route), qa))
                 .with_inner_size(dioxus::desktop::LogicalSize::new(960.0, 900.0))
                 .with_min_inner_size(dioxus::desktop::LogicalSize::new(360.0, 480.0)),
-        )
+        );
+    profile_webview(config, qa)
 }
 
 #[cfg(test)]

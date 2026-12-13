@@ -1,13 +1,6 @@
-//! "Waiting to be sent": the outbox the desktop keeps when the server is
-//! unreachable. The .NET desktop has the same screen (`PendingWrites.razor`), and
-//! its promise is the one that matters here — a change typed during a network drop
-//! is kept on THIS computer and sent in the order it was made, exactly once.
-//!
-//! <para>Four states, and each asks the person for something different. Waiting
-//! means the app will send it. Failed means it will not, and says why. A CONFLICT
-//! is neither: somebody else changed the same row, and only the person who typed
-//! the edit can decide whether theirs should win — which is why this screen offers
-//! two buttons for it and one for everything else.</para>
+//! Review the signed-in user's locally stored changes for the active project.
+//! A report conflict stays blocked until the user has compared the draft with
+//! the server's version and makes a supported, explicit decision.
 
 use std::sync::Arc;
 
@@ -39,273 +32,340 @@ impl QueueCounts {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct QueueScope {
+    origin: wms_sync::ServerOrigin,
+    project_code: String,
+}
+
+impl QueueScope {
+    fn contains(&self, entry: &OutboxEntry) -> bool {
+        // A legacy origin/project may not be guessed. The queue is already
+        // per-account because the app supplies that signed-in user's store.
+        entry.origin.as_ref() == Some(&self.origin)
+            && entry.project_code.as_deref() == Some(self.project_code.as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    KeepMine,
+    Discard,
+}
+
+impl Decision {
+    fn available(self, scope: &QueueScope, entry: &OutboxEntry) -> bool {
+        scope.contains(entry)
+            && match self {
+                Self::KeepMine => report_draft(entry).is_some(),
+                Self::Discard => !matches!(entry.status, OutboxStatus::Sending),
+            }
+    }
+}
+
+async fn apply_decision(
+    api: &WmsApi,
+    store: &dyn SyncStore,
+    scope: &QueueScope,
+    expected: &OutboxEntry,
+    decision: Decision,
+) -> Result<&'static str, String> {
+    // Do not act on a stale button, stale confirmation or previous scope.
+    // Storage independently refuses to discard an already claimed write.
+    if api.origin() != scope.origin || !decision.available(scope, expected) {
+        return Err("That change is no longer available in this project.".into());
+    }
+    if !store
+        .pending()
+        .await
+        .map_err(|err| err.to_string())?
+        .iter()
+        .any(|current| current == expected)
+    {
+        return Err(
+            "That change has already moved. Review its current state before deciding.".into(),
+        );
+    }
+    match decision {
+        Decision::KeepMine => {
+            // This makes only the chosen entry eligible. The normal background
+            // sender owns delivery, checks origin, and respects resource order.
+            match api.keep_mine(store, &expected.id).await {
+                Ok(true) => Ok(
+                    "Your version was queued for sending. The server still checks it before saving.",
+                ),
+                Ok(false) => Err(
+                    "This draft could not be reapplied safely. It remains on this computer.".into(),
+                ),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        Decision::Discard if expected.status == OutboxStatus::Conflict => {
+            match api.use_server_version(store, &expected.id).await {
+                Ok(true) => {
+                    Ok("Your queued draft was discarded. The server version was not changed.")
+                }
+                Ok(false) => Err("The change is no longer in conflict.".into()),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        Decision::Discard => {
+            store
+                .discard(&expected.id)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok("Your queued draft was discarded.")
+        }
+    }
+}
+
 #[component]
 pub fn PendingWrites(
     api: ReadSignal<Arc<WmsApi>>,
     store: ReadSignal<Arc<SqliteStore>>,
-    #[props(!default)] on_error: EventHandler<String>,
-    #[props(!default)] on_changed: EventHandler<QueueCounts>,
+    project_code: String,
+    on_close: EventHandler<()>,
 ) -> Element {
-    let mut entries = use_signal(Vec::<OutboxEntry>::new);
-    let mut notice = use_signal(|| None::<String>);
-    let mut reload = use_signal(|| 0u32);
+    let api = api.read().clone();
+    let store = store.read().clone();
+    let scope = QueueScope {
+        origin: api.origin(),
+        project_code,
+    };
+    let mut entries = use_signal(|| None::<Vec<OutboxEntry>>);
+    let mut notice = use_signal(|| None::<Result<&'static str, String>>);
     let mut load_error = use_signal(|| None::<String>);
-    let mut discard_id = use_signal(|| None::<String>);
+    let mut confirm = use_signal(|| None::<OutboxEntry>);
+    let mut busy = use_signal(|| false);
 
-    let loader_store = store.read().clone();
-    use_effect(move || {
-        let _tick = reload();
-        let store = loader_store.clone();
-        spawn(async move {
-            match store.pending().await {
-                Ok(rows) => {
-                    entries.set(rows.clone());
-                    on_changed.call(QueueCounts::from_entries(&rows));
-                    load_error.set(None);
-                }
-                Err(error) => load_error.set(Some(error.to_string())),
-            }
-        });
-    });
-
-    rsx! {
-            div { class: "page",
-                crate::ui::PageHead {
-                    title: "Waiting to be sent".to_string(),
-                    sub: Some(
-                        "Changes made while the server was unreachable. They are kept on this computer and sent in the order they were made.".to_string()
-                    ),
-                    button {
-                class: "btn",
-                "aria-label": "Refresh",
-                title: "Refresh",
-                onclick: move |_| reload += 1,
-                crate::ui::Icon { name: "refresh-cw".to_string() }
-            }
-                    button {
-                        class: "btn primary",
-                        onclick:{
-                            let client = api.read().clone();
-                            let local = store.read().clone();
-                            let on_error = on_error;
-                            move|_| {
-                                let client = client.clone();
-                                let local = local.clone();
-                                spawn(async move {
-                                    match client.drain_outbox(local.as_ref()).await {
-                                        Ok(sent) => {
-                                            notice.set(Some(if sent == 0 {
-                                                "Nothing could be sent. The queue is unchanged.".into()
-                                            } else {
-                                                format!("Sent {sent} change(s).")
-                                            }));
-                                        }
-                                        Err(error) => on_error.call(error.to_string()),
-                                    }
-                                    reload += 1;
-
-                                });
-                            }
-                        },
-                        "Send now"
-                    }
-                }
-
-                if let Some(message) = notice() {
-                    div { class: "banner", role: "status",
-                        span { class: "dot", "aria-hidden": "true" }
-                        span { "{message}" }
-                    }
-                }
-
-                if let Some(message) = load_error() {
-                    p { class: "field-error", role: "alert", "Could not read the queue: {message}" }
-                } else if entries.read().is_empty() {
-                    div { class: "card",
-                        crate::ui::EmptyState {
-                            title: "Nothing is waiting".to_string(),
-                            detail: Some(
-                                "There are no changes waiting to be sent.".to_string()
-                            ),
+    let (watch_store, watch_scope) = (store.clone(), scope.clone());
+    use_future(move || {
+        let (store, scope) = (watch_store.clone(), watch_scope.clone());
+        async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                match store.pending().await {
+                    Ok(rows) => {
+                        let mut rows: Vec<_> =
+                            rows.into_iter().filter(|e| scope.contains(e)).collect();
+                        rows.sort_by_key(|e| match e.status {
+                            OutboxStatus::Conflict => 0,
+                            OutboxStatus::Failed if e.next_retry_at.is_none() => 1,
+                            _ => 2,
+                        });
+                        if entries.peek().as_ref() != Some(&rows) {
+                            entries.set(Some(rows));
+                        }
+                        if load_error.peek().is_some() {
+                            load_error.set(None);
                         }
                     }
-                } else {
-                  div { class: "card",
-                    div { class: "tbl-wrap",
-                    table { class: "tbl",
-                        thead { tr { th{"Change"} th{"Made"} th{"State"} th{"Tries"} th{"What happened"} th{"Actions"} } }
-                        tbody {
-                            for entry in entries.read().clone() {
-                                tr { key:"{entry.id}",
-                                    td { code { "{entry.method} {entry.path}" } }
-                                    td { "{made_at(&entry)}" }
-                                    td { StatePill { status: entry.status, retrying: entry.next_retry_at.is_some() } }
-                                    td { "{entry.attempts}" }
-                                    td {
-                                        if entry.status == OutboxStatus::Conflict {
-                                            span { class: "row-meta", "{conflict_summary(&entry)}" }
-                                        } else if let Some(message) = entry.last_error.clone() {
-                                            span { "{message}" }
-                                        } else if let Some(next) = entry.next_retry_at {
-                                            span { "Will try again at {retry_at(next)}." }
-                                        } else {
-                                            span { class: "row-meta", "Waiting." }
-                                        }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if load_error.peek().as_deref() != Some(&msg) {
+                            load_error.set(Some(msg));
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let decide = EventHandler::new({
+        let scope = scope.clone();
+        move |(decision, entry): (Decision, OutboxEntry)| {
+            if busy() {
+                return;
+            }
+            busy.set(true);
+            notice.set(None);
+            let (api, store, scope) = (api.clone(), store.clone(), scope.clone());
+            spawn(async move {
+                let result = apply_decision(&api, store.as_ref(), &scope, &entry, decision).await;
+                // Hide the just-acted-on snapshot immediately. The timer
+                // reloads the true state (including a possible second 409).
+                if result.is_ok() {
+                    entries.with_mut(|rows| {
+                        if let Some(rows) = rows {
+                            rows.retain(|row| row.id != entry.id);
+                        }
+                    });
+                }
+                notice.set(Some(result));
+                confirm.set(None);
+                busy.set(false);
+            });
+        }
+    });
+
+    let confirmation = confirm();
+    let closing = move |_| {
+        if !busy() {
+            on_close.call(());
+        }
+    };
+    rsx! {
+        if confirmation.is_none() {
+        QueuePanel {
+            project_code: scope.project_code.clone(),
+            on_close: closing,
+            if let Some(result) = notice() {
+                match result {
+                    Ok(text) => rsx! { p { role: "status", "{text}" } },
+                    Err(text) => rsx! { p { class: "field-error", role: "alert", "{text}" } },
+                }
+            }
+            if let Some(message) = load_error() {
+                p { class: "field-error", role: "alert", "Could not read changes on this computer: {message}" }
+            } else if let Some(rows) = entries() {
+                if rows.is_empty() {
+                    crate::ui::EmptyState {
+                        title: "No queued changes for this project".to_string(),
+                        detail: Some("The banner can also include changes for another project or server.".into()),
+                    }
+                }
+                for entry in rows {
+                    div { class: "card", key: "{entry.id}",
+                        div { class: "card-body",
+                            StatePill { status: entry.status, retrying: entry.next_retry_at.is_some() }
+                            p { class: "row-meta", "{entry.method} {entry.path} / {made_at(&entry)}" }
+                            if entry.status == OutboxStatus::Conflict {
+                                p { "{conflict_summary(&entry)}" }
+                                if let Some(draft) = report_draft(&entry) {
+                                    p { "Your draft: {draft}" }
+                                }
+                            } else if let Some(next) = entry.next_retry_at {
+                                p { "Will try again at {retry_at(next)}." }
+                            } else if let Some(message) = entry.last_error.as_ref() {
+                                p { "{message}" }
+                            }
+                            div { class: "toolbar",
+                                if Decision::KeepMine.available(&scope, &entry) {
+                                    button {
+                                        class: "btn sm",
+                                        r#type: "button",
+                                        disabled: busy(),
+                                        onclick: {
+                                            let entry = entry.clone();
+                                            move |_| decide.call((Decision::KeepMine, entry.clone()))
+                                        },
+                                        "Keep mine"
                                     }
-                                    td {
-                                        if entry.status == OutboxStatus::Conflict {
-                                            button {
-                                                class: "btn sm primary",
-                                                disabled: !can_keep_conflict(&entry),
-                                                onclick:{
-                                                    let client = api.read().clone();
-                                                    let local = store.read().clone();
-                                                    let on_error = on_error;
-                                                    let id = entry.id.clone();
-                                                    move|_| {
-                                                        let client = client.clone();
-                                                        let local = local.clone();
-                                                        let id = id.clone();
-                                                        spawn(async move {
-                                                            match client.keep_mine(local.as_ref(), &id).await {
-                                                                Ok(true) => {
-                                                                    notice.set(Some(
-                                                                        "Queued your version on top of the change that was made meanwhile.".into(),
-                                                                    ));
-                                                                    if let Err(error) = client.drain_outbox(local.as_ref()).await {
-                                                                        on_error.call(error.to_string());
-                                                                    }
-                                                                }
-                                                                Ok(false) => on_error.call(
-                                                                    "This change cannot be sent as-is; discard it and type it again.".into(),
-                                                                ),
-                                                                Err(error) => on_error.call(error.to_string()),
-                                                            }
-                                                            reload += 1;
-                                                        });
-                                                    }
-                                                },
-                                                "Keep mine"
-                                            }
-                                            button {
-                                                class: "btn sm",
-                                                onclick:{
-                                                    let client = api.read().clone();
-                                                    let local = store.read().clone();
-                                                    let on_error = on_error;
-                                                    let id = entry.id.clone();
-                                                    move|_| {
-                                                        let client = client.clone();
-                                                        let local = local.clone();
-                                                        let id = id.clone();
-                                                        spawn(async move {
-                                                            match client.use_server_version(local.as_ref(), &id).await {
-                                                                Ok(true) => notice.set(Some(
-                                                                    "Dropped your edit. The row keeps the server's version.".into(),
-                                                                )),
-                                                                Ok(false) => on_error.call(
-                                                                    "That change is no longer in conflict.".into(),
-                                                                ),
-                                                                Err(error) => on_error.call(error.to_string()),
-                                                            }
-                                                            reload += 1;
-                                                        });
-                                                    }
-                                                },
-                                                "Use server's"
-                                            }
-                                        } else {
-                                            if entry.status == OutboxStatus::Failed {
-                                                button {
-                                                    class: "btn sm",
-                                                    onclick:{
-                                                        let client = api.read().clone();
-                                                        let local = store.read().clone();
-                                                        let on_error = on_error;
-                                                        let id = entry.id.clone();
-                                                        move|_| {
-                                                            let client = client.clone();
-                                                            let local = local.clone();
-                                                            let id = id.clone();
-                                                            spawn(async move {
-                                                                // Clearing the retry time is what makes
-                                                                // "try again now" actually try now.
-                                                                if let Err(error) = local.reset_retry(&id).await {
-                                                                    on_error.call(error.to_string());
-                                                                } else if let Err(error) = client.drain_outbox(local.as_ref()).await {
-                                                                    on_error.call(error.to_string());
-                                                                }
-                                                                reload += 1;
-                                                            });
-                                                        }
-                                                    },
-                                                    "Try again"
-                                                }
-                                            }
-                                            if entry.status != OutboxStatus::Sending {
-                                              if discard_id.read().as_deref() == Some(entry.id.as_str()) {
-                                              button {
-                                                class: "btn sm danger",
-                                                onclick:{
-                                                    let local = store.read().clone();
-                                                    let on_error = on_error;
-                                                    let id = entry.id.clone();
-                                                    move|_| {
-                                                        let local = local.clone();
-                                                        let id = id.clone();
-                                                        discard_id.set(None);
-                                                        spawn(async move {
-                                                            if let Err(error) = local.discard(&id).await {
-                                                                on_error.call(error.to_string());
-                                                            }
-                                                            reload += 1;
-                                                        });
-                                                    }
-                                                },
-                                                "Confirm discard"
-                                              }
-                                              button { class: "btn sm", onclick: move |_| discard_id.set(None), "Cancel" }
-                                              } else {
-                                                button {
-                                                    class: "btn sm danger",
-                                                    onclick: {
-                                                        let id = entry.id.clone();
-                                                        move |_| discard_id.set(Some(id.clone()))
-                                                    },
-                                                    "Discard"
-                                                }
-                                              }
-                                            }
-                                        }
+                                }
+                                if Decision::Discard.available(&scope, &entry) {
+                                    button {
+                                        class: "btn sm danger",
+                                        r#type: "button",
+                                        disabled: busy(),
+                                        onclick: move |_| confirm.set(Some(entry.clone())),
+                                        "Discard draft"
                                     }
                                 }
                             }
-                          }
                         }
                     }
+                }
+            } else {
+                p { role: "status", "Reading changes saved on this computer…" }
+            }
+        }
+        } else if let Some(entry) = confirmation {
+            wms_ui::ConfirmDialog {
+                open: true,
+                title: "Discard this draft?".to_string(),
+                message: "This removes the saved draft from this computer. It does not undo a change already on the server.".to_string(),
+                confirm_label: "Discard draft".to_string(),
+                danger: true,
+                busy: busy(),
+                on_confirm: move |_| decide.call((Decision::Discard, entry.clone())),
+                on_cancel: move |_| {
+                    if !busy() { confirm.set(None); }
                 }
             }
         }
     }
 }
 
-fn can_keep_conflict(entry: &OutboxEntry) -> bool {
-    let parsed = entry
-        .conflict_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<ConflictBody>(json).ok());
-    let Some(conflict) = parsed else {
-        return true;
-    };
-    if conflict.resource != "report_document" {
-        return true;
+#[component]
+fn QueuePanel(project_code: String, on_close: EventHandler<()>, children: Element) -> Element {
+    crate::ui::use_modal_focus("sync-review-panel", "#review-sync-changes, main button");
+    rsx! {
+        div { class: "scrim",
+            onclick: move |_| on_close.call(()),
+            onkeydown: move |event| {
+                if event.key() == Key::Escape {
+                    event.stop_propagation();
+                    on_close.call(());
+                }
+            },
+            div {
+                id: "sync-review-panel",
+                class: "dialog",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "Review sync changes",
+                tabindex: "-1",
+                onclick: move |event| event.stop_propagation(),
+                header {
+                    div {
+                        h2 { "Review sync changes" }
+                        p { class: "hint", "Project {project_code}. Waiting changes are saved on this computer and have not been confirmed on the server." }
+                    }
+                    button { class: "btn sm", r#type: "button", onclick: move |_| on_close.call(()), "Close" }
+                }
+                div { class: "dialog-body", {children} }
+            }
+        }
     }
-    !entry.path.ends_with(":batch")
-        && conflict
-            .current
-            .as_ref()
-            .and_then(|doc| doc["canReapply"].as_bool())
-            == Some(true)
+}
+
+fn report_draft(entry: &OutboxEntry) -> Option<String> {
+    if entry.status != OutboxStatus::Conflict
+        || entry.method != "PATCH"
+        || !entry.path.ends_with("/data-control/rows")
+    {
+        return None;
+    }
+    let conflict: ConflictBody = serde_json::from_str(entry.conflict_json.as_deref()?).ok()?;
+    let current = conflict.current.as_ref()?;
+    if conflict.resource != "report_document"
+        || conflict.current_version <= 0
+        || conflict.id <= 0
+        || current["canReapply"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&entry.body).ok()?;
+    let kind = current["reportKind"].as_str()?;
+    let saved = body["reportVersions"].get(kind)?;
+    if saved["reportId"].as_i64() != Some(conflict.id) {
+        return None;
+    }
+    let values = body["values"].as_object()?;
+    // Do not reapply unrelated fields that the panel cannot compare.
+    if values
+        .keys()
+        .any(|key| !conflict.changed_fields.contains(key))
+    {
+        return None;
+    }
+    let changes: Vec<_> = conflict
+        .changed_fields
+        .iter()
+        .filter_map(|field| {
+            let value = values.get(field)?;
+            Some(format!(
+                "{field}: {}",
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(clear)")
+            ))
+        })
+        .collect();
+    (!changes.is_empty()).then(|| changes.join("; "))
 }
 
 /// Names who changed the row, when the 409 body told us. A conflict the person
@@ -330,7 +390,7 @@ fn conflict_summary(entry: &OutboxEntry) -> String {
         let notes = current
             .and_then(|doc| doc["notes"].as_str())
             .unwrap_or("no notes");
-        let action = if can_keep_conflict(entry) {
+        let action = if report_draft(entry).is_some() {
             "Review the current values before choosing Keep mine."
         } else {
             "Reload the joint before editing that report again. Your queued draft is still here."
@@ -380,7 +440,7 @@ fn retry_at(next: chrono::DateTime<chrono::Utc>) -> String {
 #[component]
 fn StatePill(status: OutboxStatus, #[props(default = false)] retrying: bool) -> Element {
     let (tone, label) = match status {
-        OutboxStatus::Pending => ("neutral", "Waiting"),
+        OutboxStatus::Pending => ("neutral", "Saved here, waiting to sync"),
         OutboxStatus::Sending => ("info", "Sending"),
         OutboxStatus::Conflict => ("warn", "Needs your decision"),
         OutboxStatus::Failed if retrying => ("info", "Waiting to retry"),
@@ -412,6 +472,121 @@ mod tests {
             conflict_json: None,
             created_at: chrono::Utc::now(),
         }
+    }
+
+    fn report_conflict(origin: &wms_sync::ServerOrigin) -> OutboxEntry {
+        let mut row = entry(OutboxStatus::Conflict);
+        row.origin = Some(origin.clone());
+        row.project_code = Some("P".into());
+        row.method = "PATCH".into();
+        row.path = "/api/v1/projects/P/data-control/rows".into();
+        row.body = serde_json::to_vec(&serde_json::json!({
+            "reportVersions": {"Summary": {"reportId": 18, "version": 5}},
+            "values": {"summaryRemark": "my draft"}
+        }))
+        .unwrap();
+        row.conflict_json = Some(
+            serde_json::json!({
+                "resource": "report_document", "id": 18, "expectedVersion": 5,
+                "currentVersion": 7, "changedFields": ["summaryRemark"],
+                "current": {"reportKind": "Summary", "canReapply": true, "notes": "server"}
+            })
+            .to_string(),
+        );
+        row
+    }
+
+    #[test]
+    fn keep_mine_is_only_offered_for_a_valid_single_shared_report_draft() {
+        let api = WmsApi::new("http://127.0.0.1:6123").unwrap();
+        let scope = QueueScope {
+            origin: api.origin(),
+            project_code: "P".into(),
+        };
+        let row = report_conflict(&scope.origin);
+        assert_eq!(
+            report_draft(&row).as_deref(),
+            Some("summaryRemark: my draft")
+        );
+        assert!(Decision::KeepMine.available(&scope, &row));
+
+        let mut batch = row.clone();
+        batch.path.push_str(":batch");
+        assert!(!Decision::KeepMine.available(&scope, &batch));
+        let mut malformed = row.clone();
+        malformed.conflict_json = None;
+        assert!(!Decision::KeepMine.available(&scope, &malformed));
+        let mut changed_link = row.clone();
+        let conflict = changed_link.conflict_json.take().unwrap();
+        changed_link.conflict_json = Some(conflict.replace(r#""id":18"#, r#""id":22"#));
+        assert!(!Decision::KeepMine.available(&scope, &changed_link));
+        let mut forbidden = row.clone();
+        let conflict = forbidden.conflict_json.take().unwrap();
+        forbidden.conflict_json =
+            Some(conflict.replace(r#""canReapply":true"#, r#""canReapply":false"#));
+        assert!(!Decision::KeepMine.available(&scope, &forbidden));
+        let mut mixed = row.clone();
+        let mut mixed_body: serde_json::Value = serde_json::from_slice(&mixed.body).unwrap();
+        mixed_body["values"]["location"] = serde_json::json!("not reviewed by this panel");
+        mixed.body = serde_json::to_vec(&mixed_body).unwrap();
+        assert!(!Decision::KeepMine.available(&scope, &mixed));
+    }
+
+    #[tokio::test]
+    async fn decisions_recheck_current_project_origin_and_saved_snapshot_before_writing() {
+        let api = WmsApi::new("http://127.0.0.1:6123").unwrap();
+        let other = WmsApi::new("http://127.0.0.1:6124").unwrap();
+        let scope = QueueScope {
+            origin: api.origin(),
+            project_code: "P".into(),
+        };
+        let store = SqliteStore::open_in_memory().unwrap();
+        let row = report_conflict(&api.origin());
+        store.enqueue(row.clone()).await.unwrap();
+        let mut wrong_project = row.clone();
+        wrong_project.project_code = Some("OTHER".into());
+        let mut wrong_origin = row.clone();
+        wrong_origin.origin = Some(other.origin());
+        let mut unknown_origin = row.clone();
+        unknown_origin.origin = None;
+        let mut stale = row.clone();
+        stale.body.push(b' ');
+        for invalid in [&wrong_project, &wrong_origin, &unknown_origin, &stale] {
+            assert!(
+                apply_decision(&api, &store, &scope, invalid, Decision::KeepMine)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                apply_decision(&api, &store, &scope, invalid, Decision::Discard)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            apply_decision(&other, &store, &scope, &row, Decision::KeepMine)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.pending().await.unwrap(), vec![row.clone()]);
+
+        apply_decision(&api, &store, &scope, &row, Decision::KeepMine)
+            .await
+            .unwrap();
+        let queued = store.pending().await.unwrap().pop().unwrap();
+        assert_eq!(queued.status, OutboxStatus::Pending);
+        assert_eq!(queued.headers, row.headers);
+        let body: serde_json::Value = serde_json::from_slice(&queued.body).unwrap();
+        assert_eq!(body["reportVersions"]["Summary"]["version"], 7);
+        assert!(
+            apply_decision(&api, &store, &scope, &row, Decision::Discard)
+                .await
+                .is_err()
+        );
+        apply_decision(&api, &store, &scope, &queued, Decision::Discard)
+            .await
+            .unwrap();
+        assert!(store.pending().await.unwrap().is_empty());
     }
 
     #[test]

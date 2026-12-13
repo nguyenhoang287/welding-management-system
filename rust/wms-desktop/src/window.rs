@@ -139,13 +139,20 @@ pub(crate) fn window_title(route: Route) -> String {
 /// <para>`new_window` is a future because WebView2 does not allow creating a
 /// window from inside a webview callback (Dioxus runs event handlers
 /// synchronously in one), so it is awaited from a spawned task.</para>
-pub(crate) fn open_window(route: Route) {
+pub(crate) fn open_window(route: Route, qa: Option<&crate::qa_profile::QaProfile>) {
     if current().is_none() {
         return;
     }
     let serial = NEXT_WINDOW.fetch_add(1, Ordering::Relaxed);
-    let dom = VirtualDom::new_with_props(SecondaryApp, SecondaryProps { route, serial });
-    let config = crate::secondary_config(route);
+    let dom = VirtualDom::new_with_props(
+        SecondaryApp,
+        SecondaryProps {
+            route,
+            serial,
+            qa: qa.cloned(),
+        },
+    );
+    let config = crate::secondary_config(route, qa);
     let host = dioxus::desktop::window();
     spawn(async move {
         let _window = host.new_window(dom, config).await;
@@ -156,6 +163,7 @@ pub(crate) fn open_window(route: Route) {
 struct SecondaryProps {
     route: Route,
     serial: u64,
+    qa: Option<crate::qa_profile::QaProfile>,
 }
 
 /// The root of a secondary window: the same screen component the main window
@@ -221,6 +229,7 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
     // here must refresh the window on the other monitor too.
     let events = event_sender();
     let host_for_links = host.clone();
+    let qa = props.qa;
 
     let screen_props = ScreenProps {
         project_code: project.code.clone(),
@@ -239,7 +248,9 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
         // the window is never named after a screen it stopped showing.
         on_route: EventHandler::new(move |next: Route| {
             route.set(next);
-            host_for_links.window.set_title(&window_title(next));
+            host_for_links
+                .window
+                .set_title(&crate::qa_title(window_title(next), qa.as_ref()));
         }),
         on_pending: EventHandler::new(|_: usize| {}),
         on_blocked: EventHandler::new(|_: usize| {}),

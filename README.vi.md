@@ -17,7 +17,7 @@ làm bằng chứng — append-only ở những chỗ cần — thay vì ghi đ�
 | **Manager** | Rust · panel quản trị, kho PostgreSQL `admin_*` |
 | **Luật** | `wms-core` — hàm thuần, không IO, server và manager dùng chung |
 | **Schema** | migration `0001`–`0044`, 61 bảng (60 nghiệp vụ + ledger) |
-| **Chất lượng** | **700 PASS / 0 fail**, gồm kiểm thử tích hợp trên PostgreSQL biệt lập |
+| **Chất lượng** | **710 PASS / 0 fail** ở lượt workspace đầy đủ gần nhất trên PostgreSQL thử biệt lập; một smoke đồng bộ chạy riêng đã đạt. Bản sửa giao diện hàng đợi ngoại tuyến sau đó đạt 154 test Desktop và kiểm thử gói Release với hai hồ sơ trên cùng máy. |
 
 ## Phạm vi nghiệp vụ
 
@@ -180,6 +180,7 @@ WMS/server-logs trong LOCALAPPDATA; dùng -LogDirectory nếu cần đổi thư 
 | Quy tắc UI cho màn desktop mới | [docs/desktop-ui-rules.md](docs/desktop-ui-rules.md) |
 | Hướng dẫn điền Settings của Manager | [docs/manager-settings-guide.md](docs/manager-settings-guide.md) |
 | Sync desktop, cache và change feed | [docs/desktop-sync-rules.md](docs/desktop-sync-rules.md) |
+| Kiểm thử Desktop Release biệt lập | [docs/desktop-qa-profile.md](docs/desktop-qa-profile.md) |
 
 ## Trạng thái
 

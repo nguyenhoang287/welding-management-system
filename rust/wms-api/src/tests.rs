@@ -503,3 +503,40 @@ async fn weld_map_settings_reads_the_project_scoped_route() {
     let request = String::from_utf8_lossy(&requests[0]);
     assert!(request.starts_with("GET /api/v1/projects/W2M%20DEMO/weld-map-settings "));
 }
+
+#[tokio::test]
+async fn loopback_transport_returns_redirects_without_following_them() {
+    let (url, fixture) = http_server(vec![("302 Found\r\nLocation: /readyz", Vec::new())]);
+    let port = url.rsplit_once(':').unwrap().1.parse().unwrap();
+    let qa = WmsApi::new_loopback_only(port).unwrap();
+    let failure = qa
+        .get::<serde_json::Value>("/api/v1/projects")
+        .await
+        .unwrap_err();
+    assert_eq!(failure.status(), Some(302));
+    assert_eq!(fixture.join().unwrap().len(), 1);
+}
+
+#[test]
+fn loopback_transport_keeps_all_request_urls_on_the_fixture_origin() {
+    let qa = WmsApi::new_loopback_only(61234).unwrap();
+    assert!(WmsApi::new_loopback_only(0).is_err());
+    assert_eq!(
+        qa.request_url("/api/v1/auth/login").unwrap().as_str(),
+        "http://127.0.0.1:61234/api/v1/auth/login"
+    );
+    assert!(
+        qa.request_url("http://127.0.0.1:61234/files/report")
+            .is_ok()
+    );
+    assert!(
+        qa.request_url("http://127.0.0.1:61235/files/report")
+            .is_err()
+    );
+    assert!(
+        qa.request_url("https://wms.example.invalid/files/report")
+            .is_err()
+    );
+    let normal = WmsApi::new("https://wms.example.invalid").unwrap();
+    assert_eq!(normal.base_url(), "https://wms.example.invalid");
+}

@@ -19,7 +19,7 @@ overwritten in place.
 | **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
 | **Schema** | migrations `0001`–`0044`, 61 tables (60 business + ledger) |
-| **Quality** | **700 PASS / 0 fail**, including PostgreSQL integration tests on an isolated cluster |
+| **Quality** | **710 PASS / 0 fail** at the last full workspace baseline on isolated PostgreSQL; one separate sync smoke passed. The subsequent offline-queue UI follow-up passed all 154 Desktop tests and packaged QA with two profiles on one host. |
 
 ## What it covers
 
@@ -190,6 +190,7 @@ use -LogDirectory to select another location.
 | UI rules for a new desktop screen | [docs/desktop-ui-rules.md](docs/desktop-ui-rules.md) |
 | Filling in the manager's Settings screen | [docs/manager-settings-guide.md](docs/manager-settings-guide.md) |
 | Desktop sync, cache and change feed | [docs/desktop-sync-rules.md](docs/desktop-sync-rules.md) |
+| Isolated Desktop Release QA | [docs/desktop-qa-profile.md](docs/desktop-qa-profile.md) |
 
 ## Status
 

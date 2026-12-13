@@ -133,6 +133,7 @@ pub(crate) enum RequestBody {
 pub struct WmsApi {
     pub(crate) client: Client,
     pub(crate) base_url: Url,
+    fixed_origin: bool,
     pub(crate) session: std::sync::Arc<RwLock<Option<SessionTokens>>>,
     session_observer: std::sync::Arc<RwLock<Option<SessionObserver>>>,
     pub(crate) unauthorized_observer: std::sync::Arc<RwLock<Option<UnauthorizedObserver>>>,
@@ -143,8 +144,35 @@ pub struct WmsApi {
 
 impl WmsApi {
     pub fn new(base_url: &str) -> Result<Self, ApiFailure> {
+        let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        Self::with_transport(base_url, client, false)
+    }
+
+    /// A client for an isolated desktop QA fixture. Authenticate only with the
+    /// fixture at the chosen IPv4 loopback port, never through a proxy or via
+    /// an HTTP redirect.
+    pub fn new_loopback_only(port: u16) -> Result<Self, ApiFailure> {
+        if port == 0 {
+            return Err(ApiFailure::Invalid(
+                "The fixture port must be nonzero.".into(),
+            ));
+        }
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Self::with_transport(&format!("http://127.0.0.1:{port}"), client, true)
+    }
+
+    fn with_transport(
+        base_url: &str,
+        client: Client,
+        fixed_origin: bool,
+    ) -> Result<Self, ApiFailure> {
         Ok(Self {
-            client: Client::builder().timeout(Duration::from_secs(30)).build()?,
+            client,
+            fixed_origin,
             base_url: Url::parse(base_url.trim_end_matches('/'))
                 .map_err(|e| ApiFailure::Invalid(e.to_string()))?
                 .join("/")
@@ -156,6 +184,19 @@ impl WmsApi {
             feed_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             drain_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    fn request_url(&self, path: &str) -> Result<Url, ApiFailure> {
+        let url = self
+            .base_url
+            .join(path.trim_start_matches('/'))
+            .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
+        if self.fixed_origin && url.origin() != self.base_url.origin() {
+            return Err(ApiFailure::Invalid(
+                "The request is outside the selected fixture.".into(),
+            ));
+        }
+        Ok(url)
     }
 
     pub fn base_url(&self) -> String {
@@ -384,10 +425,7 @@ impl WmsApi {
         authenticated: bool,
         payload: &RequestBody,
     ) -> Result<(StatusCode, Vec<u8>), ApiFailure> {
-        let url = self
-            .base_url
-            .join(path.trim_start_matches('/'))
-            .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
+        let url = self.request_url(path)?;
         let mut request = self.client.request(method, url);
         if authenticated {
             let token = self

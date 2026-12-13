@@ -11,9 +11,8 @@ use wms_api::WmsApi;
 use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 
-use crate::session::{
-    StoredSession, clear as clear_session, load as load_session, save as save_session,
-};
+use crate::qa_profile::LaunchMode;
+use crate::session::{SessionPersistence, StoredSession};
 use crate::ui::{self, Route, Shell};
 use crate::{DEFAULT_API, api_base_url, pending_writes, refresh_counts, window};
 
@@ -37,12 +36,20 @@ async fn pull_remote_changes(client: &WmsApi, store: &dyn SyncStore, code: &str)
 
 #[component]
 pub(crate) fn App() -> Element {
+    let LaunchMode(qa) = use_context::<LaunchMode>();
+    let is_qa = qa.is_some();
+    let persistence = if is_qa {
+        SessionPersistence::Ephemeral
+    } else {
+        SessionPersistence::System
+    };
     let username = use_signal(String::new);
     let password = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
     let mut projects = use_signal(Vec::<wms_contract::ProjectSummary>::new);
     let mut project = use_signal(|| None::<wms_contract::ProjectSummary>);
     let mut route = use_signal(|| Route::Dashboard);
+    let mut review_sync = use_signal(|| false);
     let mut pending_count = use_signal(|| 0usize);
     let mut blocked_count = use_signal(|| 0usize);
     let mut restoring = use_signal(|| false);
@@ -57,14 +64,23 @@ pub(crate) fn App() -> Element {
     // store is opened on the blocking pool below.
     let fallback_store =
         Arc::new(SqliteStore::open_in_memory().expect("SQLite in-memory store must open"));
-    let mut api = use_signal(|| match WmsApi::new(&api_base_url()) {
-        Ok(client) => Arc::new(client),
-        Err(failure) => {
-            let message = format!("Server address is invalid: {failure}");
-            tracing::error!(error = %failure, url = %api_base_url(), "invalid server address");
-            error.set(Some(message.clone()));
-            storage_error.set(Some(message));
-            Arc::new(WmsApi::new(DEFAULT_API).expect("the built-in server address is valid"))
+    let mut api = use_signal(|| {
+        if let Some(qa) = &qa {
+            // A QA startup failure must not construct the normal client.
+            return Arc::new(
+                qa.client()
+                    .expect("could not construct the QA fixture client"),
+            );
+        }
+        match WmsApi::new(&api_base_url()) {
+            Ok(client) => Arc::new(client),
+            Err(failure) => {
+                let message = format!("Server address is invalid: {failure}");
+                tracing::error!(error = %failure, url = %api_base_url(), "invalid server address");
+                error.set(Some(message.clone()));
+                storage_error.set(Some(message));
+                Arc::new(WmsApi::new(DEFAULT_API).expect("the built-in server address is valid"))
+            }
         }
     });
     let mut store = use_signal(|| fallback_store.clone());
@@ -74,6 +90,9 @@ pub(crate) fn App() -> Element {
     use_future(move || {
         let fallback = fallback_store.clone();
         async move {
+            if is_qa {
+                return;
+            }
             match tokio::task::spawn_blocking(SqliteStore::open_default).await {
                 Ok(Ok(local)) => {
                     let current_is_fallback = {
@@ -172,7 +191,7 @@ pub(crate) fn App() -> Element {
                         let local = store.read().clone();
                         let _ = client.clear_session().await;
                         let _ = local.clear().await;
-                        let _ = clear_session();
+                        let _ = persistence.clear();
                         if auth_generation() != generation {
                             continue;
                         }
@@ -211,6 +230,7 @@ pub(crate) fn App() -> Element {
                 };
                 let generation = auth_generation();
                 let client = api.read().clone();
+                let local = store.read().clone();
                 let recovered = *server_offline.peek();
                 let up = client.server_is_up().await;
                 if auth_generation() != generation || !signed_in() {
@@ -218,23 +238,19 @@ pub(crate) fn App() -> Element {
                 }
                 server_offline.set(!up);
                 if !up {
+                    refresh_counts(local, pending_count, blocked_count).await;
                     continue;
                 }
-                let local = store.read().clone();
                 let result = client.drain_outbox(local.as_ref()).await;
                 if auth_generation() != generation || !signed_in() {
                     continue;
                 }
+                refresh_counts(local.clone(), pending_count, blocked_count).await;
                 if let Err(failure) = result
                     && failure.is_offline()
                 {
                     server_offline.set(true);
                     continue;
-                }
-                if let Ok(rows) = local.pending().await {
-                    let counts = pending_writes::QueueCounts::from_entries(&rows);
-                    pending_count.set(counts.pending);
-                    blocked_count.set(counts.blocked);
                 }
                 let changed = pull_remote_changes(&client, local.as_ref(), &chosen.code).await;
                 if auth_generation() == generation
@@ -251,6 +267,21 @@ pub(crate) fn App() -> Element {
         }
     });
 
+    // A write can reach SQLite while the server is down. Refresh the banner
+    // from that account's local state without starting a remote sync poll.
+    let refresh_local_queue = move || {
+        if !signed_in() || project.peek().is_none() {
+            return;
+        }
+        let generation = auth_generation();
+        let local = store.read().clone();
+        spawn(async move {
+            if auth_generation() == generation && signed_in() {
+                refresh_counts(local, pending_count, blocked_count).await;
+            }
+        });
+    };
+
     // Window-local revision; each screen decides when it is safe to apply.
     let mut tick = use_signal(|| 0u32);
     let mut event_rx = Some(window::event_sender().subscribe());
@@ -266,7 +297,10 @@ pub(crate) fn App() -> Element {
                         if event.source != window::MAIN_WINDOW
                             && event.kind == window::WindowEventKind::Data =>
                     {
-                        tick += 1
+                        tick += 1;
+                        if event.source != window::REMOTE_FOLLOWER {
+                            refresh_local_queue();
+                        }
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -276,6 +310,7 @@ pub(crate) fn App() -> Element {
         }
     });
 
+    let qa_for_login = qa.clone();
     let login: EventHandler<()> = EventHandler::new(move |_| {
         if storage_error.read().is_some() || signing_in() {
             return;
@@ -288,10 +323,15 @@ pub(crate) fn App() -> Element {
         let observer_client = client.clone();
         let user = username();
         let pass = password();
-        let base_url = api_base_url();
+        let qa = qa_for_login.clone();
+        let base_url = if is_qa {
+            client.base_url()
+        } else {
+            api_base_url()
+        };
         let observer_base_url = base_url.clone();
         let observer = Arc::new(move |tokens| {
-            let _ = save_session(&StoredSession {
+            let _ = persistence.save(&StoredSession {
                 base_url: observer_base_url.clone(),
                 tokens,
             });
@@ -319,12 +359,16 @@ pub(crate) fn App() -> Element {
                     if auth_generation() != generation {
                         return;
                     }
-                    let local = match SqliteStore::open_user(tokens.user_id) {
+                    let opened = match &qa {
+                        Some(profile) => profile.open_user(tokens.user_id),
+                        None => SqliteStore::open_user(tokens.user_id),
+                    };
+                    let local = match opened {
                         Ok(local) => Arc::new(local),
                         Err(failure) => {
                             let message = format!("Local storage is unavailable: {failure}");
                             let _ = observer_client.clear_session().await;
-                            let _ = clear_session();
+                            let _ = persistence.clear();
                             error.set(Some(message));
                             signing_in.set(false);
                             signed_in.set(false);
@@ -337,7 +381,7 @@ pub(crate) fn App() -> Element {
                     display_name.set(tokens.display_name.clone());
                     role.set(format!("{:?}", tokens.role));
                     signed_in.set(true);
-                    if let Err(e) = save_session(&StoredSession {
+                    if let Err(e) = persistence.save(&StoredSession {
                         base_url: base_url.clone(),
                         tokens: tokens.clone(),
                     }) {
@@ -384,13 +428,16 @@ pub(crate) fn App() -> Element {
     });
 
     use_effect(move || {
+        if is_qa {
+            return;
+        }
         // Credential Manager (CredReadW) and SQLite (create_dir_all, PRAGMA,
         // ALTER TABLE) are blocking Win32/file calls. Running them inside the
         // render effect froze the first frame — seconds of white window on a
         // roaming profile or while the antivirus scans %LOCALAPPDATA%. Read the
         // session and open the local store on the blocking pool, then run the
         // same restore logic on the async task.
-        let opened = tokio::task::spawn_blocking(load_session);
+        let opened = tokio::task::spawn_blocking(move || persistence.load());
         // The effect callback is FnMut and runs again on remount; clone the Arc
         // so the spawned task owns one reference instead of moving the captured
         // variable out of the closure.
@@ -400,21 +447,21 @@ pub(crate) fn App() -> Element {
                 return;
             };
             if storage_error.read().is_some() {
-                let _ = clear_session();
+                let _ = persistence.clear();
                 return;
             }
             let client = match WmsApi::new(&stored.base_url) {
                 Ok(client) => client,
                 Err(failure) => {
                     error.set(Some(format!("Server address is invalid: {failure}")));
-                    let _ = clear_session();
+                    let _ = persistence.clear();
                     return;
                 }
             };
             let restore_client = client.clone();
             let observer_base = stored.base_url.clone();
             let observer = Arc::new(move |tokens| {
-                let _ = save_session(&StoredSession {
+                let _ = persistence.save(&StoredSession {
                     base_url: observer_base.clone(),
                     tokens,
                 });
@@ -425,12 +472,12 @@ pub(crate) fn App() -> Element {
                 Ok(Ok(local)) => Arc::new(local),
                 Ok(Err(failure)) => {
                     error.set(Some(format!("Local storage is unavailable: {failure}")));
-                    let _ = clear_session();
+                    let _ = persistence.clear();
                     return;
                 }
                 Err(_) => {
                     error.set(Some("Local storage is unavailable.".to_string()));
-                    let _ = clear_session();
+                    let _ = persistence.clear();
                     return;
                 }
             };
@@ -518,7 +565,7 @@ pub(crate) fn App() -> Element {
             // hold the local wipe hostage when the network is black-holed.
             let _ = tokio::time::timeout(Duration::from_secs(3), client.logout()).await;
         });
-        let _ = clear_session();
+        let _ = persistence.clear();
         // Secondary windows belong to the session that just ended.
         let _ = window::event_sender().send(window::WindowEvent {
             source: window::MAIN_WINDOW,
@@ -575,6 +622,7 @@ pub(crate) fn App() -> Element {
     // the one place all of them already pass through.
     let notify: EventHandler<String> = EventHandler::new(move |message| {
         push_toast(toast, message, false);
+        refresh_local_queue();
         let _ = window::event_sender().send(window::WindowEvent {
             source: window::MAIN_WINDOW,
             kind: window::WindowEventKind::Data,
@@ -583,6 +631,7 @@ pub(crate) fn App() -> Element {
     let notify_error: EventHandler<String> = EventHandler::new(move |message| {
         error.set(None);
         push_toast(toast, message, true);
+        refresh_local_queue();
     });
     let dismiss_toast: EventHandler<u64> = EventHandler::new(move |id| remove_toast(toast, id));
 
@@ -627,6 +676,7 @@ pub(crate) fn App() -> Element {
                 on_enter: move |chosen: wms_contract::ProjectSummary| {
                     project.set(Some(chosen.clone()));
                     route.set(Route::Dashboard);
+                    review_sync.set(false);
                     let _ = sync_tx.send(());
                     // The services a new window needs are published only once a
                     // project is open: a secondary window is a view of THIS
@@ -652,6 +702,7 @@ pub(crate) fn App() -> Element {
                 project_name: chosen.name.clone(),
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
+                on_review_sync: move |_| review_sync.set(true),
 
                 window::RefreshFrame {
                     route,
@@ -668,8 +719,18 @@ pub(crate) fn App() -> Element {
                             on_blocked: EventHandler::new(move |count: usize| blocked_count.set(count)),
                             on_open_evidence: EventHandler::new(move |_| route.set(Route::Quality)),
                             on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
-                            on_pop_out: Some(EventHandler::new(move |_| window::open_window(route()))),
+                            on_pop_out: Some(EventHandler::new(move |_| window::open_window(route(), qa.as_ref()))),
                         })}
+                }
+
+                if review_sync() {
+                    pending_writes::PendingWrites {
+                        key: "{auth_generation()}",
+                        api,
+                        store,
+                        project_code: chosen.code.clone(),
+                        on_close: move |_| review_sync.set(false),
+                    }
                 }
 
                 if !toast().is_empty() {

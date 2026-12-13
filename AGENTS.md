@@ -62,8 +62,10 @@ git diff --check
 ## Mốc kiểm chứng
 
 Server tới 0044 (60 bảng nghiệp vụ + ledger = 61). Manager có ledger riêng.
-Ngày 13/12/2026, workspace **700 PASS / 0 fail** (wms-server 204, wms-core 189, wms-desktop 148,
-wms-sync 36, wms-manager 34, wms-contract 27, wms-api 24, wms-file 17, wms-storage 14, wms-smoke 4, wms-ui 3). Diễn tập đồng bộ hai hồ sơ chạy riêng trên fixture và đã đạt.
+Ngày 13/12/2026, workspace **710 PASS / 0 fail** (wms-server 206, wms-core 189, wms-desktop 154,
+wms-sync 36, wms-manager 34, wms-contract 27, wms-api 26, wms-file 17, wms-storage 14, wms-smoke 4, wms-ui 3). Lượt workspace dùng PostgreSQL thử biệt lập và một smoke đồng bộ được chạy riêng thành công.
+Bản đóng gói tiếp theo chỉ đổi phần hiển thị hàng đợi ngoại tuyến trên Desktop; đã chạy lại
+154 test Desktop và kiểm thử Release với hai hồ sơ WebView2 trên cùng máy, chưa chạy lại toàn workspace.
 
 Khi đổi schema hoặc số test, cập nhật mốc ở đây, [README.md](README.md) và [README.vi.md](README.vi.md) trong cùng commit.
 Khi đổi endpoint, cập nhật bảng API §6 từ OpenAPI của chính bản build và chạy `scripts/verify-api.py`.

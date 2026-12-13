@@ -102,10 +102,7 @@ impl WmsApi {
         path: &str,
         token: Option<String>,
     ) -> Result<(reqwest::Response, Option<String>), ApiFailure> {
-        let url = self
-            .base_url
-            .join(path.trim_start_matches('/'))
-            .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
+        let url = self.request_url(path)?;
         let mut request = self.client.get(url);
         if let Some(token) = token {
             request = request.bearer_auth(token);

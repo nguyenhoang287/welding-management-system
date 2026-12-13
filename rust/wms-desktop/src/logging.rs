@@ -34,12 +34,6 @@ pub fn log_file_path() -> PathBuf {
     log_directory().join("desktop.log")
 }
 
-/// Appends one line to the log. Used by the panic hook, which cannot rely on the
-/// tracing subscriber being installed yet (a panic during startup comes first).
-fn append_line(message: &str) {
-    append_to(&log_file_path(), message);
-}
-
 /// The actual write, with the path as a parameter so a test can point it at a
 /// temporary folder instead of the machine's real log.
 fn append_to(path: &std::path::Path, message: &str) {
@@ -64,9 +58,8 @@ fn append_to(path: &std::path::Path, message: &str) {
 /// could not open the file — the panic hook is still installed, because a
 /// read-only profile directory is a reason to keep logging elsewhere, not to
 /// stop reporting.</para>
-pub fn install() -> Option<PathBuf> {
-    install_panic_hook();
-    let path = log_file_path();
+pub fn install(path: PathBuf) -> Option<PathBuf> {
+    install_panic_hook(path.clone());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -110,7 +103,7 @@ fn panic_line(thread: &str, location: &str, message: &str) -> String {
 /// <para>The message is deliberately split from the location: a crash report
 /// pasted by a user usually loses one of them, and the pair is what makes it
 /// reproducible.</para>
-fn install_panic_hook() {
+fn install_panic_hook(path: PathBuf) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
@@ -120,11 +113,11 @@ fn install_panic_hook() {
         let message = payload_text(info.payload());
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        append_line(&panic_line(name, &location, &message));
+        append_to(&path, &panic_line(name, &location, &message));
         if std::env::var_os("RUST_BACKTRACE").is_some() {
             // Captured only when asked for: the release profile strips symbols,
             // and the default hook prints one anyway.
-            append_line(&format!("{}", std::backtrace::Backtrace::capture()));
+            append_to(&path, &format!("{}", std::backtrace::Backtrace::capture()));
         }
         // Keep the default behaviour (abort/unwind message) as well, so a dev
         // running from a terminal still sees it live.

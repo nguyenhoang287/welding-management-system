@@ -70,29 +70,31 @@ impl DataControlQuery {
             size.min(1000) as usize
         }
     }
+
+    fn window(&self) -> Option<std::ops::Range<usize>> {
+        let size = self.size();
+        (size > 0).then(|| {
+            let start = (self.page() - 1).saturating_mul(size);
+            start..start.saturating_add(size)
+        })
+    }
 }
 
-/// All matching rows, unpaginated; the report needs every joint.
+/// List matching joints and return the requested page.
 pub async fn list(
     pool: &PgPool,
     project: &ProjectRef,
     query: &DataControlQuery,
 ) -> ApiResult<crate::routes::PagedBody<DataControlRowDto>> {
-    let rows = collect(pool, project, query).await?;
-    let total = rows.len() as i64;
-    let page = query.page();
-    let size = query.size();
-    let items = if size == 0 {
-        rows
-    } else {
-        let start = (page - 1) * size;
-        rows.into_iter().skip(start).take(size).collect()
-    };
+    let facts = crate::qc_data::load(pool, project.id).await?;
+    let (items, total) = collect_rows(&facts, query, query.window(), |joint| {
+        row(joint, project.timezone)
+    });
     Ok(crate::routes::PagedBody::new(
         items,
-        total,
-        page as i32,
-        size as i32,
+        total as i64,
+        query.page() as i32,
+        query.size() as i32,
     ))
 }
 
@@ -102,15 +104,16 @@ pub async fn report_rows(
     project: &ProjectRef,
     query: &DataControlQuery,
 ) -> ApiResult<Vec<DataControlRowDto>> {
-    collect(pool, project, query).await
+    let facts = crate::qc_data::load(pool, project.id).await?;
+    Ok(collect_rows(&facts, query, None, |joint| row(joint, project.timezone)).0)
 }
 
-async fn collect(
-    pool: &PgPool,
-    project: &ProjectRef,
+fn collect_rows(
+    facts: &crate::qc_data::JointFactsMap,
     query: &DataControlQuery,
-) -> ApiResult<Vec<DataControlRowDto>> {
-    let facts = crate::qc_data::load(pool, project.id).await?;
+    window: Option<std::ops::Range<usize>>,
+    mut project_row: impl FnMut(&JointFacts) -> DataControlRowDto,
+) -> (Vec<DataControlRowDto>, usize) {
     let drawing = query
         .drawing_no
         .as_deref()
@@ -127,10 +130,10 @@ async fn collect(
         .status
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_ascii_lowercase());
+        .filter(|value| !value.is_empty());
 
-    let mut rows: Vec<DataControlRowDto> = Vec::new();
+    let mut rows = Vec::new();
+    let mut total = 0;
     for joint in facts.values() {
         if drawing
             .as_ref()
@@ -148,22 +151,225 @@ async fn collect(
         }) {
             continue;
         }
-        let row = row(joint, project.timezone);
-        if status_filter.as_ref().is_some_and(|value| {
-            row.values
+        // A status-filtered request still projects every candidate so the
+        // filter uses exactly the same derived status as the workbook.
+        let projected = if let Some(status) = status_filter {
+            let projected = project_row(joint);
+            if !projected
+                .values
                 .get("status")
-                .is_none_or(|status| status.to_ascii_lowercase() != *value)
-        }) {
-            continue;
+                .is_some_and(|label| label.eq_ignore_ascii_case(status))
+            {
+                continue;
+            }
+            Some(projected)
+        } else {
+            None
+        };
+
+        // Count all matches in the existing facts order, but only build the
+        // wide DTO on demand for regular pages.
+        if window.as_ref().is_none_or(|window| window.contains(&total)) {
+            rows.push(projected.unwrap_or_else(|| project_row(joint)));
         }
-        rows.push(row);
+        total += 1;
     }
-    Ok(rows)
+    (rows, total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn joint(id: i64, drawing: &str, wps: &str, complete: bool) -> JointFacts {
+        let created_at = DateTime::from_timestamp(0, 0).unwrap();
+        let inspections = if complete {
+            ["FitUp", "VT", "UT"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, method)| Inspection {
+                    id: i as i64 + 1,
+                    method: method.into(),
+                    request_no: None,
+                    request_date: None,
+                    request_notes: None,
+                    ndt_request_id: None,
+                    result: Some("Accept".into()),
+                    report_no: Some("ACC-001".into()),
+                    inspection_date: None,
+                    result_notes: None,
+                    inspector: None,
+                    acceptance_standard: None,
+                    acceptance_clause: None,
+                    coverage_percent: None,
+                    result_created_at: None,
+                    result_created_by_name: None,
+                    created_at,
+                    created_by_name: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        JointFacts {
+            weld_map_id: id,
+            version: 1,
+            drawing_no: drawing.into(),
+            joint_no: format!("J-{id:04}"),
+            facility_code: None,
+            weld_type: None,
+            structural_category: None,
+            cat: None,
+            wm_rev: None,
+            rev: None,
+            afc_rev: None,
+            wm_sheet: None,
+            afc_sheet: None,
+            weld_location: Some("SHOP".into()),
+            drawing_location: None,
+            weld_position: Some("PA".into()),
+            wps_no: Some(wps.into()),
+            inspection_level: None,
+            utlam_percent: None,
+            ut_percent: None,
+            paut_percent: None,
+            rt_percent: None,
+            mt_percent: None,
+            pt_percent: None,
+            pwht_percent: None,
+            length_weld: None,
+            thickness_weld: None,
+            size: None,
+            length_ndt: None,
+            lam_thickness_mm: None,
+            consumable_lot_no: None,
+            is_subcontractor: None,
+            deck: None,
+            sub_deck: None,
+            piece_mark_no: None,
+            piece_description: None,
+            piece_mark_no02: None,
+            piece_description_no02: None,
+            updated_at: created_at,
+            updated_by_name: None,
+            events: Vec::new(),
+            inspections,
+            defects: Vec::new(),
+            ndt_requests: BTreeMap::new(),
+            reports: complete
+                .then(|| ReportDoc {
+                    id: 10,
+                    version: 7,
+                    kind: "Summary".into(),
+                    report_no: "S-2026".into(),
+                    report_date: None,
+                    notes: None,
+                    updated_at: created_at,
+                    updated_by_name: None,
+                })
+                .into_iter()
+                .collect(),
+            requirements: vec![wms_core::quality::NdtRequirement {
+                method: "UT".into(),
+                percent: Some(Decimal::new(100, 0)),
+                needs_review: false,
+            }],
+            wps_revision_id: Some(1),
+            wps_needs_review: false,
+            spool_code: None,
+            open_repair: false,
+            open_holds: 0,
+        }
+    }
+
+    #[test]
+    fn projects_only_the_requested_window_in_deterministic_order() {
+        let facts = (1..=5000)
+            .rev()
+            .map(|id| {
+                let joint = joint(id, "DrAw-01", "WPS-01", false);
+                ((joint.drawing_no.clone(), joint.joint_no.clone()), joint)
+            })
+            .collect();
+        for (page, size, ids, page_count, has_more) in [
+            (1, 2, vec![1, 2], 2500, true),
+            (501, 2, vec![1001, 1002], 2500, true),
+            (1667, 3, vec![4999, 5000], 1667, false),
+            (i32::MAX, 1000, vec![], 5, false),
+        ] {
+            let query: DataControlQuery = serde_json::from_value(serde_json::json!({
+                "page": page, "pageSize": size, "status": "  "
+            }))
+            .unwrap();
+            let mut projections = 0;
+            let (rows, total) = collect_rows(&facts, &query, query.window(), |joint| {
+                projections += 1;
+                row(joint, chrono_tz::UTC)
+            });
+            assert_eq!(projections, ids.len(), "page {page}");
+            assert_eq!(total, 5000);
+            assert_eq!(
+                rows.iter().map(|row| row.weld_map_id).collect::<Vec<_>>(),
+                ids
+            );
+            assert!(rows.iter().all(|row| row.values.len() == 104));
+            let body = serde_json::to_value(crate::routes::PagedBody::new(
+                rows,
+                total as i64,
+                page,
+                size,
+            ))
+            .unwrap();
+            assert_eq!(body["pageCount"], page_count);
+            assert_eq!(body["hasMore"], has_more);
+            assert_eq!(body["isEmpty"], ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn filters_before_paging_and_exports_all_matching_rows() {
+        let facts = [
+            joint(1, "Draw-A", "Scope-WPS", false),
+            joint(2, "Draw-A", "Scope-WPS", true),
+            joint(3, "Draw-A", "Other-WPS", true),
+            joint(4, "Draw-A", "Scope-WPS", true),
+            joint(5, "Draw-B", "Scope-WPS", true),
+        ]
+        .into_iter()
+        .map(|joint| ((joint.drawing_no.clone(), joint.joint_no.clone()), joint))
+        .collect();
+        let query = |status, page_size| {
+            serde_json::from_value::<DataControlQuery>(serde_json::json!({
+                "drawingNo": " w-a ", "q": " scope ", "status": status,
+                "page": 2, "pageSize": page_size
+            }))
+            .unwrap()
+        };
+        let render = |joint: &JointFacts| row(joint, chrono_tz::Asia::Ho_Chi_Minh);
+        let no_filter = query("", 1);
+        let (rows, total) = collect_rows(&facts, &no_filter, no_filter.window(), render);
+        assert_eq!(total, 3);
+        assert_eq!(rows[0].joint_no, "J-0002");
+
+        let completed = query(" cOmPlEtEd ", 1);
+        let (rows, total) = collect_rows(&facts, &completed, completed.window(), render);
+        assert_eq!(total, 2);
+        assert_eq!(rows[0].joint_no, "J-0004");
+        assert_eq!(rows[0].report_versions["Summary"].version, 7);
+
+        let unbounded = query("Completed", 0);
+        let (exported, export_count) = collect_rows(&facts, &completed, None, render);
+        let (all, all_count) = collect_rows(&facts, &unbounded, unbounded.window(), render);
+        assert_eq!((export_count, all_count), (2, 2));
+        assert_eq!(all, exported);
+        assert_eq!(all[0].joint_no, "J-0002");
+        assert_eq!(rows, all[1..]);
+
+        let (rejected, rejected_count) =
+            collect_rows(&facts, &query("nonexistent", 1), None, render);
+        assert_eq!(rejected_count, 0);
+        assert!(rejected.is_empty());
+    }
 
     #[test]
     fn a_zero_page_size_asks_for_every_row() {
