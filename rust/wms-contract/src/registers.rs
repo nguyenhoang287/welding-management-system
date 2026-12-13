@@ -5,6 +5,16 @@ use std::collections::BTreeMap;
 
 use crate::JointStage;
 
+/// With serde default on the field, None means absent, Some(None) means null,
+/// and Some(Some(value)) means replace. Never use Option::or to merge these.
+pub fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DashboardStageDto {
     pub stage: JointStage,
@@ -263,12 +273,21 @@ pub struct UpdateMaterialRequest {
     pub spec: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qty: Option<rust_decimal::Decimal>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub qty: Option<Option<rust_decimal::Decimal>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    #[serde(rename = "receivedDate", skip_serializing_if = "Option::is_none")]
-    pub received_date: Option<NaiveDate>,
+    #[serde(
+        rename = "receivedDate",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub received_date: Option<Option<NaiveDate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
 }
@@ -307,12 +326,27 @@ pub struct UpdateDrawingRequest {
     pub discipline: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(rename = "issueDate", skip_serializing_if = "Option::is_none")]
-    pub issue_date: Option<NaiveDate>,
-    #[serde(rename = "receivedDate", skip_serializing_if = "Option::is_none")]
-    pub received_date: Option<NaiveDate>,
-    #[serde(rename = "supersedesId", skip_serializing_if = "Option::is_none")]
-    pub supersedes_id: Option<i64>,
+    #[serde(
+        rename = "issueDate",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub issue_date: Option<Option<NaiveDate>>,
+    #[serde(
+        rename = "receivedDate",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub received_date: Option<Option<NaiveDate>>,
+    #[serde(
+        rename = "supersedesId",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supersedes_id: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
@@ -598,5 +632,45 @@ mod tests {
         assert_eq!(report.row_count, 6);
         assert_eq!(report.header_row, 4);
         assert_eq!(report.warnings, ["missing optional column"]);
+    }
+}
+
+#[cfg(test)]
+mod nullable_patch_tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn absent_clear_and_set_are_distinct_on_the_wire() {
+        let absent: UpdateMaterialRequest = from_value(json!({"version":1})).unwrap();
+        let cleared: UpdateMaterialRequest =
+            from_value(json!({"version":1,"qty":null,"receivedDate":null})).unwrap();
+        let set: UpdateMaterialRequest =
+            from_value(json!({"version":1,"qty":12.5,"receivedDate":"2026-12-13"})).unwrap();
+        assert_eq!((absent.qty, absent.received_date), (None, None));
+        assert_eq!(
+            (cleared.qty, cleared.received_date),
+            (Some(None), Some(None))
+        );
+        assert_eq!(set.qty.unwrap().unwrap().to_string(), "12.5");
+        assert_eq!(
+            set.received_date.unwrap().unwrap().to_string(),
+            "2026-12-13"
+        );
+        assert!(to_value(absent).unwrap().get("qty").is_none());
+        assert!(to_value(cleared).unwrap().get("qty").unwrap().is_null());
+
+        let drawing: UpdateDrawingRequest =
+            from_value(json!({"version":1,"issueDate":null,"supersedesId":null})).unwrap();
+        assert_eq!(drawing.issue_date, Some(None));
+        assert_eq!(drawing.received_date, None);
+        assert_eq!(drawing.supersedes_id, Some(None));
+        assert!(
+            to_value(drawing)
+                .unwrap()
+                .get("supersedesId")
+                .unwrap()
+                .is_null()
+        );
     }
 }

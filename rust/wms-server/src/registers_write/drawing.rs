@@ -300,7 +300,7 @@ pub async fn update_drawing(
             .or(current.discipline.as_deref()),
         status: Some(&status),
         notes: request.notes.as_deref().or(current.notes.as_deref()),
-        supersedes_id: request.supersedes_id.or(current.supersedes_id),
+        supersedes_id: request.supersedes_id.unwrap_or(current.supersedes_id),
         self_id: id,
     });
     if request.extra.is_some() {
@@ -316,8 +316,8 @@ pub async fn update_drawing(
         return Err(ApiError::validation(errors));
     }
 
-    let supersedes_id = request.supersedes_id.or(current.supersedes_id);
-    if let Some(changed) = request.supersedes_id
+    let supersedes_id = request.supersedes_id.unwrap_or(current.supersedes_id);
+    if let Some(Some(changed)) = request.supersedes_id
         && Some(changed) != current.supersedes_id
     {
         let supersedes = supersedes_errors(pool, current.project_id, changed, id).await?;
@@ -335,8 +335,8 @@ pub async fn update_drawing(
         current.file_blob_sha256.as_deref(),
     );
     let file_bytes = request.file_bytes.or(current.file_bytes);
-    let issue_date = request.issue_date.or(current.issue_date);
-    let received_date = request.received_date.or(current.received_date);
+    let issue_date = request.issue_date.unwrap_or(current.issue_date);
+    let received_date = request.received_date.unwrap_or(current.received_date);
     let extra_json = match request.extra.as_ref() {
         None => current.extra_json.clone(),
         Some(extra) => extra_value(Some(extra)),

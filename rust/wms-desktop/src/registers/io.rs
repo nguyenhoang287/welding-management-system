@@ -10,7 +10,9 @@ use wms_storage::SqliteStore;
 use wms_sync::SyncStore;
 use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 
-use super::model::{Editing, PAGE_SIZE, RegisterKind, RegisterPage, nonempty, page_count};
+use super::model::{
+    Editing, OptionalEdits, PAGE_SIZE, RegisterKind, RegisterPage, nonempty, page_count,
+};
 
 /// Import path of a register, or `None` when the register has no workbook import.
 pub(super) fn import_path(kind: RegisterKind, project_code: &str) -> Option<String> {
@@ -56,19 +58,44 @@ pub(super) fn list_request(kind: RegisterKind, project_code: &str, page: i32) ->
     (path, format!("page={page}&pageSize={PAGE_SIZE}"))
 }
 
+fn edited_wire_value(new: &str, original: &str) -> Option<serde_json::Value> {
+    let new = new.trim();
+    if new == original.trim() {
+        None
+    } else if new.is_empty() {
+        Some(serde_json::Value::Null)
+    } else {
+        Some(serde_json::Value::String(new.into()))
+    }
+}
+
+fn date_patch(
+    new: &str,
+    original: &str,
+    label: &str,
+) -> Result<Option<Option<chrono::NaiveDate>>, String> {
+    match edited_wire_value(new, original) {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(value) => serde_json::from_value::<chrono::NaiveDate>(value)
+            .map(|date| Some(Some(date)))
+            .map_err(|_| {
+                format!("{label}: enter a valid date (YYYY-MM-DD) or leave it blank to clear.")
+            }),
+    }
+}
+
 /// Build a PATCH outbox entry containing only the fields shown in the edit form.
 pub(super) fn build_update(
     edit: &Editing,
     primary: &str,
     secondary: Option<String>,
+    optional: &OptionalEdits,
     project_code: Option<&str>,
-) -> Option<PendingRegisterWrite> {
+) -> Result<PendingRegisterWrite, String> {
     let result = match edit.kind {
-        RegisterKind::Materials => PendingRegisterWrite::update(
-            RegisterTarget::Material,
-            project_code,
-            edit.id,
-            &wms_contract::registers::UpdateMaterialRequest {
+        RegisterKind::Materials => {
+            let mut request = wms_contract::registers::UpdateMaterialRequest {
                 version: edit.version,
                 heat_no: nonempty(primary),
                 mtc_no: secondary,
@@ -78,10 +105,33 @@ pub(super) fn build_update(
                 size: None,
                 qty: None,
                 unit: None,
-                received_date: None,
+                received_date: date_patch(
+                    &optional.received_date,
+                    &edit.optional.received_date,
+                    "Received date",
+                )?,
                 location: None,
-            },
-        ),
+            };
+            if let Some(qty) = edited_wire_value(&optional.quantity, &edit.optional.quantity) {
+                // Reuse the wire Decimal parser, never an intermediate f64.
+                let parsed: wms_contract::registers::UpdateMaterialRequest =
+                    serde_json::from_value(
+                        serde_json::json!({"version": edit.version, "qty": qty}),
+                    )
+                    .map_err(|_| {
+                        "Quantity: enter a decimal number or leave it blank to clear.".to_string()
+                    })?;
+                request.qty = parsed.qty;
+                if request
+                    .qty
+                    .flatten()
+                    .is_some_and(|number| number.is_sign_negative())
+                {
+                    return Err("Quantity cannot be negative.".into());
+                }
+            }
+            PendingRegisterWrite::update(RegisterTarget::Material, project_code, edit.id, &request)
+        }
         RegisterKind::Drawings => PendingRegisterWrite::update(
             RegisterTarget::Drawing,
             project_code,
@@ -93,8 +143,16 @@ pub(super) fn build_update(
                 title: nonempty(primary),
                 discipline: None,
                 status: None,
-                issue_date: None,
-                received_date: None,
+                issue_date: date_patch(
+                    &optional.issue_date,
+                    &edit.optional.issue_date,
+                    "Issue date",
+                )?,
+                received_date: date_patch(
+                    &optional.received_date,
+                    &edit.optional.received_date,
+                    "Received date",
+                )?,
                 supersedes_id: None,
                 notes: None,
             },
@@ -140,7 +198,7 @@ pub(super) fn build_update(
             },
         ),
     };
-    result.ok()
+    result.map_err(|error| format!("Could not queue this update: {error}"))
 }
 
 /// Enqueue one register write, drain the outbox immediately, then bump reload.
@@ -270,4 +328,65 @@ pub(super) fn load_register(
         }
         loaded.set(true);
     });
+}
+
+#[cfg(test)]
+mod nullable_form_tests {
+    use super::*;
+
+    #[test]
+    fn the_material_form_omits_untouched_fields_and_enqueues_an_explicit_clear() {
+        let editing = Editing {
+            id: 42,
+            version: 7,
+            kind: RegisterKind::Materials,
+            optional: OptionalEdits {
+                quantity: "12.50".into(),
+                received_date: "2026-12-01".into(),
+                ..Default::default()
+            },
+        };
+        let outgoing = build_update(
+            &editing,
+            "H1",
+            None,
+            &OptionalEdits {
+                quantity: "12.50".into(),
+                ..Default::default()
+            },
+            Some("FIXTURE"),
+        )
+        .unwrap()
+        .to_entry();
+        let body: serde_json::Value = serde_json::from_slice(&outgoing.body).unwrap();
+        assert!(body.get("qty").is_none());
+        assert!(body.get("receivedDate").unwrap().is_null());
+        assert_eq!(body["version"], 7);
+        assert!(
+            build_update(
+                &editing,
+                "H1",
+                None,
+                &OptionalEdits {
+                    quantity: "not a number".into(),
+                    ..Default::default()
+                },
+                Some("FIXTURE"),
+            )
+            .is_err()
+        );
+        assert!(
+            build_update(
+                &editing,
+                "H1",
+                None,
+                &OptionalEdits {
+                    received_date: "2026-02-31".into(),
+                    ..Default::default()
+                },
+                Some("FIXTURE"),
+            )
+            .is_err()
+        );
+    }
 }

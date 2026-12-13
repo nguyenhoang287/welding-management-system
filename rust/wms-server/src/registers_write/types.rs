@@ -373,12 +373,24 @@ pub struct UpdateDrawingRequest {
     pub discipline: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
-    #[serde(rename = "issueDate", default)]
-    pub issue_date: Option<chrono::NaiveDate>,
-    #[serde(rename = "receivedDate", default)]
-    pub received_date: Option<chrono::NaiveDate>,
-    #[serde(rename = "supersedesId", default)]
-    pub supersedes_id: Option<i64>,
+    #[serde(
+        rename = "issueDate",
+        default,
+        deserialize_with = "wms_contract::registers::deserialize_present"
+    )]
+    pub issue_date: Option<Option<chrono::NaiveDate>>,
+    #[serde(
+        rename = "receivedDate",
+        default,
+        deserialize_with = "wms_contract::registers::deserialize_present"
+    )]
+    pub received_date: Option<Option<chrono::NaiveDate>>,
+    #[serde(
+        rename = "supersedesId",
+        default,
+        deserialize_with = "wms_contract::registers::deserialize_present"
+    )]
+    pub supersedes_id: Option<Option<i64>>,
     #[serde(rename = "fileRel", default)]
     pub file_rel: Option<String>,
     #[serde(rename = "fileBlobSha256", default)]

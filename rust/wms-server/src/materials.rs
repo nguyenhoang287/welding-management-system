@@ -201,16 +201,27 @@ pub struct UpdateMaterialRequest {
     pub spec: Option<String>,
     #[serde(default)]
     pub size: Option<String>,
-    #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
-    pub qty: Option<Decimal>,
+    #[serde(default, deserialize_with = "decimal_patch")]
+    pub qty: Option<Option<Decimal>>,
     #[serde(default)]
     pub unit: Option<String>,
-    #[serde(rename = "receivedDate", default)]
-    pub received_date: Option<chrono::NaiveDate>,
+    #[serde(
+        rename = "receivedDate",
+        default,
+        deserialize_with = "wms_contract::registers::deserialize_present"
+    )]
+    pub received_date: Option<Option<chrono::NaiveDate>>,
     #[serde(default)]
     pub location: Option<String>,
     #[serde(default)]
     pub extra: Option<serde_json::Map<String, Value>>,
+}
+
+fn decimal_patch<'de, D>(deserializer: D) -> Result<Option<Option<Decimal>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    rust_decimal::serde::arbitrary_precision_option::deserialize(deserializer).map(Some)
 }
 
 /// The body of "remove a heat": the version the caller was looking at, and

@@ -117,9 +117,9 @@ pub async fn update(
     let grade = merged(request.grade.as_deref(), current.grade.as_deref());
     let spec = merged(request.spec.as_deref(), current.spec.as_deref());
     let size = merged(request.size.as_deref(), current.size.as_deref());
-    let qty = request.qty.or(current.qty);
+    let qty = request.qty.unwrap_or(current.qty);
     let unit = merged(request.unit.as_deref(), current.unit.as_deref());
-    let received_date = request.received_date.or(current.received_date);
+    let received_date = request.received_date.unwrap_or(current.received_date);
     let location = merged(request.location.as_deref(), current.location.as_deref());
     let extra_json = match request.extra.as_ref() {
         None => current.extra_json.clone(),

@@ -705,6 +705,8 @@ Bảng: `drawing` `item_drawing` `weld_map_row` `qac_import_batch` `qac_source_r
 - `qac_import_batch` là **snapshot append-only** của file BOM/WeldMap khách gửi; dedupe theo
   `(sha256, mappingRevision)`. Cột lạ được giữ nguyên trong `fieldsJson` — không bỏ.
 
+Đối với PATCH bản vẽ, bỏ qua issueDate, receivedDate hoặc supersedesId sẽ giữ giá trị cũ; gửi null sẽ xóa giá trị tương ứng.
+
 ### 3.4b WPS register (mới, 06/12/2026)
 
 Bảng: `wps_document` `wps_revision` `wps_file` (+ liên kết `joint.wps_revision_id`, `wps_no_raw`, `wps_needs_review` từ `0036`)
@@ -766,6 +768,8 @@ trong DB nhưng CHƯA có API ghi — đính kèm file MTC là việc của tư�
 Các route tạo, sửa, xóa và nhập vật tư chỉ có khi bật ghi. Đọc chi tiết, danh sách và xuất có trong cả hai chế độ.
 Xem [ghi vật tư](../rust/wms-server/src/materials/write.rs), [handler import](../rust/wms-server/src/routes/imports.rs) và [test](../rust/wms-server/tests/materials_write.rs).
 Giữ audit trong transaction, version theo §1.3 và idempotency theo §1.7.
+
+Đối với PATCH vật tư, bỏ qua qty hoặc receivedDate sẽ giữ giá trị cũ; gửi null sẽ xóa giá trị tương ứng. Số hoặc ngày hợp lệ được lưu như giá trị mới.
 
 ### 3.6 (đề xuất) Nhóm 6 — ITP & nghiệm thu
 

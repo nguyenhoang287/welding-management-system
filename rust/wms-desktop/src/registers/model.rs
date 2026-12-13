@@ -131,12 +131,20 @@ enum RegisterPageItems<'a> {
     Certificates(&'a [CertificateDto]),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct OptionalEdits {
+    pub(super) quantity: String,
+    pub(super) issue_date: String,
+    pub(super) received_date: String,
+}
+
 /// The row currently open in the edit card.
 #[derive(Clone, PartialEq)]
 pub(super) struct Editing {
     pub(super) kind: RegisterKind,
     pub(super) id: i64,
     pub(super) version: i32,
+    pub(super) optional: OptionalEdits,
 }
 
 /// One projected line of a register sheet.
@@ -355,6 +363,14 @@ fn material_row(row: &MaterialDto) -> RegisterRow {
             kind: RegisterKind::Materials,
             id: row.id,
             version: row.version,
+            optional: OptionalEdits {
+                quantity: row.qty.map(|qty| qty.to_string()).unwrap_or_default(),
+                received_date: row
+                    .received_date
+                    .map(|date| date.to_string())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         },
         edit_values: (row.heat_no.clone(), row.mtc_no.clone().unwrap_or_default()),
     }
@@ -375,6 +391,17 @@ fn drawing_row(row: &DrawingDto) -> RegisterRow {
             kind: RegisterKind::Drawings,
             id: row.id,
             version: row.version,
+            optional: OptionalEdits {
+                issue_date: row
+                    .issue_date
+                    .map(|date| date.to_string())
+                    .unwrap_or_default(),
+                received_date: row
+                    .received_date
+                    .map(|date| date.to_string())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
         },
         edit_values: (row.title.clone().unwrap_or_default(), row.revision.clone()),
     }
@@ -393,6 +420,7 @@ fn welder_row(row: &WelderDto) -> RegisterRow {
             kind: RegisterKind::Welders,
             id: row.id,
             version: row.version,
+            optional: OptionalEdits::default(),
         },
         edit_values: (row.name.clone(), row.phone.clone().unwrap_or_default()),
     }
@@ -420,6 +448,7 @@ fn certificate_row(row: &CertificateDto) -> RegisterRow {
             kind: RegisterKind::Certificates,
             id: row.id,
             version: row.version,
+            optional: OptionalEdits::default(),
         },
         edit_values: (
             row.code.clone(),

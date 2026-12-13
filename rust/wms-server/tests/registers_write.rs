@@ -1093,6 +1093,7 @@ async fn verify_drawings(pool: &PgPool, f: &Fixture) -> Result<(), String> {
         "title": " First sheet ",
         "discipline": " Struct ",
         "issueDate": "2026-01-31",
+        "receivedDate": "2026-02-01",
         "extra": { "area": "A1" }
     });
     let created = send_json_with_key(
@@ -1217,6 +1218,8 @@ async fn verify_drawings(pool: &PgPool, f: &Fixture) -> Result<(), String> {
     .await;
     assert_eq!(updated.0, StatusCode::OK, "{updated:?}");
     assert_eq!(updated.1["data"]["title"], "Renamed sheet");
+    assert_eq!(updated.1["data"]["issueDate"], "2026-01-31");
+    assert_eq!(updated.1["data"]["receivedDate"], "2026-02-01");
     // A present-empty extra object clears the custom values.
     assert_eq!(updated.1["data"]["extra"], Value::Null);
     assert_eq!(updated.1["data"]["number"], "D-1");
@@ -1269,12 +1272,25 @@ async fn verify_drawings(pool: &PgPool, f: &Fixture) -> Result<(), String> {
             .contains("drawing.edit")
     );
 
+    let cleared = send_json(
+        &f.app,
+        &f.editor_token,
+        "PATCH",
+        &format!("/api/v1/drawings/{drawing_id}"),
+        json!({"version": 2, "issueDate": null, "receivedDate": null}),
+    )
+    .await;
+    assert_eq!(cleared.0, StatusCode::OK, "{cleared:?}");
+    assert_eq!(cleared.1["data"]["issueDate"], Value::Null);
+    assert_eq!(cleared.1["data"]["receivedDate"], Value::Null);
+    assert_eq!(cleared.1["data"]["version"], json!(3));
+
     let deleted = send_json(
         &f.app,
         &f.editor_token,
         "DELETE",
         &format!("/api/v1/drawings/{drawing_id}"),
-        json!({ "version": 2 }),
+        json!({ "version": 3 }),
     )
     .await;
     assert_eq!(deleted.0, StatusCode::NO_CONTENT, "{deleted:?}");
@@ -1282,17 +1298,28 @@ async fn verify_drawings(pool: &PgPool, f: &Fixture) -> Result<(), String> {
 
     // The drawing audit rows are project-scoped: the org comes from the
     // project in the SAME statement that wrote the row. The flow above wrote
-    // two creates (D-1 A, D-1 B), one update and one soft delete.
+    // two creates (D-1 A, D-1 B), two updates and one soft delete.
     let rows = audit_rows(pool, "drawing").await;
     let reg = project_id_of(pool, f.project_code).await;
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows.len(), 5, "{rows:?}");
     assert_eq!(rows[0].0, "create");
     assert_eq!(rows[1].0, "create");
     assert_eq!(rows[2].0, "update");
-    assert_eq!(rows[3].0, "delete");
+    assert_eq!(rows[3].0, "update");
+    assert_eq!(rows[4].0, "delete");
     for (_action, project_id, _actor) in &rows {
         assert_eq!(project_id, &Some(reg));
     }
+    let detached = send_json(
+        &f.app,
+        &f.editor_token,
+        "PATCH",
+        &format!("/api/v1/drawings/{superseded_id}"),
+        json!({"version": 1, "supersedesId": null}),
+    )
+    .await;
+    assert_eq!(detached.0, StatusCode::OK, "{detached:?}");
+    assert_eq!(detached.1["data"]["supersedesId"], Value::Null);
     Ok(())
 }
 

@@ -6,10 +6,11 @@ use dioxus::prelude::*;
 use wms_api::WmsApi;
 use wms_contract::registers::CreateWelderRequest;
 use wms_storage::SqliteStore;
+use wms_sync::SyncStore;
 use wms_sync::register_write::{PendingRegisterWrite, RegisterTarget};
 
 use super::io::{build_update, enqueue};
-use super::model::{Editing, RegisterKind, RegisterRow, nonempty};
+use super::model::{Editing, OptionalEdits, RegisterKind, RegisterRow, nonempty};
 
 #[derive(Clone, Copy)]
 pub(super) struct AddDrafts {
@@ -39,6 +40,10 @@ pub(super) struct EditDrafts {
     pub(super) editing: Signal<Option<Editing>>,
     pub(super) primary: Signal<String>,
     pub(super) secondary: Signal<String>,
+    pub(super) quantity: Signal<String>,
+    pub(super) issue_date: Signal<String>,
+    pub(super) received_date: Signal<String>,
+    pub(super) saving: Signal<bool>,
 }
 
 impl EditDrafts {
@@ -47,12 +52,23 @@ impl EditDrafts {
             editing: use_signal(|| None::<Editing>),
             primary: use_signal(String::new),
             secondary: use_signal(String::new),
+            quantity: use_signal(String::new),
+            issue_date: use_signal(String::new),
+            received_date: use_signal(String::new),
+            saving: use_signal(|| false),
         }
     }
 
     pub(super) fn start_row(&mut self, row: &RegisterRow) {
+        if (self.saving)() {
+            return;
+        }
         self.primary.set(row.edit_values.0.clone());
         self.secondary.set(row.edit_values.1.clone());
+        self.quantity.set(row.edit.optional.quantity.clone());
+        self.issue_date.set(row.edit.optional.issue_date.clone());
+        self.received_date
+            .set(row.edit.optional.received_date.clone());
         self.editing.set(Some(row.edit.clone()));
     }
 }
@@ -232,7 +248,7 @@ pub(super) fn render_edit_card(
     store: ReadSignal<Arc<SqliteStore>>,
     mut drafts: EditDrafts,
     on_error: EventHandler<String>,
-    reload: Signal<u32>,
+    mut reload: Signal<u32>,
 ) -> Element {
     let code_update = project_code.to_string();
     let code_delete = project_code.to_string();
@@ -248,39 +264,84 @@ pub(super) fn render_edit_card(
                 }
                 input {
                     class: "inp",
-                    value: "{drafts.primary}",
+                    value: "{drafts.primary}", disabled: (drafts.saving)(),
                     oninput: move |e| drafts.primary.set(e.value()),
                 }
                 input {
                     class: "inp",
-                    value: "{drafts.secondary}",
+                    value: "{drafts.secondary}", disabled: (drafts.saving)(),
                     oninput: move |e| drafts.secondary.set(e.value()),
+                }
+                if edit.kind == RegisterKind::Materials {
+                    label {
+                        "Quantity"
+                        input { class: "inp", inputmode: "decimal", value: "{drafts.quantity}", disabled: (drafts.saving)(),
+                            placeholder: "Blank clears the quantity",
+                            oninput: move |e| drafts.quantity.set(e.value()),
+                        }
+                    }
+                }
+                if edit.kind == RegisterKind::Drawings {
+                    label {
+                        "Issue date (YYYY-MM-DD)"
+                        input { class: "inp", value: "{drafts.issue_date}", disabled: (drafts.saving)(),
+                            placeholder: "Blank clears the date",
+                            oninput: move |e| drafts.issue_date.set(e.value()),
+                        }
+                    }
+                }
+                if matches!(edit.kind, RegisterKind::Materials | RegisterKind::Drawings) {
+                    label {
+                        "Received date (YYYY-MM-DD)"
+                        input { class: "inp", value: "{drafts.received_date}", disabled: (drafts.saving)(),
+                            placeholder: "Blank clears the date",
+                            oninput: move |e| drafts.received_date.set(e.value()),
+                        }
+                    }
                 }
                 div { class: "filters",
                     button {
                         class: "btn primary",
+                        disabled: (drafts.saving)(),
                         onclick: move |_| {
+                            if (drafts.saving)() { return; }
                             let Some(edit) = (drafts.editing)() else {
                                 return;
                             };
                             let primary = (drafts.primary)().trim().to_string();
                             let secondary = nonempty(&(drafts.secondary)());
-                            match build_update(&edit, &primary, secondary, Some(&code_update)) {
-                                Some(write) => enqueue(
-                                    api.read().clone(),
-                                    store.read().clone(),
-                                    Ok(write),
-                                    on_error,
-                                    reload,
-                                ),
-                                None => on_error.call("This change has no field to send.".into()),
+                            let optional = OptionalEdits {
+                                quantity: (drafts.quantity)(),
+                                issue_date: (drafts.issue_date)(),
+                                received_date: (drafts.received_date)(),
+                            };
+                            match build_update(&edit, &primary, secondary, &optional, Some(&code_update)) {
+                                Ok(write) => {
+                                    let client = api.read().clone();
+                                    let local = store.read().clone();
+                                    drafts.saving.set(true);
+                                    spawn(async move {
+                                        let queued = local.enqueue(client.stamp_entry(write.to_entry())).await;
+                                        drafts.saving.set(false);
+                                        if let Err(error) = queued {
+                                            on_error.call(format!("Could not save the draft locally: {error}"));
+                                            return;
+                                        }
+                                        drafts.editing.set(None);
+                                        if let Err(error) = client.drain_outbox(local.as_ref()).await {
+                                            on_error.call(error.to_string());
+                                        }
+                                        reload += 1;
+                                    });
+                                }
+                                Err(error) => on_error.call(error),
                             }
-                            drafts.editing.set(None);
                         },
-                        "Queue change"
+                        if (drafts.saving)() { "Saving locally..." } else { "Queue change" }
                     }
                     button {
                         class: "btn danger",
+                        disabled: (drafts.saving)(),
                         onclick: move |_| {
                             let Some(edit) = (drafts.editing)() else {
                                 return;
@@ -306,6 +367,7 @@ pub(super) fn render_edit_card(
                     }
                     button {
                         class: "btn ghost",
+                        disabled: (drafts.saving)(),
                         onclick: move |_| drafts.editing.set(None),
                         "Cancel"
                     }

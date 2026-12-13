@@ -395,6 +395,7 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
     assert_eq!(updated.0, StatusCode::OK);
     assert_eq!(updated.1["data"]["description"], "Changed");
     assert_eq!(updated.1["data"]["qty"], json!(20));
+    assert_eq!(updated.1["data"]["receivedDate"], "2026-11-28");
     assert_eq!(updated.1["data"]["extra"], Value::Null);
     assert_eq!(updated.1["data"]["version"], json!(2));
     assert_eq!(count_audit(pool, "update").await, 1);
@@ -439,12 +440,26 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
     assert_eq!(reused.1["error"]["code"], "idempotency_key_reuse");
     assert_eq!(count_audit(pool, "update").await, 1);
 
+    let cleared = send_json(
+        &app,
+        &access_token,
+        "PATCH",
+        &format!("/api/v1/materials/{material_id}"),
+        json!({"version": 2, "qty": null, "receivedDate": null}),
+    )
+    .await;
+    assert_eq!(cleared.0, StatusCode::OK, "{cleared:?}");
+    assert_eq!(cleared.1["data"]["qty"], Value::Null);
+    assert_eq!(cleared.1["data"]["receivedDate"], Value::Null);
+    assert_eq!(cleared.1["data"]["version"], json!(3));
+    assert_eq!(count_audit(pool, "update").await, 2);
+
     let deleted = send_json(
         &app,
         &access_token,
         "DELETE",
         &format!("/api/v1/materials/{material_id}"),
-        json!({ "version": 2 }),
+        json!({ "version": 3 }),
     )
     .await;
     assert_eq!(deleted.0, StatusCode::NO_CONTENT);
@@ -471,7 +486,7 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
         .fetch_all(pool)
         .await
         .expect("read audit");
-    assert_eq!(audit.len(), 3);
+    assert_eq!(audit.len(), 4);
     for row in &audit {
         assert_eq!(row.get::<i64, _>("actor_id"), editor_id);
         assert_eq!(row.get::<Option<i64>, _>("project_id"), Some(project_id));
@@ -484,6 +499,10 @@ async fn verify_materials_contract(pool: &PgPool, database_url: &str) -> Result<
         serde_json::from_str(&audit[1].get::<String, _>("diff_json")).expect("audit diff is JSON");
     assert_eq!(update_diff["fields"]["description"]["after"], "Changed");
     assert_eq!(update_diff["fields"]["extra"]["after"], Value::Null);
+    let clear_diff: Value = serde_json::from_str(&audit[2].get::<String, _>("diff_json")).unwrap();
+    assert_eq!(clear_diff["fields"]["qty"]["after"], Value::Null);
+    assert_eq!(clear_diff["fields"]["received_date"]["after"], Value::Null);
+    assert_eq!(audit[3].get::<String, _>("action"), "delete");
 
     // Weld Map settings are project configuration: the PUT writes project.weld_map,
     // carries the project version (409 when stale), and needs project.edit - the
