@@ -82,6 +82,8 @@ def schema_baseline() -> tuple[str, int]:
 
 
 def test_counts(crates: list[str]) -> dict[str, int]:
+    # The harness lists registered tests, including #[ignore] tests. This
+    # measures inventory, not executed or passing tests.
     counts: dict[str, int] = {}
     for crate in crates:
         result = subprocess.run(
@@ -174,7 +176,7 @@ def check_tests(crates: list[str], counts: dict[str, int] | None = None) -> list
     errors: list[str] = []
     agents = AGENTS.read_text(encoding="utf-8")
     breakdown = require(
-        r"workspace\s+\*\*(\d+) PASS / 0 fail\*\*\s*\(([^)]*)\)",
+        r"workspace\s+\*\*(\d+) registered tests\*\*\s*\(([^)]*)\)",
         agents,
         "AGENTS.md test total and crate counts",
     )
@@ -199,7 +201,7 @@ def check_tests(crates: list[str], counts: dict[str, int] | None = None) -> list
 
     for doc in READMES:
         match = require(
-            r"\*\*(\d+) PASS / 0 fail\*\*",
+            r"\*\*(\d+) (?:registered tests|test đã đăng ký)\*\*",
             doc.read_text(encoding="utf-8"),
             f"{doc.name} test total",
         )

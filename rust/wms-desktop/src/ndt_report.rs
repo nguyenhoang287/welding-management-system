@@ -182,7 +182,6 @@ pub fn NdtReportDialog(
     let mut busy = use_signal(|| false);
 
     let mut discard = use_signal(|| None::<DraftExit>);
-    crate::ui::use_modal_focus("ndt-report-panel", ".dc-scroll");
     let request_exit = use_callback(move |action: DraftExit| {
         if busy() || matches!(action, DraftExit::Method(next) if next == method()) {
             return;
@@ -474,6 +473,7 @@ pub fn NdtReportDialog(
         div { class: "scrim", onclick: move |_| request_exit.call(DraftExit::Close),
             div {
                 id: "ndt-report-panel",
+                onmounted: move |_| crate::ui::focus_mounted_modal("ndt-report-panel", ".dc-scroll"),
                 class: "dialog ndt-dialog",
                 role: "dialog",
                 "aria-modal": "true",

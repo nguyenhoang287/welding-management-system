@@ -70,7 +70,6 @@ pub(super) fn RecordDialog(
     let mut problem = use_signal(|| None::<String>);
 
     let mut discard = use_signal(|| false);
-    crate::ui::use_modal_focus("production-record-panel", ".dc-scroll");
     let request_close = use_callback(move |_: ()| {
         if busy() {
             return;
@@ -93,6 +92,7 @@ pub(super) fn RecordDialog(
         div { class: "scrim", onclick: move |_| request_close.call(()),
             div {
                 id: "production-record-panel",
+                onmounted: move |_| crate::ui::focus_mounted_modal("production-record-panel", ".dc-scroll"),
                 class: "dialog",
                 role: "dialog",
                 "aria-modal": "true",

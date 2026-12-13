@@ -47,12 +47,34 @@ class BaselineTests(unittest.TestCase):
     def test_quick_mode_detects_wrong_crate_and_total(self):
         with tempfile.TemporaryDirectory() as temp:
             doc = Path(temp) / "AGENTS.md"
-            doc.write_text("workspace **3 PASS / 0 fail** (wms-old 2)", encoding="utf-8")
+            doc.write_text("workspace **3 registered tests** (wms-old 2)", encoding="utf-8")
             with patch.object(baseline, "AGENTS", doc), patch.object(baseline, "READMES", ()):
                 errors = baseline.check_tests(["wms-new"])
                 self.assertIn("AGENTS.md test breakdown: missing wms-new", errors)
                 self.assertIn("AGENTS.md test breakdown: unknown wms-old", errors)
                 self.assertTrue(any("test total" in msg for msg in errors))
+
+    def test_registered_inventory_does_not_use_historical_pass_totals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            agents, english, vietnamese = (
+                root / name for name in ("AGENTS.md", "README.md", "README.vi.md")
+            )
+            agents.write_text(
+                "workspace **3 registered tests** (wms-example 3)\nPrevious run: 2 passed.",
+                encoding="utf-8",
+            )
+            english.write_text("**3 registered tests**\nPrevious run: 2 passed.", encoding="utf-8")
+            vietnamese.write_text("**3 test đã đăng ký**\nLần trước: 2 đạt.", encoding="utf-8")
+            with (
+                patch.object(baseline, "AGENTS", agents),
+                patch.object(baseline, "READMES", (english, vietnamese)),
+            ):
+                self.assertEqual(baseline.check_tests(["wms-example"], {"wms-example": 3}), [])
+                self.assertIn(
+                    "AGENTS.md wms-example: says 3, tree has 4",
+                    baseline.check_tests(["wms-example"], {"wms-example": 4}),
+                )
 
     def test_links_are_relative_to_document(self):
         with tempfile.TemporaryDirectory() as temp:

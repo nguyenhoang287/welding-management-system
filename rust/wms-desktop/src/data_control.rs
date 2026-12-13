@@ -3,7 +3,9 @@
 //! All spreadsheet mechanics (toolbar, debounced search, offline cache, Excel
 //! selection/copy/paste/fill-down, virtualization, and outbox PATCH writes)
 //! live in `crate::grid::MasterGrid`. This module owns only the Data Control
-//! editability/frozen policy and unit tests.
+//! editability/frozen policy and the validation-only XLSX preview.
+
+mod excel_preview;
 
 use std::sync::Arc;
 
@@ -67,21 +69,43 @@ pub(crate) fn is_frozen(key: &str) -> bool {
 #[component]
 pub fn DataControl(
     project_code: String,
+    user_id: i64,
     api: ReadSignal<Arc<WmsApi>>,
     store: ReadSignal<Arc<SqliteStore>>,
     on_error: EventHandler<String>,
     on_notice: EventHandler<String>,
     #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
+    let mut preview_open = use_signal(|| false);
+    let origin = api.read().origin().to_string();
+    let header_actions = rsx! {
+        button {
+            class: "btn",
+            id: "check-data-control-workbook",
+            r#type: "button",
+            "aria-haspopup": "dialog",
+            onclick: move |_| preview_open.set(true),
+            "Check .xlsx"
+        }
+    };
     rsx! {
         MasterGrid {
             kind: MasterGridKind::DataControl,
-            project_code,
+            project_code: project_code.clone(),
             api,
             store,
             on_error,
             on_notice,
             on_pop_out,
+            header_actions: Some(header_actions),
+        }
+        if preview_open() {
+            excel_preview::ExcelPreview {
+                key: "{user_id}:{origin}:{project_code}",
+                project_code,
+                api,
+                on_close: move |_| preview_open.set(false),
+            }
         }
     }
 }

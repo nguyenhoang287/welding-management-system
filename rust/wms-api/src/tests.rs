@@ -94,6 +94,51 @@ fn header(request: &[u8], name: &str) -> Option<String> {
         .map(|(_, value)| value.trim().to_string())
 }
 
+#[tokio::test]
+async fn data_control_preview_is_authenticated_read_only_and_never_follows_a_redirect() {
+    let (base, server) = http_server(vec![
+        (
+            "200 OK",
+            br#"{"rowCount":1,"created":1,"updated":0,"warnings":["synthetic warning"]}"#.to_vec(),
+        ),
+        (
+            "307 Temporary Redirect\r\nLocation: /api/v1/projects/P/data-control:import",
+            Vec::new(),
+        ),
+    ]);
+    let api = WmsApi::new(&base).unwrap();
+    api.restore_session(&session("refresh", "access")).await;
+    let result = api
+        .preview_data_control("P / 1", "preview.xlsx", b"fake workbook".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(result.row_count, 1);
+    assert_eq!(result.warnings, ["synthetic warning"]);
+    let refusal = api
+        .preview_data_control("P / 1", "preview.xlsx", b"fake workbook".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status(), Some(307));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            request_line(request),
+            "POST /api/v1/projects/P%20%2F%201/data-control:import?dryRun=true HTTP/1.1"
+        );
+        assert_eq!(
+            header(request, "authorization").as_deref(),
+            Some("Bearer access")
+        );
+        assert!(header(request, "Idempotency-Key").is_none());
+        assert!(
+            body(request)
+                .windows(b"fake workbook".len())
+                .any(|part| part == b"fake workbook")
+        );
+    }
+}
+
 fn request_line(request: &[u8]) -> String {
     String::from_utf8_lossy(request)
         .lines()

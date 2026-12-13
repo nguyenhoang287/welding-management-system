@@ -11,6 +11,7 @@ use wms_contract::{ApiError, ErrorEnvelope, SessionTokens, SignInRequest};
 mod changes;
 mod endpoints;
 mod files;
+pub use files::DataControlPreview;
 mod outbox;
 #[cfg(test)]
 mod tests;

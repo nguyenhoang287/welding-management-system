@@ -290,7 +290,6 @@ pub fn PendingWrites(
 
 #[component]
 fn QueuePanel(project_code: String, on_close: EventHandler<()>, children: Element) -> Element {
-    crate::ui::use_modal_focus("sync-review-panel", "#review-sync-changes, main button");
     rsx! {
         div { class: "scrim",
             onclick: move |_| on_close.call(()),
@@ -302,6 +301,7 @@ fn QueuePanel(project_code: String, on_close: EventHandler<()>, children: Elemen
             },
             div {
                 id: "sync-review-panel",
+                onmounted: move |_| crate::ui::focus_mounted_modal("sync-review-panel", "#review-sync-changes, main button"),
                 class: "dialog",
                 role: "dialog",
                 "aria-modal": "true",

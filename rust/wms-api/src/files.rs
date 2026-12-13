@@ -4,7 +4,69 @@ use uuid::Uuid;
 
 use crate::{ApiFailure, RequestBody, WmsApi, decode_json, encode, parse_error, project_from_path};
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataControlPreview {
+    pub row_count: u32,
+    pub warnings: Vec<String>,
+}
+
 impl WmsApi {
+    /// Validates only. Keep the safety-critical mode in the URL we own, never
+    /// in caller input. Do not send an optional idempotency key: unlike a
+    /// committed import, the transactional preview needs no durable receipt.
+    pub async fn preview_data_control(
+        &self,
+        project_code: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<DataControlPreview, ApiFailure> {
+        if file_name.is_empty()
+            || file_name.len() > 255
+            || file_name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+        {
+            return Err(ApiFailure::Invalid(
+                "The workbook needs a plain file name.".into(),
+            ));
+        }
+        let path = format!(
+            "/api/v1/projects/{}/data-control:import?dryRun=true",
+            encode(project_code),
+        );
+        let boundary = Uuid::new_v4().simple().to_string();
+        let body = multipart_body(file_name, &bytes, &boundary);
+        // A 307/308 must never redirect this multipart POST to a path that drops
+        // dryRun. Keep the QA client's existing no-proxy, no-redirect policy.
+        let client = if self.fixed_origin {
+            self.client.clone()
+        } else {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?
+        };
+        let preview_api = Self {
+            client,
+            ..self.clone()
+        };
+        let (status, response) = preview_api
+            .send_bytes(
+                Method::POST,
+                &path,
+                RequestBody::Multipart {
+                    body: body.into(),
+                    boundary,
+                },
+                None,
+                true,
+            )
+            .await?;
+        let decoded = decode_json(status, &response)?;
+        serde_json::from_value(decoded).map_err(ApiFailure::Serialization)
+    }
+
     /// Uploads a workbook to an import endpoint.
     ///
     /// Deliberately NOT part of the outbox: file bytes cannot be queued in a

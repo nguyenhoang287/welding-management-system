@@ -65,6 +65,7 @@ pub(crate) fn screen(route: Route, props: ScreenProps) -> Element {
         Route::DataControl => rsx! {
             data_control::DataControl {
                 project_code: project_code.clone(),
+                user_id,
                 api: api.read().clone(),
                 store: store.read().clone(),
                 on_error: move |message| on_error.call(message),
