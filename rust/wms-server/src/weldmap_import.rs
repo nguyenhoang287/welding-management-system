@@ -129,8 +129,8 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
         let mut query = crate::db::query(
             "INSERT INTO weld_map_row (
                 project_id, project_code, batch_id, created_by, updated_by, extra_json,
-                weld_map_drawing_no, joint_no, piece_mark_no)
-             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::citext, $8::citext, $9::citext)
+                weld_map_drawing_no, joint_no, piece_mark_no, wps_no)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::citext, $8::citext, $9::citext, $10)
              RETURNING id",
         );
         query = query
@@ -147,7 +147,9 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
                     .get("PieceMarkNo")
                     .map_or("", String::as_str)
                     .trim(),
-            );
+            )
+            .bind(row.values.get("WPSNo").map(String::as_str));
+
         let inserted_row: crate::db::PgRow = query.fetch_one(&mut *tx).await?;
         let inserted_id: i64 = inserted_row.get("id");
         // One UPDATE per row instead of one per canonical column.
@@ -156,7 +158,7 @@ pub async fn import_weldmap(import: WeldmapImport<'_>) -> ApiResult<Value> {
         for (field, value) in &row.values {
             if matches!(
                 field.as_str(),
-                "WMID" | "Rev" | "WeldMapDrawingNo" | "JointNo" | "PieceMarkNo"
+                "WMID" | "Rev" | "WeldMapDrawingNo" | "JointNo" | "PieceMarkNo" | "WPSNo"
             ) {
                 continue;
             }

@@ -21,7 +21,7 @@ pub async fn list_inspections(
 
     let total: i64 = crate::db::query_scalar(
         "SELECT count(*) FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          WHERE i.project_id = $1
            AND ($2::citext IS NULL OR i.weld_map_drawing_no = $2::citext)
            AND ($3::citext IS NULL OR i.joint_no = $3::citext)

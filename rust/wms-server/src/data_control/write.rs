@@ -404,7 +404,7 @@ pub(crate) async fn upsert_report(
     // Read the current link BEFORE touching it. A patch carrying only a date or a
     // remark must not silently drop the report document this joint is linked to.
     let current = crate::db::query(
-        "SELECT d.id, d.report_no, d.report_date, d.notes
+        "SELECT d.report_no
          FROM report_document_joint l
          JOIN report_document d ON d.id = l.report_id
          WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
@@ -446,31 +446,28 @@ pub(crate) async fn upsert_report(
     };
 
     let report_date = match fields.get("report_date") {
-        None => current
-            .as_ref()
-            .and_then(|row| row.get::<Option<NaiveDate>, _>("report_date")),
+        None => None,
         Some(Some(text)) if text.trim().is_empty() => None,
         Some(Some(text)) => Some(parse_date(text).ok_or_else(|| {
             ApiError::invalid(report_key(kind, "report_date"), "Use dd/MM/yyyy.")
         })?),
         Some(None) => None,
     };
-    let notes = match fields.get("notes") {
-        None => current
-            .as_ref()
-            .and_then(|row| row.get::<Option<String>, _>("notes")),
-        Some(value) => value.clone(),
-    };
+    let notes = fields.get("notes").cloned().flatten();
+    let has_date = fields.contains_key("report_date");
+    let has_notes = fields.contains_key("notes");
 
-    let id: i64 = crate::db::query(
+    let id = crate::db::query(
         "INSERT INTO report_document
              (project_id, kind, report_no, report_date, notes, created_by, updated_by)
          VALUES ($1, $2, $3, $4, $5, $6, $6)
          ON CONFLICT (project_id, kind, report_no)
-         DO UPDATE SET report_date = EXCLUDED.report_date,
-                       notes = EXCLUDED.notes,
+         DO UPDATE SET report_date = CASE WHEN $7 THEN EXCLUDED.report_date ELSE report_document.report_date END,
+                       notes = CASE WHEN $8 THEN EXCLUDED.notes ELSE report_document.notes END,
                        updated_at = now(), updated_by = EXCLUDED.updated_by,
                        version = report_document.version + 1
+         WHERE ($7 AND report_document.report_date IS DISTINCT FROM EXCLUDED.report_date)
+            OR ($8 AND report_document.notes IS DISTINCT FROM EXCLUDED.notes)
          RETURNING id",
     )
     .bind(project_id)
@@ -479,10 +476,24 @@ pub(crate) async fn upsert_report(
     .bind(report_date)
     .bind(notes)
     .bind(user.id)
-    .fetch_one(&mut *tx)
+    .bind(has_date)
+    .bind(has_notes)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|error| crate::qc::map_qc_write_error_shared(error, Some(&report_no)))?
-    .get("id");
+    .map_err(|error| crate::qc::map_qc_write_error_shared(error, Some(&report_no)))?;
+    // ON CONFLICT can skip an unchanged document. Resolve its id in a new
+    // statement so read-committed also sees a concurrent committed insert.
+    let id: i64 = match id {
+        Some(row) => row.get("id"),
+        None => crate::db::query_scalar(
+            "SELECT id FROM report_document WHERE project_id = $1 AND kind = $2 AND report_no = $3",
+        )
+        .bind(project_id)
+        .bind(kind)
+        .bind(&report_no)
+        .fetch_one(&mut *tx)
+        .await?,
+    };
     crate::db::query(
         "INSERT INTO report_document_joint
              (project_id, report_id, weld_map_drawing_no, joint_no, created_by)

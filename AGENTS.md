@@ -61,9 +61,9 @@ git diff --check
 
 ## Mốc kiểm chứng
 
-Server tới 0042 (60 bảng nghiệp vụ + ledger = 61). Manager có ledger riêng.
-Ngày 10/12/2026, workspace **684 PASS / 0 fail** (wms-server 200, wms-core 187, wms-desktop 145,
-wms-sync 36, wms-manager 32, wms-contract 26, wms-api 22, wms-file 16, wms-storage 13, wms-smoke 4, wms-ui 3).
+Server tới 0044 (60 bảng nghiệp vụ + ledger = 61). Manager có ledger riêng.
+Ngày 13/12/2026, workspace **691 PASS / 0 fail** (wms-server 203, wms-core 189, wms-desktop 145,
+wms-sync 36, wms-manager 32, wms-contract 26, wms-api 23, wms-file 16, wms-storage 14, wms-smoke 4, wms-ui 3).
 
 Khi đổi schema hoặc số test, cập nhật mốc ở đây, [README.md](README.md) và [README.vi.md](README.vi.md) trong cùng commit.
 Khi đổi endpoint, cập nhật bảng API §6 từ OpenAPI của chính bản build và chạy `scripts/verify-api.py`.

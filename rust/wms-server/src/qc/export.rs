@@ -182,13 +182,13 @@ pub async fn export_register(
             "SELECT i.weld_map_drawing_no::text AS drawing_no, i.joint_no::text AS joint_no,
                     i.method, i.request_date::text AS request_date, i.request_no,
                     COALESCE(r.inspector, i.inspector) AS inspector,
-                    i.coverage_percent::text AS coverage_percent,
+                    COALESCE(r.amended_coverage, i.coverage_percent)::text AS coverage_percent,
                     r.inspection_date::text AS inspection_date, r.report_no,
                     r.acceptance_standard, r.acceptance_clause,
                     COALESCE(r.result, 'Pending') AS result,
                     r.inspector AS result_inspector, i.notes, r.notes AS result_notes
              FROM qc_inspection i
-             LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+             LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
              WHERE i.project_id = $1
              ORDER BY COALESCE(r.inspection_date, i.request_date), i.id",
         )

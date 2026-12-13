@@ -164,7 +164,13 @@ pub fn NdtReportDialog(
     let mut defect_unit = use_signal(String::new);
     let mut defects = use_signal(Vec::<NewInspectionDefect>::new);
     let mut defect_error = use_signal(|| None::<String>);
-    let mut history_defects = use_signal(Vec::<DefectDto>::new);
+    type DefectHistory = (
+        InspectionMethod,
+        i64,
+        Option<Result<Vec<DefectDto>, String>>,
+    );
+    let mut history_defects = use_signal(|| None::<DefectHistory>);
+    let mut history_generation = use_signal(|| 0u64);
     let mut errors = use_signal(BTreeMap::<String, String>::new);
     let mut busy = use_signal(|| false);
 
@@ -199,16 +205,22 @@ pub fn NdtReportDialog(
         let latest = latest_for(&inspections(), selected).cloned();
         let client = api.read().clone();
         let code = defect_code.clone();
+        let generation = (*history_generation.peek()).wrapping_add(1);
+        history_generation.set(generation);
         match latest {
             Some(item) => {
+                history_defects.set(Some((selected, item.id, None)));
                 spawn(async move {
-                    match client.qc_defects(&code, item.id).await {
-                        Ok(list) => history_defects.set(list),
-                        Err(_) => history_defects.set(Vec::new()),
+                    let result = client
+                        .qc_defects(&code, item.id)
+                        .await
+                        .map_err(|error| error.to_string());
+                    if *history_generation.peek() == generation {
+                        history_defects.set(Some((selected, item.id, Some(result))));
                     }
                 });
             }
-            None => history_defects.set(Vec::new()),
+            None => history_defects.set(None),
         }
     });
 
@@ -344,34 +356,39 @@ pub fn NdtReportDialog(
                             .await
                         {
                             Err(error) => Err(error.to_string()),
-                            Ok(()) => match client_for_save
-                                .drain_outbox(local_for_save.as_ref())
-                                .await
-                            {
-                                Err(error) => Err(error.to_string()),
-                                Ok(_) => match local_for_save
-                                    .pending()
-                                    .await
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .find(|entry| entry.id == id)
-                                {
-                                    None => Ok(false),
-                                    Some(entry) => match entry.status {
-                                        OutboxStatus::Conflict => {
-                                            Err(entry.conflict_json.clone().unwrap_or_else(|| {
-                                                "This report conflicts with the server.".into()
-                                            }))
-                                        }
-                                        OutboxStatus::Failed if entry.next_retry_at.is_none() => {
-                                            Err(entry.last_error.clone().unwrap_or_else(|| {
-                                                "The server refused this report.".into()
-                                            }))
-                                        }
-                                        _ => Ok(true),
+                            Ok(()) => {
+                                match client_for_save.drain_outbox(local_for_save.as_ref()).await {
+                                    Err(error) => Err(error.to_string()),
+                                    Ok(_) => match local_for_save.pending().await {
+                                        Err(error) => Err(format!(
+                                            "The report was queued locally, but its server status could not be confirmed: {error}"
+                                        )),
+                                        Ok(entries) => match entries
+                                            .into_iter()
+                                            .find(|entry| entry.id == id)
+                                        {
+                                            None => Ok(false),
+                                            Some(entry) => match entry.status {
+                                                OutboxStatus::Conflict => Err(entry
+                                                    .conflict_json
+                                                    .clone()
+                                                    .unwrap_or_else(|| {
+                                                        "This report conflicts with the server."
+                                                            .into()
+                                                    })),
+                                                OutboxStatus::Failed
+                                                    if entry.next_retry_at.is_none() =>
+                                                {
+                                                    Err(entry.last_error.clone().unwrap_or_else(
+                                                        || "The server refused this report.".into(),
+                                                    ))
+                                                }
+                                                _ => Ok(true),
+                                            },
+                                        },
                                     },
-                                },
-                            },
+                                }
+                            }
                         }
                     }
                 };
@@ -406,10 +423,16 @@ pub fn NdtReportDialog(
         .cloned();
     let form_errors = errors();
     let defect_message = defect_error();
-    let known_defects = history_defects();
+    let known_defects = history_defects().and_then(|(target_method, id, result)| {
+        if target_method == selected && latest.as_ref().is_some_and(|item| item.id == id) {
+            result
+        } else {
+            None
+        }
+    });
 
     rsx! {
-        div { class: "scrim", onclick: move |_| on_close.call(()),
+        div { class: "scrim", onclick: move |_| if !busy() { on_close.call(()) },
             div {
                 class: "dialog ndt-dialog",
                 role: "dialog",
@@ -425,7 +448,7 @@ pub fn NdtReportDialog(
                             }
                         }
                     }
-                    button { class: "btn ghost sm", onclick: move |_| on_close.call(()), "Close" }
+                    button { class: "btn ghost sm", disabled: busy(), onclick: move |_| on_close.call(()), "Close" }
                 }
                 div { class: "dialog-body",
                     if loading() {
@@ -440,6 +463,7 @@ pub fn NdtReportDialog(
                                     class: "seg-item",
                                     r#type: "button",
                                     "aria-pressed": if method_option == selected { "true" } else { "false" },
+                                    disabled: busy(),
                                     onclick: move |_| method.set(method_option),
                                     "{method_option.label()}"
                                     if required(&row, method_option) {
@@ -477,11 +501,14 @@ pub fn NdtReportDialog(
                                 if let (Some(standard), Some(clause)) = (latest.acceptance_standard.clone(), latest.acceptance_clause.clone()) {
                                     p { class: "page-sub", "{standard} · {clause}" }
                                 }
-                                if known_defects.is_empty() {
-                                    p { class: "page-sub", "No defects recorded on this result." }
-                                } else {
+                                if let Some(Err(message)) = known_defects.as_ref() {
+                                    p { class: "field-error", "Could not load defects: {message}" }
+                                } else if let Some(Ok(list)) = known_defects.as_ref() {
+                                    if list.is_empty() {
+                                        p { class: "page-sub", "No defects recorded on this result." }
+                                    }
                                     ul { class: "ndt-defects",
-                                        for defect in known_defects.iter() {
+                                        for defect in list.iter() {
                                             li { key: "{defect.id}",
                                                 "{defect.defect_type} · {defect.location}"
                                                 if let Some(length) = defect.length {
@@ -491,6 +518,8 @@ pub fn NdtReportDialog(
                                             }
                                         }
                                     }
+                                } else {
+                                    p { class: "page-sub", "Loading defects." }
                                 }
                             }
                         } else {

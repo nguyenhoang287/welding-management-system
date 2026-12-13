@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
-use serde_json::Value;
 use wms_contract::{JointStage, JointStageStatus};
 use wms_core::quality::NdtRequirement;
 
@@ -164,39 +163,6 @@ fn stage_status(value: &str) -> JointStageStatus {
     }
 }
 
-/// Apply the newest applied amendment. The base fact is never edited, so the
-/// read model is the single place where the effective value is composed.
-fn apply_amendment(inspection: &mut Inspection, amendment: Option<&Value>) {
-    let Some(value) = amendment else {
-        return;
-    };
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
-    if let Some(result) = text("result") {
-        inspection.result = Some(result);
-    }
-    if let Some(report_no) = text("reportNo") {
-        inspection.report_no = Some(report_no);
-    }
-    if let Some(standard) = text("acceptanceStandard") {
-        inspection.acceptance_standard = Some(standard);
-    }
-    if let Some(clause) = text("acceptanceClause") {
-        inspection.acceptance_clause = Some(clause);
-    }
-    if let Some(inspector) = text("inspector") {
-        inspection.inspector = Some(inspector);
-    }
-    if let Some(notes) = text("notes") {
-        inspection.result_notes = Some(notes);
-    }
-    if let Some(date) = text("inspectionDate") {
-        inspection.inspection_date = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok();
-    }
-    if let Some(coverage) = text("coveragePercent") {
-        inspection.coverage_percent = coverage.parse::<Decimal>().ok();
-    }
-}
-
 /// Project read-model cache with per-project generation tracking.
 ///
 /// <para>Data Control, the four QC grids, and Weld Summary all derive from the
@@ -333,10 +299,9 @@ pub fn invalidate_for_write(path: &str) {
 
 /// The cached facts of one project, rebuilt on a miss.
 pub async fn load(pool: &PgPool, project_id: i64) -> ApiResult<Arc<JointFactsMap>> {
-    let generation = generation_for(project_id);
     if let Ok(guard) = cache().lock()
         && let Some((stored_generation, facts)) = guard.entries.get(&project_id)
-        && *stored_generation == generation
+        && *stored_generation == guard.generation_for(project_id)
     {
         return Ok(Arc::clone(facts));
     }
@@ -345,18 +310,19 @@ pub async fn load(pool: &PgPool, project_id: i64) -> ApiResult<Arc<JointFactsMap
             .bind(project_id)
             .fetch_optional(pool)
             .await?;
-    let facts = load_uncached(pool, project_id).await?;
-    let facts = Arc::new(facts);
-    // Only publish when no write invalidated this project while we were loading.
-    if let Ok(mut guard) = cache().lock() {
-        if let Some(code) = project_code.as_deref() {
-            guard.register_code(project_id, code);
-        }
-        if guard.generation_for(project_id) == generation {
-            guard
-                .entries
-                .insert(project_id, (generation, Arc::clone(&facts)));
-        }
+    // Register before taking the generation and reading facts so even the
+    // first load observes a concurrent project-scoped invalidation.
+    if let Some(code) = project_code.as_deref() {
+        register_project_code(project_id, code);
+    }
+    let generation = generation_for(project_id);
+    let facts = Arc::new(load_uncached(pool, project_id).await?);
+    if let Ok(mut guard) = cache().lock()
+        && guard.generation_for(project_id) == generation
+    {
+        guard
+            .entries
+            .insert(project_id, (generation, Arc::clone(&facts)));
     }
     Ok(facts)
 }
@@ -505,21 +471,15 @@ async fn load_uncached(
                 i.created_at, iu.username AS created_by_name,
                 r.result, r.report_no, r.inspection_date, r.notes AS result_notes,
                 r.inspector, r.created_at AS result_created_at,
-                r.acceptance_standard, r.acceptance_clause, i.coverage_percent,
-                COALESCE(riu.username, r.inspector) AS inspector,
-                ru.username AS result_created_by_name,
-                am.after_json AS amendment
+                r.acceptance_standard, r.acceptance_clause,
+                COALESCE(r.amended_coverage, i.coverage_percent) AS coverage_percent,
+                COALESCE(r.amended_inspector, riu.username, r.inspector) AS inspector,
+                ru.username AS result_created_by_name
          FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          LEFT JOIN app_user iu ON iu.id = i.created_by
          LEFT JOIN app_user ru ON ru.id = r.created_by
          LEFT JOIN app_user riu ON riu.id = r.inspector_user_id
-         LEFT JOIN LATERAL (
-             SELECT a.after_json
-             FROM qc_inspection_result_amendment a
-             WHERE a.result_id = i.result_inspection_id AND a.status = 'Applied'
-             ORDER BY a.decided_at DESC, a.id DESC LIMIT 1
-         ) am ON true
          WHERE i.project_id = $1
          ORDER BY i.id",
     )
@@ -530,7 +490,7 @@ async fn load_uncached(
         let drawing_no: String = row.get("weld_map_drawing_no");
         let joint_no: String = row.get("joint_no");
         if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
-            let mut inspection = Inspection {
+            let inspection = Inspection {
                 id: row.get("id"),
                 method: row.get("method"),
                 request_no: row.get("request_no"),
@@ -550,10 +510,6 @@ async fn load_uncached(
                 created_at: row.get("created_at"),
                 created_by_name: row.get("created_by_name"),
             };
-            apply_amendment(
-                &mut inspection,
-                row.get::<Option<Value>, _>("amendment").as_ref(),
-            );
             joint.inspections.push(inspection);
         }
     }
@@ -674,7 +630,7 @@ async fn load_uncached(
         "SELECT DISTINCT rp.weld_map_drawing_no, rp.joint_no
          FROM qc_repair rp
          LEFT JOIN qc_inspection ri ON ri.id = rp.reexam_inspection_id
-         LEFT JOIN qc_inspection_result rr ON rr.id = ri.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result rr ON rr.id = ri.result_inspection_id
          WHERE rp.project_id = $1
            AND (rp.reexam_inspection_id IS NULL
                 OR rr.result IS NULL OR rr.result <> 'Accept')",

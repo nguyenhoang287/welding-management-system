@@ -201,7 +201,7 @@ pub(crate) fn BackupsPage(
                     if busy == Some("restore") { "Restoring…" } else { "Restore clone" }
                 }
                 p { class: "field-hint",
-                    "A restore runs pg_restore with --exit-on-error and can take minutes; the buttons stay disabled until it finishes."
+                    "Restore requires a new database name and a PostgreSQL role with CREATEDB. If pg_restore fails, retry with another new name; WMS does not overwrite or delete a clone."
                 }
             }
         }

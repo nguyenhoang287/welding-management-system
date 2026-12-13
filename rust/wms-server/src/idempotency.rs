@@ -53,6 +53,63 @@ pub fn scope_of(method: &Method, path: &str) -> String {
     format!("{method} {path}")
 }
 
+/// Only middleware which won the database claim can construct this receipt.
+#[derive(Clone)]
+pub(crate) struct ClaimedWrite {
+    org_id: i64,
+    key: String,
+    scope: String,
+    hash: String,
+    user_id: Option<i64>,
+}
+
+impl ClaimedWrite {
+    /// Store a replayable success in the transaction that performs the write.
+    /// If the transaction rolls back, neither the mutation nor its receipt survives.
+    pub(crate) async fn complete_in(
+        &self,
+        tx: &mut crate::db::PgConnection,
+        status: StatusCode,
+        response: &impl serde::Serialize,
+    ) -> ApiResult<()> {
+        let body = serde_json::to_string(response)
+            .map_err(|_| ApiError::new_internal("Could not encode the completed write."))?;
+        let updated = crate::db::query(
+            "UPDATE idempotency_record SET response_status = $6, response_body = $7
+             WHERE org_id = $1 AND key = $2 AND scope = $3 AND request_hash = $4
+               AND user_id IS NOT DISTINCT FROM $5 AND response_status IS NULL",
+        )
+        .bind(self.org_id)
+        .bind(&self.key)
+        .bind(&self.scope)
+        .bind(&self.hash)
+        .bind(self.user_id)
+        .bind(i32::from(status.as_u16()))
+        .bind(body)
+        .execute(tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(ApiError::new_internal(
+                "The write receipt could not be recorded.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn scope_for_uri(method: &Method, uri: &axum::http::Uri) -> ApiResult<String> {
+    let path = uri.path();
+    if path.ends_with("/data-control:import") {
+        let axum::extract::Query(query) =
+            axum::extract::Query::<crate::data_control::DataControlQuery>::try_from_uri(uri)
+                .map_err(|_| ApiError::invalid("query", "Invalid Data Control import options."))?;
+        if query.dry_run.unwrap_or(false) {
+            return Ok(scope_of(method, &format!("{path}?dryRun=true")));
+        }
+    }
+    Ok(scope_of(method, path))
+}
+
 #[derive(Debug)]
 pub enum Lookup {
     /// Nothing stored: the caller may perform the work.
@@ -129,19 +186,36 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
     // JSON writes stay small.
     let limit = if parts.uri.path().to_ascii_lowercase().contains(":import") {
         64 * 1024 * 1024
+    } else if method == Method::POST
+        && parts.uri.path().starts_with("/api/v1/wps/revisions/")
+        && parts.uri.path().ends_with("/files")
+    {
+        // The file itself can be 25 MiB; multipart framing also needs space.
+        crate::wps::MAX_WPS_FILE_BYTES + 1024 * 1024
     } else {
         8 * 1024 * 1024
     };
     let bytes = match to_bytes(body, limit).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return ApiError::invalid("body", "The request body could not be read.")
-                .into_response();
+        Err(error) => {
+            use std::error::Error as _;
+            return if error
+                .source()
+                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+            {
+                ApiError::payload_too_large()
+            } else {
+                ApiError::invalid("body", "The request body could not be read.")
+            }
+            .into_response();
         }
     };
     let hash = hash_request(&bytes);
     let path = parts.uri.path().to_string();
-    let scope = scope_of(&method, &path);
+    let scope = match scope_for_uri(&method, &parts.uri) {
+        Ok(scope) => scope,
+        Err(error) => return error.into_response(),
+    };
     let caller = parts
         .extensions
         .get::<Option<CurrentUser>>()
@@ -224,7 +298,7 @@ async fn idempotency_org_id(state: &AppState, caller: Option<&CurrentUser>) -> A
 async fn proceed_after_claim(
     state: &AppState,
     key: &KeyRef<'_>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let claim_refusal = claim(state, key).await;
@@ -247,6 +321,13 @@ async fn proceed_after_claim(
         return response;
     }
 
+    request.extensions_mut().insert(ClaimedWrite {
+        org_id: key.org_id,
+        key: key.key.to_string(),
+        scope: key.scope.to_string(),
+        hash: key.hash.to_string(),
+        user_id: key.user_id,
+    });
     let response = next.run(request).await;
     let status = response.status().as_u16() as i32;
 
@@ -440,7 +521,7 @@ async fn claim(state: &AppState, key: &KeyRef<'_>) -> Option<Response> {
 async fn complete(state: &AppState, org_id: i64, key: &str, status: i32, body: &str) {
     if let Err(error) = crate::db::query(
         "UPDATE idempotency_record SET response_status = $3, response_body = $4
-         WHERE org_id = $1 AND key = $2",
+         WHERE org_id = $1 AND key = $2 AND response_status IS NULL",
     )
     .bind(org_id)
     .bind(key)

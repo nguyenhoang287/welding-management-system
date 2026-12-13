@@ -47,10 +47,10 @@ pub fn Dashboard(
         let code = code.clone();
         loading.set(true);
         spawn(async move {
-            let key = wms_sync::cache_keys::key_for(
-                &format!("/api/v1/projects/{}/dashboard", urlencoding::encode(&code)),
-                None,
-            );
+            let key = api.cache_key(&format!(
+                "/api/v1/projects/{}/dashboard",
+                urlencoding::encode(&code)
+            ));
             match api.dashboard(&code).await {
                 Ok(fresh) => {
                     if let Ok(bytes) = serde_json::to_vec(&fresh) {

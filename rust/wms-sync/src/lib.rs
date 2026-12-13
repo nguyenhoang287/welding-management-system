@@ -10,6 +10,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const MAX_CACHED_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CACHE_ENTRIES: usize = 300;
+pub const MAX_CACHE_BYTES: usize = 40 * 1024 * 1024;
+
 pub use origin::ServerOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +77,12 @@ pub trait SyncStore: Send + Sync {
     /// The queued entries whose `resource_key` is in `keys`, without reading
     /// (and deserializing) the whole queue.
     async fn pending_by_keys(&self, keys: &[String]) -> Result<Vec<OutboxEntry>, StorageFailure>;
-    async fn mark_sending(&self, id: &str) -> Result<(), StorageFailure>;
+    /// Claims the same snapshot atomically. False means it was discarded or changed.
+    async fn claim_sending(
+        &self,
+        entry: &OutboxEntry,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, StorageFailure>;
     async fn mark_sent(&self, id: &str) -> Result<(), StorageFailure>;
     /// Parks an entry with the reason it failed.
     ///

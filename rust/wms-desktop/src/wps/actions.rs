@@ -36,10 +36,15 @@ pub(super) fn enqueue_write(
                 } else {
                     // `drain_outbox` returns Ok even when the server refused the
                     // entry, so read the queue back before announcing success.
-                    let pending = local
-                        .pending_by_keys(std::slice::from_ref(&key))
-                        .await
-                        .unwrap_or_default();
+                    let pending = match local.pending_by_keys(std::slice::from_ref(&key)).await {
+                        Ok(pending) => pending,
+                        Err(error) => {
+                            on_error.call(format!("The edit was queued locally, but its server status could not be confirmed: {error}"));
+                            saving.set(false);
+                            reload += 1;
+                            return;
+                        }
+                    };
                     let keys = std::iter::once(key).collect();
                     match grid::queue_outcome(&pending, &keys) {
                         grid::QueueOutcome::Sent => on_notice.call(success.to_string()),

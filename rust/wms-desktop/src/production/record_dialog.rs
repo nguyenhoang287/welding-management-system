@@ -232,6 +232,12 @@ pub(super) fn RecordDialog(
                                     problem.set(Some(message));
                                     return;
                                 }
+                                let Ok(event_date) = chrono::NaiveDate::parse_from_str(
+                                    &work_date(), "%Y-%m-%d"
+                                ) else {
+                                    problem.set(Some("Enter a valid work date before recording.".into()));
+                                    return;
+                                };
                                 problem.set(None);
                                 busy.set(true);
                                 let request = RecordStageRequest {
@@ -239,11 +245,7 @@ pub(super) fn RecordDialog(
                                     joint_no: joint.clone(),
                                     stage: chosen,
                                     status: status(),
-                                    event_date: chrono::NaiveDate::parse_from_str(
-                                        &work_date(),
-                                        "%Y-%m-%d",
-                                    )
-                                    .ok(),
+                                    event_date: Some(event_date),
                                     welder_id: None,
                                     notes: {
                                         let trimmed = notes().trim().to_string();
@@ -280,7 +282,14 @@ pub(super) fn RecordDialog(
                                             false
                                         }
                                     };
-                                    let entries = local.pending().await.unwrap_or_default();
+                                    let entries = match local.pending().await {
+                                        Ok(entries) => entries,
+                                        Err(error) => {
+                                            busy.set(false);
+                                            on_error.call(format!("The change was queued locally, but its server status could not be confirmed. Check Waiting to be sent before retrying: {error}"));
+                                            return;
+                                        }
+                                    };
                                     let blocked = entries
                                         .iter()
                                         .filter(|entry| {
@@ -292,17 +301,16 @@ pub(super) fn RecordDialog(
                                     on_pending.call(entries.len().saturating_sub(blocked));
                                     on_blocked.call(blocked);
 
-                                    on_optimistic.call(optimistic);
-                                    let still_coming = !drained
-                                        || entries.iter().any(|entry| {
-                                            entry.id == entry_id
-                                                && will_reach_server(
-                                                    entry.status,
-                                                    entry.next_retry_at,
-                                                )
-                                        });
+                                    let remaining = entries.iter().find(|entry| entry.id == entry_id);
                                     busy.set(false);
-                                    on_done.call(!still_coming);
+                                    if let Some(entry) = remaining
+                                        && !will_reach_server(entry.status, entry.next_retry_at)
+                                    {
+                                        on_error.call(entry.last_error.clone().unwrap_or_else(|| "The server refused the recorded stage.".into()));
+                                        return;
+                                    }
+                                    on_optimistic.call(optimistic);
+                                    on_done.call(drained && remaining.is_none());
                                 });
                             }
                         },

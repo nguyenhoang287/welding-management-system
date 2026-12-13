@@ -102,7 +102,7 @@ pub async fn export_materials(
         .await;
     }
     let rows = crate::db::query(
-        "SELECT heat_no, mtc_no, description, grade, spec, size, qty, unit,
+        "SELECT heat_no, mtc_no, description, grade, spec, size, qty::text AS qty, unit,
                     received_date::text AS received_date, location
              FROM material_item
              WHERE project_id = $1 AND deleted_at IS NULL

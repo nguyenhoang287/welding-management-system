@@ -72,6 +72,15 @@ pub enum MigrationError {
         recorded: String,
         actual: String,
     },
+    #[error(
+        "migration '{id}' already exists in the ledger but is missing from the release. Restore the original file before starting the server."
+    )]
+    MissingAppliedFile { id: String },
+    #[error(
+        "migration 0042 blocked: legacy records or NDT links still exist. Back up and reconcile \
+         that data on an isolated copy before upgrading. No legacy data was dropped."
+    )]
+    LegacyDataPresent,
 }
 
 /// Reads every `*.sql` file in a directory, ordered by id.
@@ -178,11 +187,53 @@ pub async fn apply(pool: &PgPool, migrations: &[Migration]) -> Result<Vec<String
     Ok(applied)
 }
 
+const DROP_LEGACY_MIGRATION: &str = "0042_drop_deprecated_tables";
+
+// Run in the same transaction as 0042. The locks prevent a legacy writer
+// from inserting rows after the check and before the unchanged DROP statements.
+const LEGACY_DATA_PREFLIGHT: &str = "
+    LOCK TABLE item, item_activity, weld_event, ndt_result, quality_event, punch_item
+        IN ACCESS EXCLUSIVE MODE;
+    SELECT EXISTS (SELECT 1 FROM item)
+        OR EXISTS (SELECT 1 FROM item_activity)
+        OR EXISTS (SELECT 1 FROM weld_event)
+        OR EXISTS (SELECT 1 FROM ndt_result)
+        OR EXISTS (SELECT 1 FROM quality_event)
+        OR EXISTS (SELECT 1 FROM punch_item WHERE ndt_result_id IS NOT NULL);
+";
+
+async fn ensure_no_legacy_data(tx: &mut crate::db::PgConnection) -> Result<(), MigrationError> {
+    // SQLx prepared statements accept one statement at a time.
+    let (lock, probe) = LEGACY_DATA_PREFLIGHT
+        .split_once(';')
+        .expect("preflight contains a lock and a probe");
+    crate::db::query(lock).execute(&mut *tx).await?;
+    let has_legacy_data: bool = crate::db::query_scalar(probe).fetch_one(tx).await?;
+    if has_legacy_data {
+        return Err(MigrationError::LegacyDataPresent);
+    }
+    Ok(())
+}
+
 async fn apply_locked(
     pool: &PgPool,
     migrations: &[Migration],
     applied: &mut Vec<String>,
 ) -> Result<(), MigrationError> {
+    let available: Vec<&str> = migrations
+        .iter()
+        .map(|migration| migration.id.as_str())
+        .collect();
+    let missing: Option<String> = crate::db::query_scalar(&format!(
+        "SELECT id FROM {LEDGER_TABLE} WHERE NOT (id = ANY($1::text[])) ORDER BY id LIMIT 1"
+    ))
+    .bind(&available)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(id) = missing {
+        return Err(MigrationError::MissingAppliedFile { id });
+    }
+
     for migration in migrations {
         let existing: Option<String> = crate::db::query_scalar(&format!(
             "SELECT checksum FROM {LEDGER_TABLE} WHERE id = $1"
@@ -203,6 +254,9 @@ async fn apply_locked(
         }
 
         let mut tx = pool.begin().await?;
+        if migration.id == DROP_LEGACY_MIGRATION {
+            ensure_no_legacy_data(&mut tx).await?;
+        }
         crate::db::raw_sql(&migration.sql).execute(&mut *tx).await?;
         crate::db::query(&format!(
             "INSERT INTO {LEDGER_TABLE} (id, applied_at, checksum) VALUES ($1, now(), $2)"

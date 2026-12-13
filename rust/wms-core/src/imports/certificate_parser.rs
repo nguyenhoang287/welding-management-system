@@ -21,7 +21,7 @@ pub struct CertificateImportRow {
     pub discipline: String,
     pub process: String,
     pub position: String,
-    pub origin: String,
+    pub origin: Option<String>,
     pub date_of_test: NaiveDate,
     pub valid_until: NaiveDate,
     pub expiry_date: Option<NaiveDate>,
@@ -185,9 +185,9 @@ pub fn parse_certificates(grid: &Grid) -> ParseResult<CertificateImportRow> {
         let code = raw("code");
         let origin_text = raw("origin");
         let origin = if origin_text.is_empty() {
-            registers::ORIGIN_DEFAULT.to_string()
+            None
         } else if let Some(canonical) = registers::origin_canonical(Some(&origin_text)) {
-            canonical.to_string()
+            Some(canonical.to_string())
         } else {
             result.issues.push(ImportRowIssue::new(
                 source_row,
@@ -199,7 +199,7 @@ pub fn parse_certificates(grid: &Grid) -> ParseResult<CertificateImportRow> {
                     registers::ORIGIN_RE_QUALIFIED
                 ),
             ));
-            registers::ORIGIN_DEFAULT.to_string()
+            None
         };
         let date_of_test = parse_date("dateOfTest", &mut result.issues);
         let valid_until = parse_date("validUntil", &mut result.issues);
@@ -224,7 +224,11 @@ pub fn parse_certificates(grid: &Grid) -> ParseResult<CertificateImportRow> {
             }
         }
         if let (Some(test), Some(valid)) = (date_of_test, valid_until)
-            && let Some(problem) = registers::cert_valid_until_problem(test, valid, Some(&origin))
+            && let Some(problem) = registers::cert_valid_until_problem(
+                test,
+                valid,
+                origin.as_deref().or(Some(registers::ORIGIN_PRE_QUALIFIED)),
+            )
         {
             result
                 .issues

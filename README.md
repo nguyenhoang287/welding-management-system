@@ -18,8 +18,8 @@ overwritten in place.
 | **Desktop** | Rust · Dioxus Desktop, local cache and write outbox |
 | **Manager** | Rust · admin panel, PostgreSQL `admin_*` store |
 | **Rules** | `wms-core` — pure functions, no IO, shared by server and manager |
-| **Schema** | migrations `0001`–`0042`, 61 tables (60 business + ledger) |
-| **Quality** | **684 PASS / 0 fail**, `fmt` · `check` · `clippy` · `cargo-deny` clean |
+| **Schema** | migrations `0001`–`0044`, 61 tables (60 business + ledger) |
+| **Quality** | **691 PASS / 0 fail**, including PostgreSQL integration tests on an isolated cluster |
 
 ## What it covers
 

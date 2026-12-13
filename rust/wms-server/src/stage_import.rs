@@ -11,7 +11,7 @@ use crate::db::{PgConnection, PgPool, Row};
 use crate::error::{ApiError, ApiResult};
 use wms_contract::{JointStage, JointStageStateDto};
 use wms_core::imports::stage_import::StageImportParseResult;
-use wms_core::{can_record, summarize_states};
+use wms_core::{JointStageSummary, can_record, derive_flow_states};
 
 fn refused(message: &str) -> ApiError {
     ApiError::import_failed(message, std::collections::BTreeMap::new())
@@ -95,11 +95,14 @@ pub async fn import_stages(
         return Err(refused(error));
     }
     if !parsed.issues.is_empty() {
-        let rows = parsed
-            .issues
-            .iter()
-            .map(|issue| (issue.source_row.to_string(), issue.message.clone()))
-            .collect();
+        let mut rows = std::collections::BTreeMap::<String, String>::new();
+        for issue in &parsed.issues {
+            let messages = rows.entry(issue.source_row.to_string()).or_default();
+            if !messages.is_empty() {
+                messages.push(' ');
+            }
+            messages.push_str(&issue.message);
+        }
         return Err(ApiError::import_failed(
             "The workbook was refused; fix the named rows and import again.",
             rows,
@@ -137,7 +140,14 @@ pub async fn import_stages(
             Some(states) => states.clone(),
             None => derived_states(&mut tx, project.id, drawing, joint).await?,
         };
-        let summary = summarize_states(&states);
+        let flow = derive_flow_states(&states);
+        // An imported workbook keeps its existing Passed/Failed contract.
+        // Use the live pipeline frontier, including Welding hand-overs.
+        let summary = JointStageSummary {
+            current_stage: flow.current_stage,
+            all_passed: flow.all_passed,
+            any_failed: flow.any_failed,
+        };
         if let Err(message) = can_record(row.stage, row.status, &summary) {
             tx.rollback().await.ok();
             let mut rows = std::collections::BTreeMap::new();
@@ -220,12 +230,17 @@ pub async fn import_stages(
         ));
         inserted += 1;
         let mut states = states;
+        let next_event = states
+            .iter()
+            .filter_map(|state| state.last_event_id)
+            .max()
+            .unwrap_or(0)
+            + 1;
         states.push(JointStageStateDto {
             stage: row.stage,
             status: row.status,
-            // The simulated row has no server id yet; the import still uses the
-            // order-free `can_record` rule, so the id is not consulted here.
-            last_event_id: None,
+            // A later workbook row must see this event after the stored events.
+            last_event_id: Some(next_event),
             event_date: Some(event_date),
             welder_name: row.welder_name.clone(),
             notes: row.notes.clone(),

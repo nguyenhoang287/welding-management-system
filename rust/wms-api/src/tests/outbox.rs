@@ -292,6 +292,83 @@ async fn a_retryable_http_failure_holds_back_the_same_row() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test]
+async fn a_due_retry_sends_before_the_next_edit_on_the_same_resource() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::clone(&seen);
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.windows(4).any(|end| end == b"\r\n\r\n") {
+                let mut buf = [0; 512];
+                let len = socket.read(&mut buf).unwrap();
+                assert!(len > 0);
+                bytes.extend_from_slice(&buf[..len]);
+            }
+            let header = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            let key = header
+                .lines()
+                .find_map(|line| line.strip_prefix("idempotency-key: "))
+                .unwrap();
+            requests.lock().unwrap().push(key.to_string());
+            socket
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
+    });
+    let api = WmsApi::new(&format!("http://{addr}")).unwrap();
+    let store = wms_storage::SqliteStore::open_in_memory().unwrap();
+    let now = chrono::Utc::now();
+    for (id, status, attempts, next_retry_at) in [
+        (
+            "old",
+            wms_sync::OutboxStatus::Failed,
+            1,
+            Some(now - chrono::Duration::seconds(1)),
+        ),
+        ("new", wms_sync::OutboxStatus::Pending, 0, None),
+    ] {
+        store
+            .enqueue(wms_sync::OutboxEntry {
+                id: id.into(),
+                origin: Some(api.origin()),
+                resource_key: "joint:1".into(),
+                method: "PATCH".into(),
+                path: "/api/v1/welders/1".into(),
+                project_code: None,
+                headers: [("Idempotency-Key".into(), format!("key-{id}"))]
+                    .into_iter()
+                    .collect(),
+                body: b"{}".to_vec(),
+                status,
+                attempts,
+                next_retry_at,
+                last_error: None,
+                conflict_json: None,
+                created_at: if id == "old" {
+                    now - chrono::Duration::seconds(2)
+                } else {
+                    now
+                },
+            })
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(api.drain_outbox(&store).await.unwrap(), 2);
+    server.join().unwrap();
+    assert_eq!(seen.lock().unwrap().as_slice(), ["key-old", "key-new"]);
+    assert!(store.pending().await.unwrap().is_empty());
+}
+
 /// Both 409s reach the queue; only a version conflict may open "keep mine".
 #[tokio::test]
 async fn idempotency_reuse_is_parked_as_refused_not_as_a_version_conflict() {

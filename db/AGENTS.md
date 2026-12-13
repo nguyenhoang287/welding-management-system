@@ -14,6 +14,9 @@
 3. SQL trong repository phải bind giá trị và đọc theo tên cột. Timestamp dùng `timestamptz` UTC, ngày thuần dùng `date` / `chrono::NaiveDate`, số đo dùng `numeric` / `Decimal`. Kiểm tra phạm vi org, soft delete, index và khóa ngoại khi thêm truy vấn.
 4. Đối chiếu [quyền dự án](migrations/0006_project_roles.sql), [phân tách org](migrations/0021_org_boundary.sql) và [quy tắc nghiệp vụ](../rust/wms-core/AGENTS.md) khi liên quan. [0042](migrations/0042_drop_deprecated_tables.sql) đã bỏ `item`, `item_activity`, `weld_event`, `ndt_result`, `quality_event`. Dùng `joint`, `weld_map_row`, `joint_stage_event`, `qc_inspection_result` và `qc_repair` cho dữ liệu hiện hành.
 
+Migration 0042 không được tự động áp dụng khi còn bản ghi hoặc liên kết NDT cũ.
+Xem [hướng dẫn nâng cấp 0042](../docs/upgrade-0042.md) trước khi nâng cấp DB có dữ liệu.
+
 ## Xác minh
 
 - Chỉ dùng DB thử đã xác định. `WMS_ENABLE_WRITES=false` điều khiển route nghiệp vụ. Server vẫn áp migration khi khởi động.

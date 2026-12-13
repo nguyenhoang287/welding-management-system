@@ -160,18 +160,13 @@ pub fn parse(grid: &Grid) -> StageImportParseResult {
     let mut issues = Vec::new();
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut started = false;
     for row in grid.rows.iter().skip(header_row + 1) {
         let blank = mapped.iter().all(|column| {
             ImportCells::text(row.cells.get(*column).and_then(|cell| cell.as_ref())).is_empty()
         });
         if blank {
-            if started {
-                break;
-            }
             continue;
         }
-        started = true;
         let source_row = row.source_row;
         let drawing = read(&row.cells, "weldMapDrawingNo");
         let joint = read(&row.cells, "jointNo");
@@ -179,7 +174,13 @@ pub fn parse(grid: &Grid) -> StageImportParseResult {
         let status_text = read(&row.cells, "status");
         let stage = canonical_stage(&stage_text);
         let status = canonical_status(&status_text);
-        if !stage_text.is_empty() && stage.is_none() {
+        if stage_text.is_empty() {
+            issues.push(ImportRowIssue::new(
+                source_row,
+                "stage",
+                "Stage is required.",
+            ));
+        } else if stage.is_none() {
             issues.push(ImportRowIssue::new(
                 source_row,
                 "stage",
@@ -193,7 +194,13 @@ pub fn parse(grid: &Grid) -> StageImportParseResult {
                 ),
             ));
         }
-        if !status_text.is_empty() && status.is_none() {
+        if status_text.is_empty() {
+            issues.push(ImportRowIssue::new(
+                source_row,
+                "status",
+                "Result is required.",
+            ));
+        } else if status.is_none() {
             issues.push(ImportRowIssue::new(
                 source_row,
                 "status",
@@ -250,5 +257,41 @@ pub fn parse(grid: &Grid) -> StageImportParseResult {
         issues,
         warnings,
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imports::GridRow;
+
+    #[test]
+    fn rows_missing_a_verdict_field_are_reported_even_after_a_blank_row() {
+        let row = |source_row, values: &[&str]| GridRow {
+            source_row,
+            cells: values
+                .iter()
+                .map(|value| (!value.is_empty()).then(|| (*value).to_string()))
+                .collect(),
+        };
+        let parsed = parse(&Grid {
+            sheet_name: "Stage".into(),
+            rows: vec![
+                row(1, &["Weld map drawing", "Joint no", "Stage", "Result"]),
+                row(2, &["DRAW-1", "001", "Cutting", "Passed"]),
+                row(3, &[]),
+                row(4, &["DRAW-1", "002", "", "Passed"]),
+                row(5, &["DRAW-1", "003", "Cutting", ""]),
+            ],
+        });
+        assert_eq!(parsed.rows.len(), 1, "{parsed:?}");
+        assert!(!parsed.can_commit());
+        assert_eq!(
+            parsed.issues,
+            [
+                ImportRowIssue::new(4, "stage", "Stage is required."),
+                ImportRowIssue::new(5, "status", "Result is required."),
+            ]
+        );
     }
 }

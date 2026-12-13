@@ -234,10 +234,10 @@ pub fn WeldMap(
         loading.set(true);
         spawn(async move {
             let fresh = client.weld_map(&code, 1, PAGE_SIZE).await;
-            let key = wms_sync::cache_keys::key_for(
-                &weld_map_path(&code),
-                Some(&format!("page=1&pageSize={PAGE_SIZE}")),
-            );
+            let key = client.cache_key(&format!(
+                "{}?page=1&pageSize={PAGE_SIZE}",
+                weld_map_path(&code)
+            ));
             let page = match fresh {
                 Ok(page) => {
                     if let Ok(bytes) = serde_json::to_vec(&page) {

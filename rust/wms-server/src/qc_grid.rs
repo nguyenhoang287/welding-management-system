@@ -145,6 +145,18 @@ fn project_row(kind: GridKind, joint: &JointFacts, tz: chrono_tz::Tz) -> DataCon
         }
         values.insert(column.key.to_string(), value);
     }
+    if kind == GridKind::Ndt {
+        // A report dialog needs the requirement context even when a workbook
+        // does not render these values as separate columns.
+        for prefix in ["lam", "ut", "paut", "rt", "mt", "pt", "mtag"] {
+            for suffix in ["Flag", "Percent"] {
+                let key = format!("{prefix}{suffix}");
+                if let Some(value) = source.values.get(&key) {
+                    values.insert(key, value.clone());
+                }
+            }
+        }
+    }
     DataControlRowDto {
         weld_map_id: source.weld_map_id,
         drawing_no: source.drawing_no,

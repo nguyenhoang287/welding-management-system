@@ -3,14 +3,14 @@ use super::*;
 // -------------------------------------------------------------------- rows
 
 pub(super) const INSPECTION_SELECT: &str = "i.id, i.request_id, i.project_id, i.weld_map_drawing_no, \
-     i.joint_no, i.method, i.request_date, i.request_no, i.coverage_percent, \
+     i.joint_no, i.method, i.request_date, i.request_no, COALESCE(r.amended_coverage, i.coverage_percent) AS coverage_percent, \
      COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no, \
      r.acceptance_standard, r.acceptance_clause, \
      COALESCE(r.inspector, i.inspector) AS inspector, \
      r.notes AS result_notes, i.notes, r.id AS result_inspection_id, i.repair_id, \
      i.created_at, i.created_by, u.display_name AS created_by_name \
      FROM qc_inspection i \
-     LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id \
+     LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id \
      LEFT JOIN app_user u ON u.id = i.created_by";
 
 #[derive(Debug, Clone)]

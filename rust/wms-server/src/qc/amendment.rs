@@ -44,6 +44,18 @@ async fn check_decided_dependents(
     drawing: &str,
     joint: &str,
 ) -> ApiResult<()> {
+    // Serialize with job approval so an applied correction cannot slip into
+    // the interval between approving the live evidence and freezing its snapshot.
+    crate::db::query(
+        "SELECT id FROM weld_map_row WHERE project_id = $1 AND weld_map_drawing_no = $2::citext
+         AND joint_no = $3::citext ORDER BY id FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .fetch_all(&mut *tx)
+    .await?;
+
     let approved = crate::db::query_scalar::<_, bool>(
         "SELECT EXISTS (
              SELECT 1 FROM qc_job_approval j
@@ -74,7 +86,7 @@ async fn check_decided_dependents(
         "SELECT EXISTS (
              SELECT 1 FROM qc_repair rp
              LEFT JOIN qc_inspection ri ON ri.id = rp.reexam_inspection_id
-             LEFT JOIN qc_inspection_result rr ON rr.id = ri.result_inspection_id
+             LEFT JOIN qc_inspection_effective_result rr ON rr.id = ri.result_inspection_id
              WHERE rp.project_id = $1 AND rp.weld_map_drawing_no = $2::citext
                AND rp.joint_no = $3::citext
                AND (rp.reexam_inspection_id IS NULL
@@ -137,12 +149,13 @@ pub(crate) async fn propose(
     }
     let mut tx = pool.begin().await?;
     let row = crate::db::query(
-        "SELECT i.id AS inspection_id, i.coverage_percent, i.inspector_user_id,
+        "SELECT i.id AS inspection_id, COALESCE(r.amended_coverage, i.coverage_percent) AS coverage_percent,
+                COALESCE(r.inspector_user_id, i.inspector_user_id) AS inspector_user_id,
                 i.weld_map_drawing_no, i.joint_no,
                 r.id AS result_id, r.result, r.report_no, r.inspection_date,
                 r.acceptance_standard, r.acceptance_clause, r.inspector, r.notes
          FROM qc_inspection i
-         JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          WHERE i.id = $1 AND i.project_id = $2
          FOR UPDATE OF i",
     )
@@ -204,11 +217,13 @@ pub(crate) async fn propose(
     // inspector account once so the applied value stays readable.
     let inspector_name = match request.inspector_user_id {
         Some(id) => {
-            let name: Option<String> =
-                crate::db::query_scalar("SELECT username FROM app_user WHERE id = $1")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let name: Option<String> = crate::db::query_scalar(
+                "SELECT username FROM app_user WHERE id = $1 AND org_id = $2 AND is_active",
+            )
+            .bind(id)
+            .bind(project.org_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             Some(name.ok_or_else(|| ApiError::invalid("inspectorUserId", "Unknown user."))?)
         }
         None => None,
@@ -224,7 +239,7 @@ pub(crate) async fn propose(
         "inspector": inspector_name
             .or_else(|| text(Some(&before), "inspector")),
         "inspectorUserId": request.inspector_user_id
-            .or_else(|| text(Some(&before), "inspectorUserId").and_then(|v| v.parse::<i64>().ok())),
+            .or_else(|| before.get("inspectorUserId").and_then(serde_json::Value::as_i64)),
         "notes": request.notes.clone().or_else(|| text(Some(&before), "notes")),
         "coveragePercent": coverage.map(|value| value.to_string()),
     });

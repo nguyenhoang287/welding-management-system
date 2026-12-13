@@ -420,7 +420,7 @@ async fn run() -> core::Result<()> {
             db.migrate()?;
             let service = ManagerService::new(db, data_dir, session)?;
             let matches = service.verify_backup(&args.backup)?;
-            output.success("verify", serde_json::json!({ "matches": matches }))
+            output.backup_verification(matches)
         }
         Command::Backups | Command::Audit(_) | Command::Admins(_) => {
             let session = load_session(&data_dir, database_url.as_deref())?;
@@ -570,6 +570,25 @@ struct Output {
     json: bool,
 }
 impl Output {
+    fn backup_verification(&self, matches: bool) -> Result<()> {
+        if matches {
+            return self.success("verify", serde_json::json!({ "matches": true }));
+        }
+        let message = "Backup checksum does not match.";
+        if self.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": false,
+                    "action": "verify",
+                    "data": {"matches": false},
+                    "error": message
+                }))?
+            );
+        }
+        Err(message.into())
+    }
+
     fn success<T: Serialize>(&self, action: &str, value: T) -> Result<()> {
         let value = serde_json::to_value(value)?;
         if self.json {

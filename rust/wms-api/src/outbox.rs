@@ -5,10 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, from_value};
 use uuid::Uuid;
 
-use crate::{
-    ApiFailure, CachedRead, DRAIN_CONCURRENCY, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES,
-    MAX_CACHED_PAYLOAD_BYTES, WmsApi, WriteOutcome, project_from_path,
-};
+use crate::{ApiFailure, CachedRead, DRAIN_CONCURRENCY, WmsApi, WriteOutcome, project_from_path};
 
 impl WmsApi {
     pub fn origin(&self) -> wms_sync::ServerOrigin {
@@ -37,8 +34,8 @@ impl WmsApi {
     /// - conflict (409 with a version body): stop for user resolution.
     /// - refused (400/403/422...): permanent failure, show why and stop.
     ///
-    /// An entry that is not pending holds back later entries with the same
-    /// resource key. Independent rows drain concurrently up to [`DRAIN_CONCURRENCY`].
+    /// A blocked head holds back later edits to the same resource.
+    /// Independent rows drain concurrently up to [`DRAIN_CONCURRENCY`].
     pub async fn drain_outbox(&self, store: &dyn wms_sync::SyncStore) -> Result<usize, ApiFailure> {
         // The production screen, QC form and Waiting screen can all decide to
         // drain at once. Sending the same entry twice is safe only because of the
@@ -67,34 +64,18 @@ impl WmsApi {
         }
         pending.retain(|entry| entry.origin.as_ref() == Some(&origin));
 
-        // Resource keys that must not be sent past. Collected on every pass rather
-        // than only for entries whose failure this loop saw: a queue restored from
-        // disk carries conflicts from a previous run, and they block just the same.
-        // Retryable entries also block until their backoff expires.
-        let blocked: std::collections::BTreeSet<String> = pending
-            .iter()
-            .filter(|entry| {
-                wms_sync::rules::blocks_following(entry.status)
-                    || (entry.status == wms_sync::OutboxStatus::Failed
-                        && entry
-                            .next_retry_at
-                            .is_some_and(|at| at > chrono::Utc::now()))
-            })
-            .map(|entry| entry.resource_key.clone())
-            .collect();
-
         // One chain per resource key, in queue order. A chain is sent strictly in
         // sequence; chains are independent of each other.
         let mut chains: Vec<Vec<wms_sync::OutboxEntry>> = Vec::new();
         let mut chain_of: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        let mut stopped = blocked;
+        let mut stopped = std::collections::BTreeSet::new();
         let now = chrono::Utc::now();
         for entry in pending {
             if stopped.contains(&entry.resource_key) {
                 continue;
             }
-            if entry.next_retry_at.is_some_and(|at| at > now) {
+            if !wms_sync::rules::ready_to_claim(&entry, now) {
                 stopped.insert(entry.resource_key.clone());
                 continue;
             }
@@ -141,26 +122,42 @@ impl WmsApi {
             if transport_stopped.load(Ordering::SeqCst) {
                 break;
             }
-            store
-                .mark_sending(&entry.id)
-                .await
+            let method = Method::from_bytes(entry.method.as_bytes())
                 .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
+            if !store
+                .claim_sending(&entry, chrono::Utc::now())
+                .await
+                .map_err(|e| ApiFailure::Invalid(e.to_string()))?
+            {
+                break;
+            }
             let body = if entry.body.is_empty() {
                 None
             } else {
                 Some(entry.body)
             };
-            let result = self
-                .send_with_refresh(
-                    Method::from_bytes(entry.method.as_bytes())
-                        .map_err(|e| ApiFailure::Invalid(e.to_string()))?,
+            // Do not outlive the storage claim, even when waiting for token refresh.
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                self.send_with_refresh(
+                    method,
                     &entry.path,
                     body,
                     entry.headers.get("Idempotency-Key").cloned(),
-                )
-                .await;
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ApiFailure::Invalid(
+                    "Sending the queued change timed out.".into(),
+                ))
+            });
             match result {
                 Ok(_) => {
+                    store
+                        .mark_sent(&entry.id)
+                        .await
+                        .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
                     self.invalidate_write(
                         store,
                         &entry.method,
@@ -168,10 +165,6 @@ impl WmsApi {
                         entry.project_code.as_deref(),
                     )
                     .await?;
-                    store
-                        .mark_sent(&entry.id)
-                        .await
-                        .map_err(|e| ApiFailure::Invalid(e.to_string()))?;
                     sent.fetch_add(1, Ordering::SeqCst);
                 }
                 Err(failure) => {
@@ -212,7 +205,7 @@ impl WmsApi {
                         break;
                     }
                     if (status.is_none() || status.is_some_and(wms_sync::rules::is_retryable))
-                        && !wms_sync::rules::exhausted(entry.attempts)
+                        && !wms_sync::rules::exhausted(entry.attempts.saturating_add(1))
                     {
                         let delay = wms_sync::rules::next_attempt_delay(entry.attempts);
                         let retry = chrono::Utc::now()
@@ -261,32 +254,15 @@ impl WmsApi {
         match self.get::<T>(path).await {
             Ok(data) => {
                 let bytes = serde_json::to_vec(&data)?;
-                // Cache limits are an availability concern, not a reason to lose a
-                // successful server answer. Eviction below keeps the store bounded.
-                let fetched_at = chrono::Utc::now();
-                if bytes.len() <= MAX_CACHED_PAYLOAD_BYTES
-                    && let Err(error) = store
-                        .cache_put(wms_sync::CachedResponse {
-                            resource_key: key.clone(),
-                            body: bytes,
-                            fetched_at,
-                        })
-                        .await
-                {
-                    let _ = self.prune_cache(store).await;
-                    if let Err(second) = store
-                        .cache_put(wms_sync::CachedResponse {
-                            resource_key: key,
-                            body: serde_json::to_vec(&data)?,
-                            fetched_at,
-                        })
-                        .await
-                    {
-                        return Err(ApiFailure::Invalid(format!(
-                            "The response could not be cached ({error}); retry also failed ({second})."
-                        )));
-                    }
-                }
+                // A cache failure must not hide a successful live read. The
+                // storage layer applies the same limits to every writer.
+                let _ = store
+                    .cache_put(wms_sync::CachedResponse {
+                        resource_key: key,
+                        body: bytes,
+                        fetched_at: chrono::Utc::now(),
+                    })
+                    .await;
                 Ok(CachedRead::live(data))
             }
             Err(failure) if failure.is_offline() => {
@@ -449,19 +425,19 @@ impl WmsApi {
         // The server's version won, so every cached read of that row is stale in
         // the other direction: the screen must not keep showing the edit that was
         // just thrown away.
-        let project = entry
-            .project_code
-            .clone()
-            .or_else(|| project_from_path(&entry.path));
-        for prefix in
-            wms_sync::cache_keys::invalidate_for(&entry.method, &entry.path, project.as_deref())
-        {
-            let _ = store.cache_drop_prefix(&prefix).await;
-        }
+        let _ = self
+            .invalidate_write(
+                store,
+                &entry.method,
+                &entry.path,
+                entry.project_code.as_deref(),
+            )
+            .await;
         Ok(true)
     }
 
-    fn cache_key(&self, path: &str) -> String {
+    /// The server-scoped key that outbox writes and pull invalidation use.
+    pub fn cache_key(&self, path: &str) -> String {
         wms_sync::origin::scoped_cache_key(&self.origin(), &wms_sync::origin::request_key(path))
     }
 
@@ -506,15 +482,6 @@ impl WmsApi {
                         .get("Idempotency-Key")
                         .is_some_and(|saved| saved == key)
             }))
-    }
-
-    /// Keeps the documented 300-entry/40 MiB cache envelope. SQLite does the
-    /// eviction in one transaction so a concurrent writer cannot exceed both.
-    async fn prune_cache(&self, store: &dyn wms_sync::SyncStore) -> Result<(), ApiFailure> {
-        store
-            .cache_prune(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES)
-            .await
-            .map_err(|error| ApiFailure::Invalid(error.to_string()))
     }
 }
 

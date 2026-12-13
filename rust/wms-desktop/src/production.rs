@@ -73,10 +73,10 @@ pub fn Production(
         loading.set(true);
         spawn(async move {
             let fresh = client.production(&code, 1, PAGE_SIZE).await;
-            let key = wms_sync::cache_keys::key_for(
-                &production_path(&code),
-                Some(&format!("page=1&pageSize={PAGE_SIZE}")),
-            );
+            let key = client.cache_key(&format!(
+                "{}?page=1&pageSize={PAGE_SIZE}",
+                production_path(&code)
+            ));
             let page = match fresh {
                 Ok(page) => {
                     if let Ok(bytes) = serde_json::to_vec(&page) {

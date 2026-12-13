@@ -162,7 +162,7 @@ async fn migrations_are_idempotent_and_leave_the_contract_schema() {
         assert!(second.is_empty(), "the migration ledger must be idempotent");
 
         let table_count: i64 = db::query_scalar(
-            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'",
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
         )
         .fetch_one(&pool)
         .await
@@ -205,6 +205,111 @@ async fn every_read_endpoint_keeps_its_public_shape() {
     drop(pool);
     database.cleanup().await;
     let _ = result.expect("read endpoint contract");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_0042_refuses_to_drop_existing_legacy_rows() {
+    let Some((_url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let result = std::panic::AssertUnwindSafe(async {
+        let migrations = scratch_migrations();
+        let boundary = migrations
+            .iter()
+            .position(|m| m.id.starts_with("0042_"))
+            .unwrap();
+        wms_server::migrations::apply(&pool, &migrations[..boundary])
+            .await
+            .unwrap();
+        let project = scratch_project(&pool).await;
+        db::query("INSERT INTO item(project_id, code, kind) VALUES ($1, 'LEGACY-1', 'Joint')")
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = wms_server::migrations::apply(&pool, &migrations)
+            .await
+            .expect_err("legacy records must stop the destructive migration");
+        assert!(matches!(
+            error,
+            wms_server::migrations::MigrationError::LegacyDataPresent
+        ));
+        let intact: i64 = db::query_scalar("SELECT count(*) FROM item WHERE code = 'LEGACY-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(intact, 1);
+        let applied: bool = db::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM schema_migration WHERE id LIKE '0042_%')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!applied);
+    })
+    .catch_unwind()
+    .await;
+    drop(pool);
+    database.cleanup().await;
+    result.expect("legacy upgrade guard");
+}
+
+async fn scratch_project(pool: &PgPool) -> i64 {
+    let org: i64 = db::query_scalar(
+        "INSERT INTO org(code, name) VALUES ('MIG', 'Migration fixture') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    db::query_scalar(
+        "INSERT INTO project(org_id, code, name, client, location, site, id_prefix, id_width, cert_no_prefix, cert_no_width)
+         VALUES ($1, 'MIG', 'Migration fixture', 'Client', 'Location', 'Site', 'J', 4, 'C', 5) RETURNING id"
+    ).bind(org).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn weld_map_wps_links_only_approved_revisions_and_flags_unknown_numbers() {
+    let Some((_url, database, pool)) = scratch().await else {
+        eprintln!("skip: WMS_TEST_CONNECTION is not set");
+        return;
+    };
+    let result = std::panic::AssertUnwindSafe(async {
+        wms_server::migrations::apply(&pool, &scratch_migrations()).await.unwrap();
+        let project = scratch_project(&pool).await;
+        let batch: i64 = db::query_scalar(
+            "INSERT INTO qac_import_batch(project_id, dataset_kind, source_name, source_sha256, source_sheet, project_code, row_count, mapping_revision)
+             VALUES ($1, 'WeldMap', 'fixture.xlsx', $2, 'Sheet1', 'MIG', 1, 'r1') RETURNING id"
+        ).bind(project).bind("0".repeat(64)).fetch_one(&pool).await.unwrap();
+        let document: i64 = db::query_scalar(
+            "INSERT INTO wps_document(project_id, wps_no) VALUES ($1, 'WPS-1') RETURNING id"
+        ).bind(project).fetch_one(&pool).await.unwrap();
+        let approved: i64 = db::query_scalar(
+            "INSERT INTO wps_revision(project_id, wps_document_id, revision, title, status)
+             VALUES ($1, $2, 'A', 'Approved revision', 'Approved') RETURNING id"
+        ).bind(project).bind(document).fetch_one(&pool).await.unwrap();
+        db::query(
+            "INSERT INTO wps_revision(project_id, wps_document_id, revision, title, status)
+             VALUES ($1, $2, 'B', 'New draft', 'Draft')"
+        ).bind(project).bind(document).execute(&pool).await.unwrap();
+        let row: i64 = db::query_scalar(
+            "INSERT INTO weld_map_row(project_id, weld_map_drawing_no, joint_no, piece_mark_no, batch_id, wps_no)
+             VALUES ($1, 'WM-1', 'J-1', 'P-1', $2, 'WPS-1') RETURNING id"
+        ).bind(project).bind(batch).fetch_one(&pool).await.unwrap();
+        let linked: (Option<i64>, bool) = db::query_as(
+            "SELECT wps_revision_id, wps_needs_review FROM joint WHERE project_id = $1"
+        ).bind(project).fetch_one(&pool).await.unwrap();
+        assert_eq!(linked, (Some(approved), false));
+        db::query("UPDATE weld_map_row SET wps_no = 'UNKNOWN' WHERE id = $1")
+            .bind(row).execute(&pool).await.unwrap();
+        let review: (Option<i64>, bool, String) = db::query_as(
+            "SELECT wps_revision_id, wps_needs_review, wps_no_raw FROM joint WHERE project_id = $1"
+        ).bind(project).fetch_one(&pool).await.unwrap();
+        assert_eq!(review, (None, true, "UNKNOWN".to_string()));
+    }).catch_unwind().await;
+    drop(pool);
+    database.cleanup().await;
+    result.expect("weld-map WPS projection");
 }
 
 async fn verify_read_contract(pool: &PgPool, database_url: &str) -> Result<(), String> {

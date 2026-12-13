@@ -49,18 +49,22 @@ pub fn PendingWrites(
     let mut entries = use_signal(Vec::<OutboxEntry>::new);
     let mut notice = use_signal(|| None::<String>);
     let mut reload = use_signal(|| 0u32);
+    let mut load_error = use_signal(|| None::<String>);
+    let mut discard_id = use_signal(|| None::<String>);
 
     let loader_store = store.read().clone();
     use_effect(move || {
         let _tick = reload();
         let store = loader_store.clone();
         spawn(async move {
-            // A store that cannot be read shows an empty queue rather than a stale
-            // one: claiming "nothing is waiting" is recoverable, showing entries
-            // that are no longer there is not.
-            let rows = store.pending().await.unwrap_or_default();
-            entries.set(rows.clone());
-            on_changed.call(QueueCounts::from_entries(&rows));
+            match store.pending().await {
+                Ok(rows) => {
+                    entries.set(rows.clone());
+                    on_changed.call(QueueCounts::from_entries(&rows));
+                    load_error.set(None);
+                }
+                Err(error) => load_error.set(Some(error.to_string())),
+            }
         });
     });
 
@@ -99,8 +103,7 @@ pub fn PendingWrites(
                                         Err(error) => on_error.call(error.to_string()),
                                     }
                                     reload += 1;
-                                    let rows = local.pending().await.unwrap_or_default();
-                                    on_changed.call(QueueCounts::from_entries(&rows));
+
                                 });
                             }
                         },
@@ -115,7 +118,9 @@ pub fn PendingWrites(
                     }
                 }
 
-                if entries.read().is_empty() {
+                if let Some(message) = load_error() {
+                    p { class: "field-error", role: "alert", "Could not read the queue: {message}" }
+                } else if entries.read().is_empty() {
                     div { class: "card",
                         crate::ui::EmptyState {
                             title: "Nothing is waiting".to_string(),
@@ -176,8 +181,6 @@ pub fn PendingWrites(
                                                                 Err(error) => on_error.call(error.to_string()),
                                                             }
                                                             reload += 1;
-                                                            let rows = local.pending().await.unwrap_or_default();
-                                                            on_changed.call(QueueCounts::from_entries(&rows));
                                                         });
                                                     }
                                                 },
@@ -205,8 +208,6 @@ pub fn PendingWrites(
                                                                 Err(error) => on_error.call(error.to_string()),
                                                             }
                                                             reload += 1;
-                                                            let rows = local.pending().await.unwrap_or_default();
-                                                            on_changed.call(QueueCounts::from_entries(&rows));
                                                         });
                                                     }
                                                 },
@@ -220,7 +221,6 @@ pub fn PendingWrites(
                                                         let client = api.read().clone();
                                                         let local = store.read().clone();
                                                         let on_error = on_error;
-                                                        let on_changed = on_changed;
                                                         let id = entry.id.clone();
                                                         move|_| {
                                                             let client = client.clone();
@@ -235,35 +235,45 @@ pub fn PendingWrites(
                                                                     on_error.call(error.to_string());
                                                                 }
                                                                 reload += 1;
-                                                                let rows = local.pending().await.unwrap_or_default();
-                                                                on_changed.call(QueueCounts::from_entries(&rows));
                                                             });
                                                         }
                                                     },
                                                     "Try again"
                                                 }
                                             }
-                                            button {
+                                            if entry.status != OutboxStatus::Sending {
+                                              if discard_id.read().as_deref() == Some(entry.id.as_str()) {
+                                              button {
                                                 class: "btn sm danger",
                                                 onclick:{
                                                     let local = store.read().clone();
                                                     let on_error = on_error;
-                                                    let on_changed = on_changed;
                                                     let id = entry.id.clone();
                                                     move|_| {
                                                         let local = local.clone();
                                                         let id = id.clone();
+                                                        discard_id.set(None);
                                                         spawn(async move {
                                                             if let Err(error) = local.discard(&id).await {
                                                                 on_error.call(error.to_string());
                                                             }
                                                             reload += 1;
-                                                            let rows = local.pending().await.unwrap_or_default();
-                                                            on_changed.call(QueueCounts::from_entries(&rows));
                                                         });
                                                     }
                                                 },
-                                                "Discard"
+                                                "Confirm discard"
+                                              }
+                                              button { class: "btn sm", onclick: move |_| discard_id.set(None), "Cancel" }
+                                              } else {
+                                                button {
+                                                    class: "btn sm danger",
+                                                    onclick: {
+                                                        let id = entry.id.clone();
+                                                        move |_| discard_id.set(Some(id.clone()))
+                                                    },
+                                                    "Discard"
+                                                }
+                                              }
                                             }
                                         }
                                     }

@@ -127,7 +127,7 @@ pub(super) async fn dashboard(
              ORDER BY e.weld_map_drawing_no, e.joint_no, e.stage, e.id DESC
          )
          SELECT j.weld_map_drawing_no, j.joint_no, j.piece_mark_no,
-                e.stage, e.status, e.event_date, e.notes, e.welder_name
+                e.id, e.stage, e.status, e.event_date, e.notes, e.welder_name
          FROM joint j
          LEFT JOIN ev e ON e.weld_map_drawing_no = j.weld_map_drawing_no
                       AND e.joint_no = j.joint_no
@@ -164,8 +164,7 @@ pub(super) async fn dashboard(
                     "Passed" => wms_contract::JointStageStatus::Passed,
                     _ => wms_contract::JointStageStatus::Failed,
                 },
-                // The dashboard only counts; the event id is not consulted here.
-                last_event_id: None,
+                last_event_id: row.get("id"),
                 event_date,
                 welder_name: row.get("welder_name"),
                 notes: row.get("notes"),
@@ -187,7 +186,7 @@ pub(super) async fn dashboard(
     let joint_states: Vec<DashboardJointState> = joints
         .into_iter()
         .map(|((drawing_no, joint_no), joint)| {
-            let summary = wms_core::summarize_states(&joint.stages);
+            let summary = wms_core::derive_flow_states(&joint.stages);
             DashboardJointState {
                 drawing_no,
                 joint_no,
@@ -229,7 +228,9 @@ pub(super) async fn dashboard(
                 .filter(|joint| {
                     joint.stages.iter().any(|state| {
                         state.stage == stage
-                            && state.status == wms_contract::JointStageStatus::Passed
+                            && (state.status == wms_contract::JointStageStatus::Passed
+                                || (!wms_core::judged(stage)
+                                    && state.status == wms_contract::JointStageStatus::Submitted))
                     })
                 })
                 .count() as i64;
@@ -321,7 +322,7 @@ pub(super) struct DashboardJointState {
     piece_mark_no: Option<String>,
     stages: Vec<wms_contract::JointStageStateDto>,
     last_activity: Option<chrono::NaiveDate>,
-    summary: wms_core::JointStageSummary,
+    summary: wms_core::JointFlow,
 }
 
 pub(super) fn is_stalled(last: Option<chrono::NaiveDate>, today: chrono::NaiveDate) -> bool {

@@ -24,7 +24,7 @@ pub(crate) async fn evidence_rows(
     } = query;
     let rows = crate::db::query(
         "SELECT i.request_id, i.weld_map_drawing_no, i.joint_no, i.method,
-                i.request_date, i.request_no, i.coverage_percent,
+                i.request_date, i.request_no, COALESCE(r.amended_coverage, i.coverage_percent) AS coverage_percent,
                 COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no,
                 r.acceptance_standard, r.acceptance_clause,
                 COALESCE(r.inspector, i.inspector) AS inspector,
@@ -37,7 +37,7 @@ pub(crate) async fn evidence_rows(
                 rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
                 rp.wps_revision_id, wd.wps_no, rp.certificate_id
          FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          LEFT JOIN qc_repair rp ON rp.result_id = r.id
          LEFT JOIN welder w ON w.id = rp.welder_id
          LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id
@@ -81,7 +81,7 @@ pub(super) async fn evidence_rows_for_targets(
     let joints: Vec<&str> = targets.iter().map(|(_, joint, _)| joint.as_str()).collect();
     let rows = crate::db::query(
         "SELECT i.request_id, i.weld_map_drawing_no, i.joint_no, i.method,
-                i.request_date, i.request_no, i.coverage_percent,
+                i.request_date, i.request_no, COALESCE(r.amended_coverage, i.coverage_percent) AS coverage_percent,
                 COALESCE(r.result, 'Pending') AS result, r.inspection_date, r.report_no,
                 r.acceptance_standard, r.acceptance_clause,
                 COALESCE(r.inspector, i.inspector) AS inspector,
@@ -94,7 +94,7 @@ pub(super) async fn evidence_rows_for_targets(
                 rp.id AS repair_id, rp.welder_id, w.name AS welder_name,
                 rp.wps_revision_id, wd.wps_no, rp.certificate_id
          FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          LEFT JOIN qc_repair rp ON rp.result_id = r.id
          LEFT JOIN welder w ON w.id = rp.welder_id
          LEFT JOIN wps_revision rev ON rev.id = rp.wps_revision_id

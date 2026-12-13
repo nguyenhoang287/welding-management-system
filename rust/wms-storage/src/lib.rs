@@ -211,16 +211,35 @@ impl SyncStore for SqliteStore {
         rows.collect::<Result<Vec<_>, _>>().db()
     }
 
-    async fn mark_sending(&self, id: &str) -> Result<(), StorageFailure> {
-        self.connection
+    async fn claim_sending(
+        &self,
+        entry: &OutboxEntry,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<bool, StorageFailure> {
+        if !wms_sync::rules::ready_to_claim(entry, now) {
+            return Ok(false);
+        }
+        // A discarded/requeued snapshot must never start HTTP. A lease also
+        // allows recovery if the process exits before recording the outcome.
+        let lease = (now + chrono::Duration::minutes(5)).to_rfc3339();
+        let updated = self
+            .connection
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
             .execute(
-                "UPDATE outbox SET status='sending', attempts=attempts+1 WHERE id=?1",
-                [id],
+                "UPDATE outbox SET status='sending', attempts=attempts+1, next_retry_at=?6 \
+                 WHERE id=?1 AND status=?2 AND attempts=?3 AND next_retry_at IS ?4 AND body=?5",
+                params![
+                    entry.id,
+                    status_name(entry.status),
+                    entry.attempts,
+                    entry.next_retry_at.map(|at| at.to_rfc3339()),
+                    entry.body,
+                    lease
+                ],
             )
             .db()?;
-        Ok(())
+        Ok(updated == 1)
     }
 
     async fn mark_sent(&self, id: &str) -> Result<(), StorageFailure> {
@@ -257,7 +276,7 @@ impl SyncStore for SqliteStore {
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
             .execute(
-                "UPDATE outbox SET status='pending', next_retry_at=NULL WHERE id=?1",
+                "UPDATE outbox SET status='pending', attempts=0, next_retry_at=NULL WHERE id=?1 AND status='failed'",
                 params![id],
             )
             .db()?;
@@ -288,7 +307,7 @@ impl SyncStore for SqliteStore {
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
             .execute(
-                "UPDATE outbox SET body=?2, status='pending', attempts=0, next_retry_at=NULL, last_error=NULL, conflict_json=NULL WHERE id=?1",
+                "UPDATE outbox SET body=?2, status='pending', attempts=0, next_retry_at=NULL, last_error=NULL, conflict_json=NULL WHERE id=?1 AND status='conflict'",
                 params![id, body],
             )
             .db()?;
@@ -296,11 +315,20 @@ impl SyncStore for SqliteStore {
     }
 
     async fn discard(&self, id: &str) -> Result<(), StorageFailure> {
-        self.connection
+        let removed = self
+            .connection
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
-            .execute("DELETE FROM outbox WHERE id=?1", params![id])
+            .execute(
+                "DELETE FROM outbox WHERE id=?1 AND status IN ('pending','failed','conflict')",
+                params![id],
+            )
             .db()?;
+        if removed == 0 {
+            return Err(StorageFailure::Storage(
+                "The queued change is being sent, has already reached the server, or no longer exists.".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -337,19 +365,30 @@ impl SyncStore for SqliteStore {
     }
 
     async fn cache_put(&self, response: CachedResponse) -> Result<(), StorageFailure> {
-        self.connection
+        let mut connection = self
+            .connection
             .lock()
-            .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?
-            .execute(
+            .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
+        let transaction = connection.transaction().db()?;
+        if response.body.len() <= wms_sync::MAX_CACHED_PAYLOAD_BYTES {
+            transaction.execute(
                 "INSERT INTO cache(resource_key, body, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT(resource_key) DO UPDATE SET body=excluded.body, fetched_at=excluded.fetched_at",
-                params![
-                    response.resource_key,
-                    response.body,
-                    response.fetched_at.to_rfc3339()
-                ],
-            )
-            .db()?;
-        Ok(())
+                params![response.resource_key, response.body, response.fetched_at.to_rfc3339()],
+            ).db()?;
+        } else {
+            transaction
+                .execute(
+                    "DELETE FROM cache WHERE resource_key=?1",
+                    [response.resource_key],
+                )
+                .db()?;
+        }
+        prune_cache_tx(
+            &transaction,
+            wms_sync::MAX_CACHE_ENTRIES,
+            wms_sync::MAX_CACHE_BYTES,
+        )?;
+        transaction.commit().db()
     }
 
     async fn cache_drop_prefix(&self, prefix: &str) -> Result<usize, StorageFailure> {
@@ -387,27 +426,7 @@ impl SyncStore for SqliteStore {
             .lock()
             .map_err(|_| StorageFailure::Lock("SQLite mutex poisoned".into()))?;
         let transaction = connection.transaction().db()?;
-        let sizes: Vec<(String, i64)> = transaction
-            .prepare("SELECT resource_key, length(body) FROM cache ORDER BY fetched_at DESC")
-            .db()?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .db()?
-            .collect::<Result<Vec<_>, _>>()
-            .db()?;
-        let mut kept = 0usize;
-        let mut bytes = 0i64;
-        for (key, size) in sizes {
-            let keep = kept < max_entries
-                && bytes.saturating_add(size) <= i64::try_from(max_bytes).unwrap_or(i64::MAX);
-            if keep {
-                kept += 1;
-                bytes += size;
-            } else {
-                transaction
-                    .execute("DELETE FROM cache WHERE resource_key=?1", params![key])
-                    .db()?;
-            }
-        }
+        prune_cache_tx(&transaction, max_entries, max_bytes)?;
         transaction.commit().db()?;
         Ok(())
     }
@@ -446,6 +465,38 @@ impl SyncStore for SqliteStore {
             .db()?;
         Ok(())
     }
+}
+
+fn prune_cache_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<(), StorageFailure> {
+    let sizes: Vec<(String, i64)> = transaction
+        .prepare(
+            "SELECT resource_key, length(body) FROM cache ORDER BY fetched_at DESC, resource_key",
+        )
+        .db()?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .db()?
+        .collect::<Result<Vec<_>, _>>()
+        .db()?;
+    let mut kept = 0usize;
+    let mut bytes = 0i64;
+    for (key, size) in sizes {
+        let keep = size <= wms_sync::MAX_CACHED_PAYLOAD_BYTES as i64
+            && kept < max_entries
+            && bytes.saturating_add(size) <= i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        if keep {
+            kept += 1;
+            bytes += size;
+        } else {
+            transaction
+                .execute("DELETE FROM cache WHERE resource_key=?1", params![key])
+                .db()?;
+        }
+    }
+    Ok(())
 }
 
 fn status_name(status: OutboxStatus) -> &'static str {
@@ -644,6 +695,54 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_and_send_cannot_both_win_a_claim() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let pending = |id: &str| OutboxEntry {
+            id: id.into(),
+            origin: None,
+            resource_key: "K".into(),
+            method: "PATCH".into(),
+            path: "/api/v1/welders/7".into(),
+            project_code: None,
+            headers: Default::default(),
+            body: b"{}".to_vec(),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            next_retry_at: None,
+            last_error: None,
+            conflict_json: None,
+            created_at: now,
+        };
+
+        let removed = pending("removed");
+        store.enqueue(removed.clone()).await.unwrap();
+        store.discard(&removed.id).await.unwrap();
+        assert!(!store.claim_sending(&removed, now).await.unwrap());
+
+        let claimed = pending("claimed");
+        store.enqueue(claimed.clone()).await.unwrap();
+        assert!(store.claim_sending(&claimed, now).await.unwrap());
+        assert!(!store.claim_sending(&claimed, now).await.unwrap());
+        assert!(store.discard(&claimed.id).await.is_err());
+
+        let sent = pending("sent");
+        store.enqueue(sent.clone()).await.unwrap();
+        assert!(store.claim_sending(&sent, now).await.unwrap());
+        store.mark_sent(&sent.id).await.unwrap();
+        assert!(store.discard(&sent.id).await.is_err());
+
+        let in_flight = store.pending().await.unwrap().remove(0);
+        assert!(!store.claim_sending(&in_flight, now).await.unwrap());
+        assert!(
+            store
+                .claim_sending(&in_flight, now + chrono::Duration::minutes(6))
+                .await
+                .unwrap()
         );
     }
 

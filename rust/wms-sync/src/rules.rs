@@ -81,6 +81,18 @@ pub fn blocks_following(status: super::OutboxStatus) -> bool {
     status != super::OutboxStatus::Pending && status != super::OutboxStatus::Sending
 }
 
+/// Whether an entry at the head of its resource chain can be claimed now.
+/// Sending entries may be recovered when their claim expires or if an older
+/// client left them without a lease. Permanent failures require manual review.
+pub fn ready_to_claim(entry: &super::OutboxEntry, now: chrono::DateTime<chrono::Utc>) -> bool {
+    use super::OutboxStatus::*;
+    match entry.status {
+        Pending | Sending => entry.next_retry_at.is_none_or(|at| at <= now),
+        Failed => entry.next_retry_at.is_some_and(|at| at <= now) && !exhausted(entry.attempts),
+        Conflict => false,
+    }
+}
+
 /// The entry has been tried too many times — park it for review rather than try
 /// forever.
 pub fn exhausted(attempts: i32) -> bool {

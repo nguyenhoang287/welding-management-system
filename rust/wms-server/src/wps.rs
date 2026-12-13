@@ -154,9 +154,10 @@ pub async fn list(
         "SELECT d.id, d.wps_no, d.subcontractor, d.version,
                 r.id AS revision_id, r.revision, r.process, r.discipline,
                 r.status, r.notes AS remark,
-                (SELECT count(*) FROM wps_file wf WHERE wf.wps_revision_id = r.id) AS file_count,
+                (SELECT count(*) FROM wps_file wf WHERE wf.wps_revision_id = r.id AND wf.deleted_at IS NULL) AS file_count,
                 EXISTS (SELECT 1 FROM wps_file wf
-                        WHERE wf.wps_revision_id = r.id AND wf.kind = 'PrimaryPdf') AS has_primary_pdf
+                        WHERE wf.wps_revision_id = r.id AND wf.kind = 'PrimaryPdf'
+                          AND wf.deleted_at IS NULL) AS has_primary_pdf
          FROM wps_document d {REVISION_LATERAL} {LIST_FILTER}
          ORDER BY d.wps_no, d.id
          LIMIT $7 OFFSET $8"
@@ -232,12 +233,20 @@ pub(crate) async fn document_project(
 /// The full WPS document, WITHOUT a fence: callers resolve the project and
 /// permission first. Shared by the read route and the write responses.
 pub(crate) async fn load_document(pool: &crate::db::PgPool, id: i64) -> ApiResult<WpsDocumentDto> {
+    let mut connection = pool.acquire().await?;
+    load_document_in(&mut connection, id).await
+}
+
+async fn load_document_in(
+    connection: &mut crate::db::PgConnection,
+    id: i64,
+) -> ApiResult<WpsDocumentDto> {
     let head = crate::db::query(
         "SELECT id, wps_no, subcontractor, version
          FROM wps_document WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await?
     .ok_or_else(|| ApiError::not_found("No such WPS."))?;
 
@@ -247,7 +256,7 @@ pub(crate) async fn load_document(pool: &crate::db::PgPool, id: i64) -> ApiResul
          ORDER BY id"
     ))
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await?;
     let revision_ids: Vec<i64> = rows.iter().map(|row| row.get("id")).collect();
 
@@ -259,7 +268,7 @@ pub(crate) async fn load_document(pool: &crate::db::PgPool, id: i64) -> ApiResul
          ORDER BY wps_revision_id, id",
     )
     .bind(&revision_ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await?;
     let mut files: BTreeMap<i64, Vec<WpsFileDto>> = BTreeMap::new();
     for row in file_rows {
@@ -443,10 +452,11 @@ fn content_type_of(mime_type: Option<&str>) -> &'static str {
 /// Attach one file to a revision. The row and its audit entry commit together;
 /// the blob is written first, so a failed row leaves at most an unreferenced
 /// file (the store is content-addressed and garbage is never a lie).
-pub async fn upload_file(
+pub(crate) async fn upload_file(
     State(state): State<AppState>,
     NumericId(revision_id): NumericId,
     Extension(user): Extension<Option<CurrentUser>>,
+    claim: Option<Extension<crate::idempotency::ClaimedWrite>>,
     ApiQuery(query): ApiQuery<WpsFileQuery>,
     upload: ApiUpload,
 ) -> ApiResult<(axum::http::StatusCode, Json<WpsDocumentDto>)> {
@@ -469,7 +479,7 @@ pub async fn upload_file(
     if upload.content.is_empty() {
         return Err(ApiError::invalid("file", "The file is empty."));
     }
-    if upload.content.len() > 25 * 1024 * 1024 {
+    if upload.content.len() > MAX_WPS_FILE_BYTES {
         return Err(ApiError::payload_too_large());
     }
     let extension = extension_of(&upload.file_name);
@@ -537,12 +547,14 @@ pub async fn upload_file(
         user.id,
     )
     .await?;
+    let status = axum::http::StatusCode::CREATED;
+    let document = load_document_in(&mut tx, document_id).await?;
+    if let Some(Extension(claim)) = claim {
+        claim.complete_in(&mut tx, status, &document).await?;
+    }
     tx.commit().await?;
 
-    Ok((
-        axum::http::StatusCode::CREATED,
-        Json(load_document(&state.pool, document_id).await?),
-    ))
+    Ok((status, Json(document)))
 }
 
 /// Remove one file row. The blob stays: another row may address the same
@@ -627,6 +639,8 @@ pub async fn file_content(
         content_type_of(mime_type.as_deref()),
     ))
 }
+
+pub(crate) const MAX_WPS_FILE_BYTES: usize = 25 * 1024 * 1024;
 
 // ------------------------------------------------------------- joint links
 

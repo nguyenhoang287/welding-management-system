@@ -35,8 +35,8 @@ pub(super) async fn fetch_page<T>(
 where
     T: serde::de::DeserializeOwned + serde::Serialize,
 {
-    let key = wms_sync::cache_keys::key_for(base, Some(query));
     let path = format!("{base}?{query}");
+    let key = api.cache_key(&path);
     let fetched: Result<PagedResult<T>, ApiFailure> = api.get(&path).await;
     match fetched {
         Ok(page) => {

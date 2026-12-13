@@ -602,6 +602,39 @@ impl ManagerService {
                 pg_restore.display()
             )));
         }
+        let psql = &self.config.postgres.psql_path;
+        if !psql.is_file() {
+            return Err(Error::Message(format!(
+                "psql not found: {}",
+                psql.display()
+            )));
+        }
+        // decide_restore accepts only ASCII letters, digits and underscores.
+        // CREATE DATABASE (without any overwrite) is also the race-safe check
+        // that the target is fresh. A failed restore leaves that clone empty.
+        let create_sql = format!("CREATE DATABASE \"{target_database}\" TEMPLATE template0");
+        let mut create = Command::new(psql);
+        create
+            .args(wms_core::manager::config::postgres_connection_arguments(
+                &self.config.postgres,
+            ))
+            .args([
+                "--no-psqlrc",
+                "--no-password",
+                "--dbname",
+                "postgres",
+                "--set",
+                "ON_ERROR_STOP=1",
+                "--command",
+                &create_sql,
+            ])
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+        let create_status = run_tool(create, "psql (create clone)")?;
+        if !create_status.success() {
+            return Err(Error::Message(format!(
+                "Could not create new clone {target_database} ({create_status}). The target must not exist and the PostgreSQL user needs CREATEDB. Nothing was restored."
+            )));
+        }
         let mut command = Command::new(&pg_restore);
         command
             .args(wms_core::manager::config::postgres_connection_arguments(
@@ -610,6 +643,8 @@ impl ManagerService {
             .args([
                 "--no-owner",
                 "--exit-on-error",
+                "--single-transaction",
+                "--no-password",
                 "--dbname",
                 &target_database,
             ])

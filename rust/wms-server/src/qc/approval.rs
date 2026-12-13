@@ -1,5 +1,41 @@
 use super::*;
 
+fn evidence_covers_targets<'a>(
+    targets: impl IntoIterator<Item = (&'a str, &'a str)>,
+    evidence: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    use std::collections::BTreeSet;
+    fn keys<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> BTreeSet<(String, String)> {
+        pairs
+            .into_iter()
+            .map(|(drawing, joint)| (drawing.to_lowercase(), joint.to_lowercase()))
+            .collect()
+    }
+
+    let targets = keys(targets);
+    !targets.is_empty() && targets == keys(evidence)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::evidence_covers_targets;
+
+    #[test]
+    fn a_spool_needs_evidence_for_every_target_joint_and_no_other_joint() {
+        let targets = [("D01", "J01"), ("D01", "J02")];
+        assert!(!evidence_covers_targets(targets, [("D01", "J01")]));
+        assert!(!evidence_covers_targets(
+            targets,
+            [("D01", "J01"), ("D02", "J02")]
+        ));
+        assert!(evidence_covers_targets(
+            targets,
+            [("d01", "j02"), ("d01", "j01")]
+        ));
+        assert!(!evidence_covers_targets([], []));
+    }
+}
+
 fn map_job(row: crate::db::PgRow) -> JobRow {
     JobRow {
         id: row.get("id"),
@@ -107,7 +143,7 @@ async fn lock_joints_for_approval(
          JOIN unnest($2::citext[], $3::citext[]) AS w(weld_map_drawing_no, joint_no)
            ON m.weld_map_drawing_no = w.weld_map_drawing_no AND m.joint_no = w.joint_no
          WHERE m.project_id = $1
-         ORDER BY m.weld_map_drawing_no::text, m.joint_no::text
+         ORDER BY m.weld_map_drawing_no::text, m.joint_no::text, m.id
          FOR UPDATE OF m",
     )
     .bind(project_id)
@@ -334,6 +370,18 @@ pub async fn decide_job(
                 vec![line],
             ));
         }
+    }
+
+    let target_keys = targets
+        .iter()
+        .map(|(drawing, joint, _)| (drawing.as_str(), joint.as_str()));
+    let evidence_keys = decisions
+        .iter()
+        .map(|((drawing, joint), ..)| (drawing.as_str(), joint.as_str()));
+    if !evidence_covers_targets(target_keys, evidence_keys) {
+        return Err(ApiError::rejected_by_rule(
+            "QC evidence is required for every joint in the approval target.",
+        ));
     }
 
     let mut target_inputs = Vec::new();

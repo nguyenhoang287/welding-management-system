@@ -223,7 +223,7 @@ async fn load(pool: &PgPool, project_id: i64) -> ApiResult<BTreeMap<(String, Str
     let rows = crate::db::query(
         "SELECT i.weld_map_drawing_no, i.joint_no, i.method, r.result, r.report_no
          FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          WHERE i.project_id = $1 ORDER BY i.id",
     )
     .bind(project_id)

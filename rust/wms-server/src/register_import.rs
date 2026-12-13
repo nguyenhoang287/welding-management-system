@@ -560,8 +560,10 @@ pub async fn import_wps(
 
         // 2. The revision on that head.
         let existing_revision = crate::db::query(
-            "SELECT id, status FROM wps_revision
-             WHERE wps_document_id = $1 AND revision = $2::citext AND deleted_at IS NULL",
+            "SELECT id, status, title, issued_date, approval_date, effective_date
+             FROM wps_revision
+             WHERE wps_document_id = $1 AND revision = $2::citext AND deleted_at IS NULL
+             FOR UPDATE",
         )
         .bind(document_id)
         .bind(&row.revision)
@@ -571,13 +573,41 @@ pub async fn import_wps(
         if let Some(existing) = existing_revision {
             let status: String = existing.get("status");
             let revision_id: i64 = existing.get("id");
-            if status == wms_core::wps::WPS_STATUS_APPROVED {
+            if !wms_core::wps::can_edit(&status) {
                 row_errors.insert(
                     row.source_row.to_string(),
                     format!(
-                        "Revision {} is Approved; obsolete it or add a new revision instead.",
+                        "Revision {} is {status} and read-only; add a new revision instead.",
                         row.revision
                     ),
+                );
+                continue;
+            }
+
+            let old_title: String = existing.get("title");
+            let merged_date = |field: &str, column: &str, uploaded| {
+                if present(field) {
+                    uploaded
+                } else {
+                    existing.get(column)
+                }
+            };
+            let errors = wms_core::wps::revision_validate(wms_core::wps::WpsRevisionFields {
+                revision: Some(&row.revision),
+                title: if present("title") {
+                    row.title.as_deref()
+                } else {
+                    Some(&old_title)
+                },
+                status: row.status.as_deref().or(Some(&status)),
+                issued_date: merged_date("issuedDate", "issued_date", row.issued_date),
+                approval_date: merged_date("approvalDate", "approval_date", row.approval_date),
+                effective_date: merged_date("effectiveDate", "effective_date", row.effective_date),
+            });
+            if !errors.is_empty() {
+                row_errors.insert(
+                    row.source_row.to_string(),
+                    errors.into_values().collect::<Vec<_>>().join(" "),
                 );
                 continue;
             }
@@ -736,6 +766,21 @@ pub async fn import_wps(
                 );
                 continue;
             };
+            let errors = wms_core::wps::revision_validate(wms_core::wps::WpsRevisionFields {
+                revision: Some(&row.revision),
+                title: Some(&title),
+                status: row.status.as_deref(),
+                issued_date: row.issued_date,
+                approval_date: row.approval_date,
+                effective_date: row.effective_date,
+            });
+            if !errors.is_empty() {
+                row_errors.insert(
+                    row.source_row.to_string(),
+                    errors.into_values().collect::<Vec<_>>().join(" "),
+                );
+                continue;
+            }
             let doc = crate::db::query(
                 "INSERT INTO wps_revision
                     (project_id, wps_document_id, revision, title, discipline, standard_code,

@@ -22,7 +22,7 @@ pub(super) async fn joint_evidence(
                 (SELECT count(*)::int FROM qc_repair rp
                  WHERE rp.result_id = r.id
                    AND EXISTS (SELECT 1 FROM qc_inspection ri
-                               LEFT JOIN qc_inspection_result rr ON rr.inspection_id = ri.id
+                               LEFT JOIN qc_inspection_effective_result rr ON rr.inspection_id = ri.id
                                WHERE ri.id = rp.reexam_inspection_id
                                  AND COALESCE(rr.result, 'Pending') <> 'Accept')
                 ) AS pending_reexams,
@@ -33,7 +33,7 @@ pub(super) async fn joint_evidence(
                                WHERE ri.id = rp.reexam_inspection_id AND rr.result = 'Accept')
                 ) AS closed_repairs
          FROM qc_inspection i
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          WHERE i.project_id = $1 AND i.weld_map_drawing_no = $2::citext
            AND i.joint_no = $3::citext
          ORDER BY i.id",
@@ -133,7 +133,7 @@ pub(crate) async fn joint_evidence_batch(
                 (SELECT count(*)::int FROM qc_repair rp
                  WHERE rp.result_id = r.id
                    AND EXISTS (SELECT 1 FROM qc_inspection ri
-                               LEFT JOIN qc_inspection_result rr ON rr.inspection_id = ri.id
+                               LEFT JOIN qc_inspection_effective_result rr ON rr.inspection_id = ri.id
                                WHERE ri.id = rp.reexam_inspection_id
                                  AND COALESCE(rr.result, 'Pending') <> 'Accept')
                 ) AS pending_reexams,
@@ -148,7 +148,7 @@ pub(crate) async fn joint_evidence_batch(
            ON i.project_id = $1
           AND i.weld_map_drawing_no = t.drawing_no
           AND i.joint_no = t.joint_no
-         LEFT JOIN qc_inspection_result r ON r.id = i.result_inspection_id
+         LEFT JOIN qc_inspection_effective_result r ON r.id = i.result_inspection_id
          ORDER BY i.id",
     )
     .bind(project_id)

@@ -17,7 +17,7 @@ use wms_contract::PagedResult;
 use wms_contract::columns::{ColumnSpec, DATA_CONTROL_COLUMNS};
 use wms_contract::data_control::DataControlRowDto;
 use wms_storage::SqliteStore;
-use wms_sync::{CachedResponse, SyncStore, cache_keys};
+use wms_sync::{CachedResponse, SyncStore};
 
 use crate::qc_grid::QcGridKind;
 use crate::ui::{EmptyState, Forbidden, PageHead, SkeletonRows};
@@ -114,6 +114,35 @@ impl MasterGridKind {
     }
 }
 
+fn grid_query(term: &str, drawing: &str, status: &str) -> String {
+    let mut query = String::new();
+    for (name, value) in [
+        ("q", term.trim()),
+        ("drawingNo", drawing.trim()),
+        ("status", if status == "All" { "" } else { status }),
+    ] {
+        if !value.is_empty() {
+            query.push_str(&format!("&{name}={}", urlencoding::encode(value)));
+        }
+    }
+    query
+}
+
+fn grid_key(
+    client: &WmsApi,
+    kind: MasterGridKind,
+    code: &str,
+    page: i32,
+    size: i32,
+    query: &str,
+) -> String {
+    let path = format!(
+        "{}?page={page}&pageSize={size}{query}",
+        kind.cache_path(code)
+    );
+    client.cache_key(&path)
+}
+
 #[component]
 pub(crate) fn MasterGrid(
     kind: MasterGridKind,
@@ -128,6 +157,7 @@ pub(crate) fn MasterGrid(
     #[props(default)] on_pop_out: Option<EventHandler<()>>,
 ) -> Element {
     let mut rows = use_signal(Vec::<DataControlRowDto>::new);
+    let mut loaded_key = use_signal(|| None::<String>);
     let mut total = use_signal(|| 0i32);
     let mut loading = use_signal(|| true);
     let mut failure = use_signal(|| None::<Failure>);
@@ -163,25 +193,15 @@ pub(crate) fn MasterGrid(
         let load_generation = load_generation.clone();
         spawn(async move {
             loading.set(true);
-            let mut query = String::new();
-            if !term.trim().is_empty() {
-                query.push_str("&q=");
-                query.push_str(&urlencoding::encode(term.trim()));
-            }
-            if !drawing_no.trim().is_empty() {
-                query.push_str("&drawingNo=");
-                query.push_str(&urlencoding::encode(drawing_no.trim()));
-            }
-            if chosen_status != "All" {
-                query.push_str("&status=");
-                query.push_str(&urlencoding::encode(&chosen_status));
-            }
-            let path = kind.cache_path(&code);
-            let key = cache_keys::key_for(
-                &path,
-                Some(&format!(
-                    "page={current_page}&pageSize={current_page_size}{query}"
-                )),
+            failure.set(None);
+            let query = grid_query(&term, &drawing_no, &chosen_status);
+            let key = grid_key(
+                &client,
+                kind,
+                &code,
+                current_page,
+                current_page_size,
+                &query,
             );
             let result = match kind {
                 MasterGridKind::DataControl => {
@@ -215,18 +235,41 @@ pub(crate) fn MasterGrid(
                             })
                             .await;
                     }
-                    failure.set(None);
+                    if load_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
                     total.set(result.total);
                     rows.set(result.items);
+                    loaded_key.set(Some(key));
                 }
                 Err(error) if error.is_offline() => {
-                    failure.set(None);
-                    if let Ok(Some(cached)) = local.cache_get(&key).await
-                        && let Ok(result) =
-                            serde_json::from_slice::<PagedResult<DataControlRowDto>>(&cached.body)
-                    {
-                        total.set(result.total);
-                        rows.set(result.items);
+                    let cached = local.cache_get(&key).await;
+                    if load_generation.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    let cached = match cached {
+                        Ok(Some(value)) => {
+                            serde_json::from_slice::<PagedResult<DataControlRowDto>>(&value.body)
+                                .map_err(|_| "The saved copy could not be read.".to_string())
+                        }
+                        Ok(None) => Err(
+                            "The server is offline and there is no saved copy for these filters."
+                                .into(),
+                        ),
+                        Err(error) => Err(format!("Could not read the saved copy: {error}")),
+                    };
+                    match cached {
+                        Ok(result) => {
+                            total.set(result.total);
+                            rows.set(result.items);
+                            loaded_key.set(Some(key));
+                        }
+                        Err(message) => {
+                            loaded_key.set(None);
+                            rows.set(Vec::new());
+                            total.set(0);
+                            failure.set(Some(Failure::Server(message)));
+                        }
                     }
                 }
                 Err(error) => {
@@ -236,6 +279,7 @@ pub(crate) fn MasterGrid(
                         Failure::Server(error.to_string())
                     }));
                     on_error.call(error.to_string());
+                    loaded_key.set(None);
                     rows.set(Vec::new());
                     total.set(0);
                 }
@@ -257,7 +301,20 @@ pub(crate) fn MasterGrid(
         ("Not Complete".to_string(), "Not complete".to_string()),
     ];
     let failure_now = failure();
-    let rows_now = rows();
+    let visible_query = grid_query(&search_applied(), &drawing(), &status());
+    let visible_key = grid_key(
+        &api.read(),
+        kind,
+        &project_code,
+        page(),
+        page_size(),
+        &visible_query,
+    );
+    let rows_now = if loaded_key.read().as_deref() == Some(visible_key.as_str()) {
+        rows()
+    } else {
+        Vec::new()
+    };
     let active_cell = (sheet.active)();
     let window = sheet.window_for(row_window(), &rows_now, active_cell.as_ref());
 

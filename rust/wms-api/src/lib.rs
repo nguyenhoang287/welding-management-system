@@ -78,10 +78,6 @@ type SessionObserver = std::sync::Arc<dyn Fn(SessionTokens) + Send + Sync>;
 /// encrypted session and the user's local cache before showing sign-in again.
 pub type UnauthorizedObserver = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-pub(crate) const MAX_CACHED_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const MAX_CACHE_ENTRIES: usize = 300;
-pub(crate) const MAX_CACHE_BYTES: usize = 40 * 1024 * 1024;
-
 /// A server answer or an explicitly marked offline snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedRead<T> {

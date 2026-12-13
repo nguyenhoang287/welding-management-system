@@ -902,7 +902,8 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
         json!({
             "inspectionId": inspection_1,
             "reason": "correct the result note",
-            "notes": "amended by a checker"
+            "notes": "amended by a checker",
+            "coveragePercent": 75
         }),
     )
     .await;
@@ -942,6 +943,27 @@ async fn verify_contract(pool: &PgPool, url: &str) -> Result<(), ()> {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{applied:?}");
     assert_eq!(applied["data"]["status"], "Applied");
+    as_user(&current, admin.clone());
+
+    let (status, second, _) = send_json(
+        &app, "POST", &format!("{base}/amendments"),
+        json!({"inspectionId": inspection_1, "reason": "correct another note", "notes": "second correction"}),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED, "{second:?}");
+    let second_id = second["data"]["id"].as_i64().unwrap();
+    as_user(&current, checker.clone());
+    let (status, second_applied, _) = send_json(
+        &app,
+        "POST",
+        &format!("{base}/amendments/{second_id}:apply"),
+        json!({"note": "second check"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second_applied:?}");
+    let coverage: rust_decimal::Decimal = db::query_scalar(
+        "SELECT r.amended_coverage FROM qc_inspection_effective_result r WHERE r.inspection_id = $1"
+    ).bind(inspection_1).fetch_one(pool).await.unwrap();
+    assert_eq!(coverage, rust_decimal::Decimal::new(75, 0));
     as_user(&current, admin.clone());
 
     // ---------------------------------------------------------------- holds

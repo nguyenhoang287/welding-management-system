@@ -93,6 +93,7 @@ async fn upload(
     path: &str,
     file_name: &str,
     bytes: &[u8],
+    key: &str,
 ) -> (StatusCode, Value) {
     let boundary = "wps-test-boundary";
     let mut body = Vec::new();
@@ -111,7 +112,7 @@ async fn upload(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
         )
-        .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+        .header("idempotency-key", key)
         .header("authorization", format!("Bearer {token}"))
         .body(Body::from(body))
         .expect("request");
@@ -747,6 +748,7 @@ async fn verify_wps_contract(pool: &PgPool, database_url: &str) -> Result<(), St
         &format!("/api/v1/wps/revisions/{revision_b_id}/files?kind=PrimaryPdf"),
         "wps-b.pdf",
         &pdf,
+        &uuid::Uuid::new_v4().to_string(),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "upload body: {with_file}");
@@ -760,6 +762,17 @@ async fn verify_wps_contract(pool: &PgPool, database_url: &str) -> Result<(), St
     let file_id = file["id"].as_i64().expect("file id");
     assert_eq!(file["sizeBytes"], pdf.len() as i64);
 
+    let path = format!("/api/v1/wps/revisions/{revision_b_id}/files?kind=Supporting");
+    let key = uuid::Uuid::new_v4().to_string();
+    let initial_upload = upload(&app, &fixture.editor, &path, "appendix.pdf", &pdf, &key).await;
+    let retry_upload = upload(&app, &fixture.editor, &path, "appendix.pdf", &pdf, &key).await;
+    assert_eq!(initial_upload.0, StatusCode::CREATED);
+    assert_eq!(initial_upload, retry_upload);
+    let matching_files: i64 = db::query_scalar(
+        "SELECT count(*) FROM wps_file WHERE wps_revision_id = $1 AND original_name = 'appendix.pdf'"
+    ).bind(revision_b_id).fetch_one(pool).await.unwrap();
+    assert_eq!(matching_files, 1);
+
     // One primary PDF per revision.
     let (status, _) = upload(
         &app,
@@ -767,6 +780,7 @@ async fn verify_wps_contract(pool: &PgPool, database_url: &str) -> Result<(), St
         &format!("/api/v1/wps/revisions/{revision_b_id}/files?kind=PrimaryPdf"),
         "second.pdf",
         &pdf,
+        &uuid::Uuid::new_v4().to_string(),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

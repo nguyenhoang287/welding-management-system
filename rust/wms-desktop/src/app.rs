@@ -111,8 +111,13 @@ pub(crate) fn App() -> Element {
     // the shell, notices and business failures share one bottom-right popup.
     // One queue owns both kinds so success and failure follow the same lifetime.
     let mut toast = use_signal(Vec::<ToastMessage>::new);
-    let (unauthorized_tx, unauthorized_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
-    let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    // Re-renders must keep the senders connected to the receivers in use_future.
+    let (unauthorized_tx, sync_tx, receivers) = use_hook(|| {
+        let (unauthorized_tx, unauthorized_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let receivers = Arc::new(std::sync::Mutex::new(Some((unauthorized_rx, sync_rx))));
+        (unauthorized_tx, sync_tx, receivers)
+    });
     // One channel for every window (see window::event_sender): a write in one
     // tells the others to re-read, and signing out tells the secondary windows
     // to close. A window ignores its own events - its screen already reloaded
@@ -126,15 +131,14 @@ pub(crate) fn App() -> Element {
     });
     let expire_for_login = expire_session.clone();
 
-    let mut unauthorized_rx = Some(unauthorized_rx);
-    let mut sync_rx = Some(sync_rx);
     use_future(move || {
-        let unauthorized_rx = unauthorized_rx.take();
-        let sync_rx = sync_rx.take();
+        let receivers = receivers.lock().expect("sync receivers lock").take();
         async move {
-            let mut unauthorized_rx =
-                unauthorized_rx.expect("the UI owns the unauthorized receiver");
-            let mut sync_rx = sync_rx.expect("the UI owns the sync trigger");
+            let Some((mut unauthorized_rx, mut sync_rx)) = receivers else {
+                return;
+            };
+            let mut auth_channel_open = true;
+            let mut sync_channel_open = true;
             // Wake every 20 seconds even when no screen produces a new write, so
             // restoring the app offline does not leave a queue pending until the
             // person finds the Waiting screen.
@@ -142,8 +146,11 @@ pub(crate) fn App() -> Element {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    generation = unauthorized_rx.recv() => {
-                        let Some(generation) = generation else { break };
+                    generation = unauthorized_rx.recv(), if auth_channel_open => {
+                        let Some(generation) = generation else {
+                            auth_channel_open = false;
+                            continue;
+                        };
                         if auth_generation() != generation {
                             continue;
                         }
@@ -175,8 +182,11 @@ pub(crate) fn App() -> Element {
                         });
                         window::clear();
                     }
-                    trigger = sync_rx.recv() => {
-                        if trigger.is_none() { break }
+                    trigger = sync_rx.recv(), if sync_channel_open => {
+                        if trigger.is_none() {
+                            sync_channel_open = false;
+                            continue;
+                        }
                         if !signed_in() || project().is_none() {
                             continue;
                         }
@@ -189,10 +199,11 @@ pub(crate) fn App() -> Element {
                             && !matches!(failure.status(), Some(401)) {
                                 server_offline.set(failure.is_offline());
                             }
-                            let rows = local.pending().await.unwrap_or_default();
-                            let counts = pending_writes::QueueCounts::from_entries(&rows);
-                            pending_count.set(counts.pending);
-                            blocked_count.set(counts.blocked);
+                            if let Ok(rows) = local.pending().await {
+                                let counts = pending_writes::QueueCounts::from_entries(&rows);
+                                pending_count.set(counts.pending);
+                                blocked_count.set(counts.blocked);
+                            }
                         }
                     }
                     _ = interval.tick() => {
@@ -208,10 +219,11 @@ pub(crate) fn App() -> Element {
                                 && !matches!(failure.status(), Some(401)) {
                                     server_offline.set(failure.is_offline());
                                 }
-                            let rows = local.pending().await.unwrap_or_default();
-                            let counts = pending_writes::QueueCounts::from_entries(&rows);
-                            pending_count.set(counts.pending);
-                            blocked_count.set(counts.blocked);
+                            if let Ok(rows) = local.pending().await {
+                                let counts = pending_writes::QueueCounts::from_entries(&rows);
+                                pending_count.set(counts.pending);
+                                blocked_count.set(counts.blocked);
+                            }
                         }
                     }
                 }

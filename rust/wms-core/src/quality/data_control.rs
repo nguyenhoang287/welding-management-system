@@ -277,16 +277,7 @@ pub fn completion_and_issues(input: &CompletionInput) -> (DataControlStatus, Vec
         push(format!("Open hold {}", input.open_holds));
     }
 
-    let complete = !input.required.is_empty()
-        && input.fit_up.as_ref().is_some_and(|item| item.accepted)
-        && input.visual.as_ref().is_some_and(|item| item.accepted)
-        && input.required.iter().all(|method| {
-            verdict_of(&input.verdicts, method).is_some_and(|item| item.accepted && item.has_report)
-        })
-        && !input.open_repair
-        && !input.lamination_report_missing
-        && !input.wps_unlinked
-        && input.open_holds == 0;
+    let complete = !input.required.is_empty() && issues.is_empty();
     (DataControlStatus::from_complete(complete), issues)
 }
 #[cfg(test)]
@@ -441,6 +432,56 @@ mod tests {
         let (status, issues) = completion_and_issues(&complete);
         assert_eq!(status, DataControlStatus::Completed);
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn any_reported_blocker_prevents_completion() {
+        let mut fit_up = verdict("FitUp", "Accept", true);
+        fit_up.date = chrono::NaiveDate::from_ymd_opt(2026, 12, 2);
+        let clean = CompletionInput {
+            required: vec!["UT".into()],
+            verdicts: vec![verdict("UT", "Accept", true)],
+            fit_up: Some(fit_up),
+            visual: Some(verdict("Visual", "Accept", true)),
+            ..CompletionInput::default()
+        };
+        for (case, expected) in [
+            (
+                CompletionInput {
+                    missing_wps: true,
+                    ..clean.clone()
+                },
+                "Missing WPS",
+            ),
+            (
+                CompletionInput {
+                    missing_position: true,
+                    ..clean.clone()
+                },
+                "Missing weld position",
+            ),
+            (
+                CompletionInput {
+                    missing_location: true,
+                    ..clean.clone()
+                },
+                "Missing location",
+            ),
+            (
+                CompletionInput {
+                    verdicts: vec![MethodVerdict {
+                        date: chrono::NaiveDate::from_ymd_opt(2026, 12, 1),
+                        ..verdict("UT", "Accept", true)
+                    }],
+                    ..clean.clone()
+                },
+                "UT date before Fit-up",
+            ),
+        ] {
+            let (status, issues) = completion_and_issues(&case);
+            assert_eq!(status, DataControlStatus::NotComplete, "{expected}");
+            assert_eq!(issues, vec![expected]);
+        }
     }
 
     #[test]

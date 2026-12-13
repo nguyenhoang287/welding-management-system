@@ -194,7 +194,7 @@ pub(super) fn load_register(
     spawn(async move {
         load_error.set(None);
         let (path, query) = list_request(which, &code, page);
-        let key = wms_sync::cache_keys::key_for(&path, Some(&query));
+        let key = client.cache_key(&format!("{path}?{query}"));
 
         let fetched: Result<RegisterPage, ApiFailure> = match which {
             RegisterKind::Materials => client

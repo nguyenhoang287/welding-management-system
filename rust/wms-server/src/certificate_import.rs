@@ -119,9 +119,9 @@ pub async fn import_certificates(
         }
         let welder_id = holders[0].0;
 
-        let existing: Option<i64> = crate::db::query_scalar(
-            "SELECT id FROM certificate WHERE org_id = $1 AND welder_id = $2
-               AND code = $3 AND deleted_at IS NULL LIMIT 1",
+        let existing: Option<(i64, String)> = crate::db::query_as(
+            "SELECT id, origin FROM certificate WHERE org_id = $1 AND welder_id = $2
+               AND code = $3 AND deleted_at IS NULL LIMIT 1 FOR UPDATE",
         )
         .bind(user.org_id)
         .bind(welder_id)
@@ -129,7 +129,23 @@ pub async fn import_certificates(
         .fetch_optional(&mut *tx)
         .await?;
 
-        if let Some(id) = existing {
+        let origin = row
+            .origin
+            .as_deref()
+            .or_else(|| existing.as_ref().map(|(_, origin)| origin.as_str()))
+            .unwrap_or(wms_core::registers::ORIGIN_DEFAULT);
+        if let Some(problem) = wms_core::registers::cert_valid_until_problem(
+            row.date_of_test,
+            row.valid_until,
+            Some(origin),
+        ) {
+            return Err(ApiError::import_failed(
+                "The certificate file was refused; fix the named rows and import again.",
+                std::collections::BTreeMap::from([(row.source_row.to_string(), problem)]),
+            ));
+        }
+
+        if let Some((id, _)) = &existing {
             let written = crate::db::query(
                 "UPDATE certificate SET
                     discipline = $1, process = $2, \"position\" = $3,
@@ -173,7 +189,7 @@ pub async fn import_certificates(
             .bind(row.wqt_ref.as_deref())
             .bind(present.iter().any(|field| field == "issuedInProject"))
             .bind(row.issued_in_project.as_deref())
-            .bind(&row.origin)
+            .bind(origin)
             .bind(present.iter().any(|field| field == "qualifiedPosition"))
             .bind(row.qualified_position.as_deref())
             .bind(present.iter().any(|field| field == "note"))
@@ -219,7 +235,7 @@ pub async fn import_certificates(
             issuer_cert_no: row.issuer_cert_no.clone(),
             wqt_ref: row.wqt_ref.clone(),
             issued_in_project: row.issued_in_project.clone(),
-            origin: row.origin.clone(),
+            origin: origin.to_string(),
             qualified_position: row.qualified_position.clone(),
             note: row.note.clone(),
         });

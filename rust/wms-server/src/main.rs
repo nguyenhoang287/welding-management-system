@@ -107,7 +107,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             Err(error) => {
                 eprintln!("{error}");
-                std::process::exit(3);
+                let already_initialized = matches!(
+                    error,
+                    bootstrap::BootstrapError::OrgExists { .. }
+                        | bootstrap::BootstrapError::UsersExist { .. }
+                ) && db::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM app_user WHERE role = 'Admin' AND is_active)",
+                )
+                .fetch_one(&pool)
+                .await?;
+                // The PowerShell launcher treats exactly 3 as a safe no-op.
+                std::process::exit(if already_initialized { 3 } else { 1 });
             }
         }
     }

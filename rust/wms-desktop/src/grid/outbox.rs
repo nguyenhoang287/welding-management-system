@@ -416,7 +416,14 @@ pub(crate) fn queue_patches(write: GridWrite, patches: Vec<DataControlPatch>, su
             return;
         }
         let key_list: Vec<String> = keys.iter().cloned().collect();
-        let pending = local.pending_by_keys(&key_list).await.unwrap_or_default();
+        let pending = match local.pending_by_keys(&key_list).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                on_error.call(format!("The edits were queued locally, but their server status could not be confirmed: {error}"));
+                reload += 1;
+                return;
+            }
+        };
         match queue_outcome(&pending, &keys) {
             QueueOutcome::Sent => on_notice.call(success),
             QueueOutcome::Waiting => on_notice.call(format!(
