@@ -135,10 +135,10 @@ pub(super) const PROJECT_TABLES: [(&str, &str, &str, bool); 19] = [
     ),
 ];
 
-/// Tables whose permitted UPDATE does not touch the natural stamp. Linked QC
-/// rows change only their derived result/reexam pointer, so migration 0016
-/// keeps `updated_at` current for exactly that.
-pub(super) const LINKED_TABLES: [&str; 7] = [
+/// Tables without soft deletion whose permitted edits advance updated_at.
+/// Keep their cursor order and NULL deleted_at like append-only sources.
+pub(super) const LINKED_TABLES: [&str; 8] = [
+    "weld_map_row",
     "qc_inspection",
     "qc_repair",
     "qc_job_approval",

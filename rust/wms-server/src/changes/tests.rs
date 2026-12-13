@@ -146,7 +146,7 @@ fn the_statement_names_the_right_columns_per_shape() {
     assert!(!sql.contains("created_at"), "{sql}");
 
     // An append-only table: created_at is the only stamp, no deleted_at.
-    let sql = read_sql(&source("weld_map_row", true), None, Boundary::None);
+    let sql = read_sql(&source("qac_import_batch", true), None, Boundary::None);
     assert!(sql.contains("t.created_at AS updated_at"));
     assert!(sql.contains("NULL::timestamptz AS deleted_at"));
 
@@ -186,7 +186,10 @@ fn the_boundary_clauses_land_in_the_statement() {
 #[test]
 fn the_stamp_expressions_match_the_reference() {
     assert_eq!(stamp_expression("welder", false), "t.updated_at");
-    assert_eq!(stamp_expression("weld_map_row", true), "t.created_at");
+    assert_eq!(
+        stamp_expression("weld_map_row", true),
+        "GREATEST(t.updated_at, t.created_at)"
+    );
     assert_eq!(
         stamp_expression("qc_inspection", true),
         "GREATEST(t.updated_at, t.created_at)"

@@ -205,6 +205,11 @@ pub fn invalidate_for_entity(entity: &str, project_code: Option<&str>) -> Vec<St
                 format!("/api/v1/projects/{code}/weld-map-rows"),
                 format!("/api/v1/projects/{code}/qac-batches"),
                 format!("/api/v1/projects/{code}/weld-summary"),
+                format!("/api/v1/projects/{code}/data-control"),
+                format!("/api/v1/projects/{code}/qc"),
+                format!("/api/v1/projects/{code}/qc-grid"),
+                format!("/api/v1/projects/{code}/joint-production"),
+                format!("/api/v1/projects/{code}/dashboard"),
             ],
         },
         "joint_stage_event" => match project {
@@ -352,8 +357,19 @@ mod tests {
 
     #[test]
     fn qc_job_approval_change_feed_drops_the_qc_prefix() {
-        let prefixes = invalidate_for_entity("qc_job_approval", Some("P-1"));
-        assert!(prefixes.contains(&"/api/v1/projects/P-1/qc".to_string()));
+        for (entity, views) in [
+            ("qc_job_approval", &["qc"][..]),
+            (
+                "weld_map_row",
+                &["data-control", "weld-map-rows", "joint-production"][..],
+            ),
+            ("report_document", &["data-control", "qc-grid"][..]),
+        ] {
+            let prefixes = invalidate_for_entity(entity, Some("P-1"));
+            for view in views {
+                assert!(prefixes.contains(&format!("/api/v1/projects/P-1/{view}")));
+            }
+        }
     }
 
     #[test]

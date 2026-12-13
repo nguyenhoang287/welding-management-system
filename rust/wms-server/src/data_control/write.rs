@@ -80,6 +80,7 @@ pub(super) fn report_key(kind: &str, field: &str) -> &'static str {
         ("Traceability", _) => "traceabilityReportNo",
         ("Summary", "report_no") => "summaryReportNo",
         ("Summary", "report_date") => "summaryReportDate",
+        ("Summary", "notes") => "summaryRemark",
         ("IRN", "report_no") => "irnReportNo",
         ("IRN", "report_date") => "irnReportDate",
         ("Hardness", _) => "hardnessReportNo",
@@ -151,7 +152,8 @@ pub async fn update(
     patch: &DataControlPatch,
 ) -> ApiResult<DataControlRowDto> {
     let mut tx = pool.begin().await?;
-    apply(&mut tx, project, user, map, patch).await?;
+    let operation_id = crate::materials::new_operation_id();
+    let joint_key = apply(&mut tx, project, user, map, patch, &operation_id).await?;
     tx.commit().await?;
     // The handler reloads the read model for its response; drop the cache
     // BEFORE that load, because the request middleware only invalidates after
@@ -160,7 +162,7 @@ pub async fn update(
 
     let facts = crate::qc_data::load(pool, project.id).await?;
     let joint = facts
-        .get(&(patch.drawing_no.clone(), patch.joint_no.clone()))
+        .get(&joint_key)
         .ok_or_else(|| ApiError::not_found("Joint disappeared after the update."))?;
     Ok(row(joint, project.timezone))
 }
@@ -179,18 +181,20 @@ pub async fn update_batch(
         return Err(ApiError::invalid("rows", "No rows to update."));
     }
     let mut tx = pool.begin().await?;
+    let operation_id = crate::materials::new_operation_id();
+    let mut joint_keys = Vec::with_capacity(patches.len());
     for patch in patches {
-        apply(&mut tx, project, user, map, patch).await?;
+        joint_keys.push(apply(&mut tx, project, user, map, patch, &operation_id).await?);
     }
     tx.commit().await?;
     crate::qc_data::invalidate_all();
 
     let facts = crate::qc_data::load(pool, project.id).await?;
-    patches
-        .iter()
-        .map(|patch| {
+    joint_keys
+        .into_iter()
+        .map(|joint_key| {
             facts
-                .get(&(patch.drawing_no.clone(), patch.joint_no.clone()))
+                .get(&joint_key)
                 .map(|joint| row(joint, project.timezone))
                 .ok_or_else(|| ApiError::not_found("Joint disappeared after the update."))
         })
@@ -203,7 +207,8 @@ pub(super) async fn apply(
     user: &CurrentUser,
     map: &PermissionMap,
     patch: &DataControlPatch,
-) -> ApiResult<()> {
+    operation_id: &str,
+) -> ApiResult<(String, String)> {
     if patch.values.is_empty() {
         return Err(ApiError::invalid("values", "No changed cells."));
     }
@@ -253,10 +258,11 @@ pub(super) async fn apply(
     }
 
     let weld_row = crate::db::query(
-        "SELECT id, version
+        "SELECT id, version, to_jsonb(weld_map_row) AS doc,
+                weld_map_drawing_no::text AS drawing_no, joint_no::text AS joint_no
          FROM weld_map_row
          WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY id DESC LIMIT 1 FOR UPDATE",
     )
     .bind(project.id)
     .bind(&patch.drawing_no)
@@ -266,6 +272,10 @@ pub(super) async fn apply(
     let Some(weld_row) = weld_row else {
         return Err(ApiError::not_found("Joint not found in the weld map."));
     };
+    // SQL's CITEXT accepts a different case, but the read model keys use
+    // the stored spelling. Use the canonical key for linking and for replies.
+    let drawing_no: String = weld_row.get("drawing_no");
+    let joint_no: String = weld_row.get("joint_no");
     let weld_map_id: i64 = weld_row.get("id");
     let current_version: i32 = weld_row.get("version");
     if needs_weld && current_version != patch.version {
@@ -284,16 +294,11 @@ pub(super) async fn apply(
         ));
     }
 
-    let before_doc: Option<serde_json::Value> = if needs_weld {
-        crate::db::query("SELECT to_jsonb(m) AS doc FROM weld_map_row m WHERE id = $1")
-            .bind(weld_map_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .map(|row| row.get::<serde_json::Value, _>("doc"))
-    } else {
-        None
-    };
-    if needs_weld {
+    let weld_doc: serde_json::Value = weld_row.get("doc");
+    weld.retain(|column, value| {
+        weld_doc.get(column).and_then(serde_json::Value::as_str) != value.as_deref()
+    });
+    if !weld.is_empty() {
         let updated =
             update_weld_map(tx, project.id, weld_map_id, current_version, &weld, user).await?;
         if !updated {
@@ -312,45 +317,88 @@ pub(super) async fn apply(
             ));
         }
     }
+    // Store the effective values the grid projected, not the submitted
+    // patch. Relinking a report can change fields that the patch did not send.
+    let mut before = serde_json::Map::new();
+    let mut after = serde_json::Map::new();
+    if !weld.is_empty() {
+        let updated: serde_json::Value =
+            crate::db::query_scalar("SELECT to_jsonb(m) FROM weld_map_row m WHERE id = $1")
+                .bind(weld_map_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        for key in patch.values.keys() {
+            if let Some(column) = weld_column(key) {
+                before.insert(key.clone(), weld_doc[column].clone());
+                after.insert(key.clone(), updated[column].clone());
+            }
+        }
+    }
+    let mut report_changed = false;
     for (kind, fields) in &reports {
-        upsert_report(
-            tx,
-            project.id,
-            &patch.drawing_no,
-            &patch.joint_no,
-            kind,
-            fields,
-            user,
-        )
-        .await?;
+        let original = linked_report(tx, project.id, &drawing_no, &joint_no, kind).await?;
+        if original.is_none()
+            && !fields.contains_key("report_no")
+            && fields
+                .values()
+                .any(|value| value.as_deref().is_some_and(|v| !v.trim().is_empty()))
+        {
+            return Err(ApiError::invalid(
+                report_key(kind, "report_no"),
+                "Enter a report number first.",
+            ));
+        }
+        if !upsert_report(tx, project.id, &drawing_no, &joint_no, kind, fields, user).await? {
+            continue;
+        }
+        report_changed = true;
+        let current = linked_report(tx, project.id, &drawing_no, &joint_no, kind).await?;
+        for field in ["report_no", "report_date", "notes"] {
+            let key = report_key(kind, field);
+            if report_field(key) != Some((kind.as_str(), field)) {
+                continue;
+            }
+            let value = |report: &Option<serde_json::Value>| {
+                report
+                    .as_ref()
+                    .map_or(serde_json::Value::Null, |doc| doc[field].clone())
+            };
+            before.insert(key.into(), value(&original));
+            after.insert(key.into(), value(&current));
+        }
+    }
+    if weld.is_empty() && !report_changed {
+        return Ok((drawing_no, joint_no));
     }
 
-    let after = serde_json::json!({
-        "drawingNo": patch.drawing_no,
-        "jointNo": patch.joint_no,
-        "values": patch.values,
-    });
-    let entity_id = format!("{}/{}", patch.drawing_no, patch.joint_no);
-    // One operation id ties the before/after document to the replay-safe batch
-    // the desktop sent, so two audit rows from one paste can be grouped.
-    let operation_id = crate::materials::new_operation_id();
+    let before = serde_json::Value::Object(before);
+    let after = serde_json::Value::Object(after);
+    let mut audit = crate::audit::describe(
+        "data_control",
+        "Update",
+        Some(&before),
+        Some(&after),
+        Some(user.org_id),
+    )?;
+    let entity_id = format!("{drawing_no}/{joint_no}");
+    audit.diff["entityId"] = serde_json::json!(entity_id);
     crate::audit::record(
         tx,
         crate::audit::AuditRecord {
             org_id: user.org_id,
             project_id: Some(project.id),
-            operation_id: Some(&operation_id),
+            operation_id: Some(operation_id),
             entity: "data_control",
             entity_id: Some(&entity_id),
             action: "Update",
-            before: before_doc.clone(),
-            after: Some(after.clone()),
-            diff: serde_json::json!({ "before": before_doc, "after": after }),
+            before: audit.before,
+            after: audit.after,
+            diff: audit.diff,
             actor_id: Some(user.id),
         },
     )
     .await?;
-    Ok(())
+    Ok((drawing_no, joint_no))
 }
 pub(super) async fn update_weld_map(
     tx: &mut crate::db::PgConnection,
@@ -400,23 +448,10 @@ pub(crate) async fn upsert_report(
     kind: &str,
     fields: &BTreeMap<String, Option<String>>,
     user: &CurrentUser,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
     // Read the current link BEFORE touching it. A patch carrying only a date or a
     // remark must not silently drop the report document this joint is linked to.
-    let current = crate::db::query(
-        "SELECT d.report_no
-         FROM report_document_joint l
-         JOIN report_document d ON d.id = l.report_id
-         WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
-           AND l.joint_no = $3::citext AND d.kind = $4
-         ORDER BY d.id DESC LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(drawing)
-    .bind(joint)
-    .bind(kind)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current = linked_report(tx, project_id, drawing, joint, kind).await?;
 
     let carried_no = fields.get("report_no");
     let report_no = match carried_no {
@@ -424,25 +459,14 @@ pub(crate) async fn upsert_report(
         Some(_) => None, // an explicit blank clears the cell
         None => current
             .as_ref()
-            .map(|row| row.get::<String, _>("report_no")),
+            .and_then(|doc| doc["report_no"].as_str().map(str::to_owned)),
     };
     let Some(report_no) = report_no else {
-        if carried_no.is_some() {
-            crate::db::query(
-                "DELETE FROM report_document_joint l
-                 USING report_document d
-                 WHERE l.report_id = d.id AND l.project_id = $1
-                   AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
-                   AND d.kind = $4",
-            )
-            .bind(project_id)
-            .bind(drawing)
-            .bind(joint)
-            .bind(kind)
-            .execute(&mut *tx)
-            .await?;
-        }
-        return Ok(());
+        return if carried_no.is_some() {
+            remove_report_links(tx, project_id, drawing, joint, kind, None).await
+        } else {
+            Ok(false)
+        };
     };
 
     let report_date = match fields.get("report_date") {
@@ -483,6 +507,7 @@ pub(crate) async fn upsert_report(
     .map_err(|error| crate::qc::map_qc_write_error_shared(error, Some(&report_no)))?;
     // ON CONFLICT can skip an unchanged document. Resolve its id in a new
     // statement so read-committed also sees a concurrent committed insert.
+    let document_changed = id.is_some();
     let id: i64 = match id {
         Some(row) => row.get("id"),
         None => crate::db::query_scalar(
@@ -494,7 +519,7 @@ pub(crate) async fn upsert_report(
         .fetch_one(&mut *tx)
         .await?,
     };
-    crate::db::query(
+    let added = crate::db::query(
         "INSERT INTO report_document_joint
              (project_id, report_id, weld_map_drawing_no, joint_no, created_by)
          VALUES ($1, $2, $3::citext, $4::citext, $5)
@@ -508,20 +533,60 @@ pub(crate) async fn upsert_report(
     .execute(&mut *tx)
     .await?;
 
-    // Only now remove the superseded links: the joint always keeps at least one.
-    crate::db::query(
-        "DELETE FROM report_document_joint l
-         USING report_document d
-         WHERE l.report_id = d.id AND l.project_id = $1
-           AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
-           AND d.kind = $4 AND l.report_id <> $5",
+    let removed = remove_report_links(tx, project_id, drawing, joint, kind, Some(id)).await?;
+    Ok(document_changed || added.rows_affected() > 0 || removed)
+}
+
+async fn linked_report(
+    tx: &mut crate::db::PgConnection,
+    project_id: i64,
+    drawing: &str,
+    joint: &str,
+    kind: &str,
+) -> ApiResult<Option<serde_json::Value>> {
+    Ok(crate::db::query_scalar(
+        "SELECT jsonb_build_object('report_no', d.report_no, 'report_date', d.report_date, 'notes', d.notes)
+         FROM report_document_joint l
+         JOIN report_document d ON d.id = l.report_id
+         WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
+           AND l.joint_no = $3::citext AND d.kind = $4
+         ORDER BY d.id DESC LIMIT 1",
     )
     .bind(project_id)
     .bind(drawing)
     .bind(joint)
     .bind(kind)
-    .bind(id)
+    .fetch_optional(tx)
+    .await?)
+}
+
+async fn remove_report_links(
+    tx: &mut crate::db::PgConnection,
+    project_id: i64,
+    drawing: &str,
+    joint: &str,
+    kind: &str,
+    keep: Option<i64>,
+) -> ApiResult<bool> {
+    // Link rows have no tombstones. Advance the surviving document's feed
+    // stamp when a link disappears so other clients invalidate their QC reads.
+    let removed = crate::db::query(
+        "WITH removed AS (
+             DELETE FROM report_document_joint l USING report_document d
+             WHERE l.report_id = d.id AND l.project_id = $1
+               AND l.weld_map_drawing_no = $2::citext AND l.joint_no = $3::citext
+               AND d.kind = $4 AND ($5::bigint IS NULL OR l.report_id <> $5)
+             RETURNING l.report_id
+         )
+         UPDATE report_document d SET updated_at = clock_timestamp()
+         WHERE d.id IN (SELECT report_id FROM removed)",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .bind(kind)
+    .bind(keep)
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    Ok(removed.rows_affected() > 0)
 }

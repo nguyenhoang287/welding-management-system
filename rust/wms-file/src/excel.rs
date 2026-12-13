@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use calamine::{Data, Reader, Xlsx, open_workbook_from_rs};
+use calamine::{Data, Reader, SheetType, SheetVisible, Xlsx, open_workbook_from_rs};
 use chrono::{Duration, NaiveDate};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 use thiserror::Error;
@@ -94,6 +94,7 @@ fn read_range(sheet: &calamine::Range<Data>) -> Result<Vec<GridRow>, WorkbookErr
     if height > MAX_USED_ROWS {
         return Err(WorkbookError::TooManyRows(MAX_USED_ROWS));
     }
+    let first_row = sheet.start().map_or(0, |(row, _)| row as usize);
     let mut rows = Vec::with_capacity(height);
     for row_index in 0..height {
         let mut cells = Vec::with_capacity(width);
@@ -106,11 +107,18 @@ fn read_range(sheet: &calamine::Range<Data>) -> Result<Vec<GridRow>, WorkbookErr
         }
         // calamine rows are zero-based; Excel shows the first row as 1.
         rows.push(GridRow {
-            source_row: row_index + 1,
+            source_row: first_row + row_index + 1,
             cells,
         });
     }
     Ok(rows)
+}
+
+fn visible_worksheet_names<'a>(workbook: &'a Xlsx<Cursor<&[u8]>>) -> impl Iterator<Item = &'a str> {
+    workbook.sheets_metadata().iter().filter_map(|sheet| {
+        (sheet.visible == SheetVisible::Visible && sheet.typ == SheetType::WorkSheet)
+            .then_some(sheet.name.as_str())
+    })
 }
 
 /// Read the first visible worksheet by index, like .NET `LoadGrid`.
@@ -118,12 +126,10 @@ pub fn read_sheet(bytes: &[u8], index: Option<usize>) -> Result<Grid, WorkbookEr
     let cursor = Cursor::new(bytes);
     let mut workbook: Xlsx<_> =
         open_workbook_from_rs(cursor).map_err(|_| WorkbookError::Invalid)?;
-    let names = workbook.sheet_names().to_vec();
-    if names.is_empty() {
-        return Err(WorkbookError::Invalid);
-    }
-    let position = index.unwrap_or(0);
-    let name = names.get(position).ok_or(WorkbookError::Invalid)?.clone();
+    let name = visible_worksheet_names(&workbook)
+        .nth(index.unwrap_or(0))
+        .ok_or(WorkbookError::Invalid)?
+        .to_owned();
     let range = workbook
         .worksheet_range(&name)
         .map_err(|_| WorkbookError::Invalid)?;
@@ -142,11 +148,9 @@ pub fn read_sheet_or_default(
     let cursor = Cursor::new(bytes);
     let mut workbook: Xlsx<_> =
         open_workbook_from_rs(cursor).map_err(|_| WorkbookError::Invalid)?;
-    let names = workbook.sheet_names().to_vec();
-    let name = names
-        .iter()
+    let name = visible_worksheet_names(&workbook)
         .find(|candidate| candidate.eq_ignore_ascii_case(sheet_name))
-        .cloned();
+        .map(str::to_owned);
     let Some(name) = name else {
         return if required {
             Err(WorkbookError::SheetNotFound(sheet_name.to_string()))
@@ -332,6 +336,34 @@ pub fn write_grids_styled(sheets: &[(&str, &Grid, &GridStyle)]) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_tabs_import_and_excel_row_numbers_survive_leading_blanks() {
+        let mut workbook = Workbook::new();
+        let hidden = workbook.add_worksheet();
+        hidden.set_name("Hidden").unwrap();
+        hidden.set_hidden(true);
+        hidden.write_string(0, 0, "wrong tab").unwrap();
+        let visible = workbook.add_worksheet();
+        visible.set_name("QC").unwrap();
+        visible.set_active(true);
+        visible.write_string(4, 0, "Joint").unwrap();
+        visible.write_string(7, 0, "J-1").unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+
+        let grid = read_sheet(&bytes, None).unwrap();
+        assert_eq!(grid.sheet_name, "QC");
+        assert_eq!(grid.rows.first().unwrap().source_row, 5);
+        assert_eq!(grid.rows.last().unwrap().source_row, 8);
+        assert_eq!(grid.rows.last().unwrap().cells[0].as_deref(), Some("J-1"));
+        assert!(read_sheet(&bytes, Some(1)).is_err());
+        assert!(
+            read_sheet_or_default(&bytes, "Hidden", false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_sheet_or_default(&bytes, "Hidden", true).is_err());
+    }
 
     #[test]
     fn a_grid_round_trips_through_xlsx() {

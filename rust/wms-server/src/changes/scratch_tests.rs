@@ -109,61 +109,38 @@ struct Seed {
     m1: i64,
 }
 
-/// Builds the scratch: a pool to the admin database, a pool to the fresh
-/// database, the database's name. `None` skips the probe — no connection,
-/// no CREATEDB, no probe, with the reason on stderr.
+/// Builds a fresh scratch database for an explicitly configured test run.
+/// A broken setup is a test failure, not a passing but unexecuted probe.
 async fn scratch_pool(tag: &str) -> Option<(PgPool, PgPool, String)> {
     let Ok(base) = std::env::var("WMS_TEST_CONNECTION") else {
-        eprintln!("WMS_TEST_CONNECTION not set — the scratch drain probes are skipped");
+        eprintln!("WMS_TEST_CONNECTION not set - the scratch drain probes are skipped");
         return None;
     };
-    if base.trim().is_empty() {
-        eprintln!("WMS_TEST_CONNECTION is empty — the scratch drain probes are skipped");
-        return None;
-    }
-    // The pid alone is not enough: two probes of one test process run in
-    // parallel, and each owns its own database.
-    let name = format!("wms_changes_scratch_{}_{tag}", std::process::id());
-    // The pool speaks URLs; normalise first, then re-target the database.
+    assert!(!base.trim().is_empty(), "WMS_TEST_CONNECTION is empty");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("wms_changes_scratch_{}_{tag}", &suffix[..12]);
     let base_url = super::tests::db_tests::connection_to_url(&base);
-    let admin_url = retarget_database(&base_url, "postgres")?;
-    let scratch_url = retarget_database(&base_url, &name)?;
-    let admin = match crate::db::connect(&admin_url).await {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("cannot reach the database server — the scratch drain probes are skipped");
-            return None;
-        }
-    };
-    // A crashed earlier run may have left the database behind; drop it
-    // first so the probe is repeatable.
-    let _ = crate::db::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(&admin)
-        .await;
-    if let Err(error) = crate::db::query(&format!("CREATE DATABASE {name}"))
+    let admin_url = retarget_database(&base_url, "postgres").expect("invalid test database URL");
+    let scratch_url = retarget_database(&base_url, &name).expect("invalid test database URL");
+    let admin = crate::db::connect(&admin_url)
+        .await
+        .expect("cannot connect to the configured test cluster");
+    crate::db::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin)
         .await
-    {
-        eprintln!(
-            "cannot create the scratch database ({error}; the test user needs CREATEDB, \
-             the same bar WMS.Server.Tests sets) — the scratch drain probes are skipped"
-        );
-        return None;
-    }
+        .expect("cannot create the scratch database; the test user needs CREATEDB");
     match crate::db::connect(&scratch_url).await {
         Ok(pool) => match prepare(&pool).await {
             Ok(()) => Some((admin, pool, name)),
             Err(error) => {
-                eprintln!("{error}");
-                drop(pool);
+                pool.close().await;
                 drop_scratch(&admin, &name).await;
-                None
+                panic!("{error}");
             }
         },
-        Err(error) => {
-            eprintln!("cannot reach the fresh scratch database ({error})");
+        Err(_) => {
             drop_scratch(&admin, &name).await;
-            None
+            panic!("cannot reach the fresh scratch database");
         }
     }
 }
@@ -530,4 +507,191 @@ async fn the_project_drain_respects_the_permission_fence() {
     drop(pool);
     drop_scratch(&admin, &name).await;
     result.expect("the project drain probe");
+}
+
+async fn verify_data_control_changes(pool: &PgPool) -> Result<(), String> {
+    use wms_contract::data_control::DataControlPatch;
+    let seed = seed(pool).await?;
+    let code = seed.project_code.as_str();
+    let user_id: i64 = crate::db::query_scalar(
+        "INSERT INTO app_user(org_id, username, display_name, role, password_hash)
+         VALUES ($1, 'change-editor', 'Editor', 'Admin', 'fixture') RETURNING id",
+    )
+    .bind(seed.org_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    let user = CurrentUser {
+        id: user_id,
+        org_id: seed.org_id,
+        username: "change-editor".into(),
+        display_name: "Editor".into(),
+        role: "Admin".into(),
+        project_codes: vec![code.into()],
+    };
+    let map = PermissionMap::default();
+    let project = crate::materials::find_project_by_code(pool, code, seed.org_id)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let since = stamp(START);
+    let old = project_read(pool, code, since, None, None, &user, &map)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let patch = |version, field: &str, value: Option<&str>| DataControlPatch {
+        drawing_no: "wm-1".into(),
+        joint_no: "j1".into(),
+        version,
+        values: BTreeMap::from([(field.into(), value.map(str::to_owned))]),
+    };
+    let edited = crate::data_control::update_batch(
+        pool,
+        &project,
+        &user,
+        &map,
+        &[
+            patch(1, "location", Some("Zone B")),
+            patch(2, "summaryReportNo", Some("SR-9")),
+        ],
+    )
+    .await
+    .map_err(|e| format!("edit: {e:?}"))?;
+    if edited.len() != 2
+        || edited[1].values.get("summaryReportNo").map(String::as_str) != Some("SR-9")
+    {
+        return Err(
+            "accepting alternative letter case did not preserve the canonical report link".into(),
+        );
+    }
+    let changes = project_read(
+        pool,
+        code,
+        since,
+        old.next_cursor.as_deref(),
+        None,
+        &user,
+        &map,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    if !changes
+        .changes
+        .iter()
+        .any(|c| c.entity == "weld_map_row" && c.id == seed.m1)
+    {
+        return Err("the remote client missed the edited weld-map row".into());
+    }
+    let report = changes
+        .changes
+        .iter()
+        .find(|c| c.entity == "report_document")
+        .ok_or("the client missed the new report")?;
+    let ids: Vec<String> = crate::db::query_scalar(
+        "SELECT operation_id FROM audit_log WHERE project_id = $1 AND entity = 'data_control' ORDER BY id",
+    ).bind(project.id).fetch_all(pool).await.map_err(|e| format!("{e:?}"))?;
+    if ids.len() != 2 || ids[0] != ids[1] {
+        return Err(format!("one paste should be one audit operation: {ids:?}"));
+    }
+    crate::data_control::update(
+        pool,
+        &project,
+        &user,
+        &map,
+        &patch(2, "summaryReportNo", None),
+    )
+    .await
+    .map_err(|e| format!("unlink: {e:?}"))?;
+    let after = project_read(
+        pool,
+        code,
+        since,
+        changes.next_cursor.as_deref(),
+        None,
+        &user,
+        &map,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    if !after
+        .changes
+        .iter()
+        .any(|c| c.entity == "report_document" && c.id == report.id)
+    {
+        return Err("unlink did not wake remote QC caches".into());
+    }
+    let report_diff: serde_json::Value = crate::db::query_scalar(
+        "SELECT diff_json FROM audit_log WHERE project_id = $1 AND entity = 'data_control'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project.id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    let report_field = &report_diff["fields"]["summaryReportNo"];
+    if report_field["before"] != "SR-9" || !report_field["after"].is_null() {
+        return Err(format!(
+            "unlink audit does not contain the true edit: {report_diff}"
+        ));
+    }
+    if crate::data_control::update(
+        pool,
+        &project,
+        &user,
+        &map,
+        &patch(2, "summaryReportDate", Some("12/12/2026")),
+    )
+    .await
+    .is_ok()
+    {
+        return Err("a date without a linked report was silently discarded".into());
+    }
+    let links: i64 =
+        crate::db::query_scalar("SELECT count(*) FROM report_document_joint WHERE report_id = $1")
+            .bind(report.id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+    if links != 0 {
+        return Err("unlink did not remove the joint link".into());
+    }
+    crate::data_control::update_batch(
+        pool,
+        &project,
+        &user,
+        &map,
+        &[
+            patch(2, "summaryReportNo", None),
+            patch(2, "location", Some("Zone B")),
+        ],
+    )
+    .await
+    .map_err(|e| format!("no-op: {e:?}"))?;
+    let count: i64 = crate::db::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE project_id = $1 AND entity = 'data_control'",
+    )
+    .bind(project.id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    let version: i32 = crate::db::query_scalar("SELECT version FROM weld_map_row WHERE id = $1")
+        .bind(seed.m1)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    if count != 3 || version != 2 {
+        return Err(format!(
+            "no-op changed audit or row version: audit={count}, version={version}"
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn data_control_edits_and_unlinks_reach_the_feed() {
+    let Some((admin, pool, name)) = scratch_pool("data_control").await else {
+        return;
+    };
+    let result = verify_data_control_changes(&pool).await;
+    drop(pool);
+    drop_scratch(&admin, &name).await;
+    result.expect("Data Control sync and audit regression");
 }
