@@ -326,12 +326,23 @@ pub fn row(facts: &JointFacts, tz: chrono_tz::Tz) -> DataControlRowDto {
     set_opt(&mut values, "deck", facts.deck.clone());
     set_opt(&mut values, "subDeck", facts.sub_deck.clone());
 
+    let mut report_versions = BTreeMap::new();
+    // Facts arrive in descending document id, the same precedence as report().
+    for report in &facts.reports {
+        report_versions.entry(report.kind.clone()).or_insert(
+            wms_contract::data_control::ReportVersion {
+                report_id: report.id,
+                version: report.version,
+            },
+        );
+    }
     DataControlRowDto {
         weld_map_id: facts.weld_map_id,
         drawing_no: facts.drawing_no.clone(),
         joint_no: facts.joint_no.clone(),
         version: facts.version,
         values,
+        report_versions,
     }
 }
 

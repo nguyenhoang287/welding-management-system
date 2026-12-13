@@ -81,6 +81,7 @@ pub(crate) fn fill_plan(
                 joint_no: row.joint_no.clone(),
                 version: row.version,
                 values,
+                report_versions: row.report_versions.clone(),
             })
         })
         .collect()
@@ -178,6 +179,7 @@ pub(crate) fn cell_patch(
         drawing_no: row.drawing_no.clone(),
         joint_no: row.joint_no.clone(),
         version: row.version,
+        report_versions: row.report_versions.clone(),
         values: BTreeMap::from([(
             key.to_string(),
             (!cleaned.is_empty()).then(|| cleaned.to_string()),
@@ -248,6 +250,7 @@ pub(crate) fn plan_paste(
             joint_no: rows[row_index].joint_no.clone(),
             version: rows[row_index].version,
             values,
+            report_versions: rows[row_index].report_versions.clone(),
         })
         .collect();
     plan

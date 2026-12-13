@@ -1,8 +1,9 @@
 #requires -Version 7.0
-# Test the packaged launcher with its own loopback-only PostgreSQL and prebuilt debug binary.
+# Test the packaged launcher with its own loopback-only PostgreSQL and prebuilt Debug or Release binary.
 # Run as a separate pwsh process: its only WMS/PG credentials are temporary test values.
 param(
     [Parameter(Mandatory)][string]$CargoTarget,
+    [ValidateSet("Debug","Release")][string]$Configuration = "Debug",
     [string]$PostgresBin = (Join-Path $env:ProgramFiles 'PostgreSQL\17\bin')
 )
 $ErrorActionPreference='Stop'
@@ -31,7 +32,7 @@ try {
  # A synthetic fixture password is cleaned when the private folder is removed.
  $pp=Free-Port
  $out=Join-Path $root 'package'
- pwsh -NoProfile -ExecutionPolicy Bypass -File 'rust/scripts/build-rust-release.ps1' -Configuration Debug -Package server -SkipBuild -OutputDirectory $out
+ pwsh -NoProfile -ExecutionPolicy Bypass -File 'rust/scripts/build-rust-release.ps1' -Configuration $Configuration -Package server -SkipBuild -OutputDirectory $out
  if($LASTEXITCODE -ne 0){throw 'Package candidate did not build'}
  $env:PGPASSWORD=$password
  $pspec=@{

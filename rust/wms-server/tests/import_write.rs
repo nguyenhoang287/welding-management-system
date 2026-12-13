@@ -932,5 +932,114 @@ async fn data_control_round_trip(pool: &PgPool, database_url: &str) -> Result<()
         .expect("data control row");
     assert_eq!(row["values"]["facility"], json!("YARD-EDIT"));
     assert_eq!(row["values"]["weldPosition"], json!("5G"));
+    db::query(
+        "INSERT INTO weld_map_row (project_id, weld_map_drawing_no, joint_no, batch_id)
+         VALUES ($1, 'D-1', 'J-2', $2)",
+    )
+    .bind(project_id)
+    .bind(batch_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let shared: i64 = db::query_scalar(
+        "INSERT INTO report_document (project_id, kind, report_no, notes)
+         VALUES ($1, 'Summary', 'SR-WORKBOOK', 'verified shared decision') RETURNING id",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    db::query(
+        "INSERT INTO report_document_joint (project_id, report_id, weld_map_drawing_no, joint_no)
+         VALUES ($1, $2, 'D-1', 'J-1'), ($1, $2, 'D-1', 'J-2')",
+    )
+    .bind(project_id)
+    .bind(shared)
+    .execute(pool)
+    .await
+    .unwrap();
+    wms_server::qc_data::invalidate_all();
+
+    let (status, bytes) = request(
+        &app,
+        token,
+        "GET",
+        "/api/v1/projects/DC/data-control:export",
+        "application/json",
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut shared_grid = wms_file::read_sheet(&bytes, None).unwrap();
+    let header = &shared_grid.rows[0].cells;
+    let summary = header
+        .iter()
+        .position(|cell| cell.as_deref() == Some("Summary Remark"))
+        .unwrap();
+    let report_number = header
+        .iter()
+        .position(|cell| cell.as_deref() == Some("Summary Report No."))
+        .unwrap();
+    assert_eq!(shared_grid.rows.len(), 3);
+    for row in &shared_grid.rows[1..] {
+        assert_eq!(row.cells[report_number].as_deref(), Some("SR-WORKBOOK"));
+        assert_eq!(
+            row.cells[summary].as_deref(),
+            Some("verified shared decision")
+        );
+    }
+    let unchanged = wms_file::write_grid(&shared_grid.sheet_name, &shared_grid).unwrap();
+    let (content_type, input) = multipart(&unchanged);
+    let (ok, answer) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/DC/data-control:import",
+        &content_type,
+        input,
+    )
+    .await;
+    assert_eq!(ok, StatusCode::OK, "{}", String::from_utf8_lossy(&answer));
+
+    shared_grid.rows[1].cells[summary] = Some("stale workbook decision".into());
+    shared_grid.rows[1].cells[facility_column] = Some("must roll back".into());
+    let changed = wms_file::write_grid(&shared_grid.sheet_name, &shared_grid).unwrap();
+    let (content_type, input) = multipart(&changed);
+    let (refused, payload) = request(
+        &app,
+        token,
+        "POST",
+        "/api/v1/projects/DC/data-control:import",
+        &content_type,
+        input,
+    )
+    .await;
+    assert_eq!(
+        refused,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&payload)
+    );
+    let error: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(
+        error["error"]["rowErrors"]["2"]
+            .as_str()
+            .unwrap()
+            .contains("SR-WORKBOOK")
+    );
+    let note: String = db::query_scalar("SELECT notes FROM report_document WHERE id = $1")
+        .bind(shared)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(note, "verified shared decision");
+    let facility: String = db::query_scalar(
+        "SELECT facility_code FROM weld_map_row WHERE project_id=$1 AND joint_no='J-1'",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(facility, "YARD-EDIT");
     Ok(())
 }

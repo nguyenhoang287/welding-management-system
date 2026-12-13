@@ -10,7 +10,8 @@ param(
     [string]$PostgresBin = (Join-Path $env:ProgramFiles 'PostgreSQL\17\bin'),
     [string]$CargoTarget = (Join-Path ([IO.Path]::GetTempPath()) 'wms-desktop-sync-target'),
     [switch]$RegisterContracts,
-    [switch]$WorkspaceChecks
+    [switch]$WorkspaceChecks,
+    [switch]$ImportContracts
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,16 +112,20 @@ SELECT id, 'WeldMap', 'synthetic.xlsx', repeat('0',64), 'Fixture', code,
 FROM project WHERE code = '$project';
 
 INSERT INTO weld_map_row (project_id, weld_map_drawing_no, joint_no, batch_id, weld_location)
-SELECT project_id, 'SYNC-DRAW', 'SYNC-JOINT', id, 'OLD-SYNC-LOCATION'
-FROM qac_import_batch WHERE project_code = '$project';
+SELECT project_id, 'SYNC-DRAW', joint, id, 'OLD-SYNC-LOCATION'
+FROM qac_import_batch CROSS JOIN (VALUES ('SYNC-JOINT'), ('SYNC-JOINT-2')) AS j(joint)
+WHERE project_code = '$project';
 
 INSERT INTO report_document (project_id, kind, report_no)
 SELECT id, 'Summary', 'OLD-SYNC-REPORT' FROM project WHERE code = '$project';
+INSERT INTO report_document (project_id, kind, report_no, notes)
+SELECT id, 'Summary', 'DEST-SYNC-REPORT', 'do not replace destination' FROM project WHERE code = '$project';
 
 INSERT INTO report_document_joint (project_id, report_id, weld_map_drawing_no, joint_no)
-SELECT r.project_id, r.id, 'SYNC-DRAW', 'SYNC-JOINT'
+SELECT r.project_id, r.id, 'SYNC-DRAW', joint
 FROM report_document r JOIN project p ON p.id = r.project_id
-WHERE p.code = '$project';
+CROSS JOIN (VALUES ('SYNC-JOINT'), ('SYNC-JOINT-2')) AS j(joint)
+WHERE p.code = '$project' AND r.report_no = 'OLD-SYNC-REPORT';
 COMMIT;
 "@
     $seed | & (Join-Path $PostgresBin 'psql.exe') -X -w -h 127.0.0.1 -U $pgUser -d postgres -p $pgPort -v ON_ERROR_STOP=1 | Out-Null
@@ -145,7 +150,7 @@ COMMIT;
         'changes::smoke::real_server_edit_and_unlink_reach_an_offline_profile','--','--exact','--ignored')
     cargo @testArgs
     Assert-LastExit 'Two-profile WMS sync smoke'
-    if ($RegisterContracts -or $WorkspaceChecks) {
+    if ($RegisterContracts -or $WorkspaceChecks -or $ImportContracts) {
         $env:WMS_TEST_CONNECTION = "Host=127.0.0.1;Port=$pgPort;Database=postgres;Username=$pgUser;Password=$pgPassword"
     }
     if ($WorkspaceChecks) {
@@ -154,6 +159,10 @@ COMMIT;
     } elseif ($RegisterContracts) {
         cargo test --offline --locked --manifest-path rust/Cargo.toml -p wms-server -j 2 --test materials_write --test registers_write
         Assert-LastExit 'PostgreSQL register contracts'
+    }
+    if ($ImportContracts -and !$WorkspaceChecks) {
+        cargo test --offline --locked --manifest-path rust/Cargo.toml -p wms-server -j 2 --lib --test import_write
+        Assert-LastExit 'PostgreSQL workbook import contracts'
     }
     $success = $true
 }

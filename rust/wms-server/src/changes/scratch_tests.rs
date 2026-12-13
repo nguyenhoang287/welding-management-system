@@ -538,6 +538,7 @@ async fn verify_data_control_changes(pool: &PgPool) -> Result<(), String> {
         .await
         .map_err(|e| format!("{e:?}"))?;
     let patch = |version, field: &str, value: Option<&str>| DataControlPatch {
+        report_versions: Default::default(),
         drawing_no: "wm-1".into(),
         joint_no: "j1".into(),
         version,

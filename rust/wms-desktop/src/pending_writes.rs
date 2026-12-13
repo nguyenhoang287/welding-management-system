@@ -156,6 +156,7 @@ pub fn PendingWrites(
                                         if entry.status == OutboxStatus::Conflict {
                                             button {
                                                 class: "btn sm primary",
+                                                disabled: !can_keep_conflict(&entry),
                                                 onclick:{
                                                     let client = api.read().clone();
                                                     let local = store.read().clone();
@@ -288,6 +289,25 @@ pub fn PendingWrites(
     }
 }
 
+fn can_keep_conflict(entry: &OutboxEntry) -> bool {
+    let parsed = entry
+        .conflict_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ConflictBody>(json).ok());
+    let Some(conflict) = parsed else {
+        return true;
+    };
+    if conflict.resource != "report_document" {
+        return true;
+    }
+    !entry.path.ends_with(":batch")
+        && conflict
+            .current
+            .as_ref()
+            .and_then(|doc| doc["canReapply"].as_bool())
+            == Some(true)
+}
+
 /// Names who changed the row, when the 409 body told us. A conflict the person
 /// cannot see the other side of is a conflict they cannot decide.
 fn conflict_summary(entry: &OutboxEntry) -> String {
@@ -298,6 +318,25 @@ fn conflict_summary(entry: &OutboxEntry) -> String {
     let Ok(conflict) = serde_json::from_str::<ConflictBody>(json) else {
         return fallback;
     };
+
+    if conflict.resource == "report_document" {
+        let current = conflict.current.as_ref();
+        let number = current
+            .and_then(|doc| doc["reportNo"].as_str())
+            .unwrap_or("not linked");
+        let date = current
+            .and_then(|doc| doc["reportDate"].as_str())
+            .unwrap_or("no date");
+        let notes = current
+            .and_then(|doc| doc["notes"].as_str())
+            .unwrap_or("no notes");
+        let action = if can_keep_conflict(entry) {
+            "Review the current values before choosing Keep mine."
+        } else {
+            "Reload the joint before editing that report again. Your queued draft is still here."
+        };
+        return format!("Current report: {number}, {date}, {notes}. {action}");
+    }
 
     let who = conflict
         .changed_by

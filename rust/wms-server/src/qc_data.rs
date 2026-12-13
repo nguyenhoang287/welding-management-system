@@ -91,6 +91,7 @@ pub struct NdtRequest {
 #[derive(Debug, Clone)]
 pub struct ReportDoc {
     pub id: i64,
+    pub version: i32,
     pub kind: String,
     pub report_no: String,
     pub report_date: Option<NaiveDate>,
@@ -575,7 +576,7 @@ async fn load_uncached(
     }
 
     let rows = crate::db::query(
-        "SELECT d.id, d.kind, d.report_no, d.report_date, d.notes, d.updated_at,
+        "SELECT d.id, d.version, d.kind, d.report_no, d.report_date, d.notes, d.updated_at,
                 u.username AS updated_by_name, l.weld_map_drawing_no, l.joint_no
          FROM report_document_joint l
          JOIN report_document d ON d.id = l.report_id
@@ -592,6 +593,7 @@ async fn load_uncached(
         if let Some(joint) = joints.get_mut(&(drawing_no, joint_no)) {
             joint.reports.push(ReportDoc {
                 id: row.get("id"),
+                version: row.get("version"),
                 kind: row.get("kind"),
                 report_no: row.get("report_no"),
                 report_date: row.get("report_date"),

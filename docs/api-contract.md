@@ -514,10 +514,10 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
 | GET | `/api/v1/projects/{code}/weld-summary` | `drawingNo=`, `holder=construction\|qc`, `stage=`, `q=`, `page`, `pageSize` | sổ tổng hợp chỉ đọc: identity + 7 bước + holder + QC evidence roll-up | `403` thiếu `production.view` |
 | GET | `/api/v1/projects/{code}/weld-summary:report` | `format=xlsx\|pdf\|docx`, `drawingNo=`, `holder=` | báo cáo Weld Summary tiếng Việt, MỌI dòng khớp | `422` sai `format` |
 | GET | `/api/v1/projects/{code}/data-control` | `drawingNo=`, `q=`, `status=Completed\|Not Complete`, `page`, `pageSize` | sổ Data Control: 104 giá trị keyed theo `DATA_CONTROL_COLUMNS` | `403` thiếu `quality.view` |
-| PATCH | `/api/v1/projects/{code}/data-control/rows` | `{drawingNo, jointNo, version, values}` | row sau khi sửa; **chỉ** metadata weld map + report document (`report_no/date/notes`) được ghi; request Fit-up/Visual và header NDT bị đóng băng; QC result append-only | `403` thiếu `weldmap.edit`/`quality.edit`; `409` version; `422` cột derived/evidence/frozen (`fieldErrors`) |
+| PATCH | `/api/v1/projects/{code}/data-control/rows` | `{drawingNo, jointNo, version, values, reportVersions?}` | row sau khi sửa; **chỉ** metadata weld map + report document (`report_no/date/notes`) được ghi; request Fit-up/Visual và header NDT bị đóng băng; QC result append-only | `403` thiếu `weldmap.edit`/`quality.edit`; `409` version; `422` cột derived/evidence/frozen (`fieldErrors`) |
 | GET | `/api/v1/projects/{code}/data-control:export` | `template=true` | workbook .xlsx 104 cột đúng header khách; ghi `export_log` | `quality.view` |
 | POST | `/api/v1/projects/{code}/data-control:import` | multipart `file`, `dryRun=true` | metadata-only (weld map + report document), `rowErrors` theo dòng Excel; cột evidence/frozen bị từ chối | `weldmap.edit` + `quality.edit` |
-| PATCH | `/api/v1/projects/{code}/data-control/rows:batch` | `{rows:[{drawingNo, jointNo, version, values}]}` | nhiều dòng / 1 transaction / 1 lần load; `409` version | `weldmap.edit` + `quality.edit` |
+| PATCH | `/api/v1/projects/{code}/data-control/rows:batch` | `{rows:[{drawingNo, jointNo, version, values, reportVersions?}]}` | nhiều dòng / 1 transaction / 1 lần load; `409` version | `weldmap.edit` + `quality.edit` |
 | POST | `/api/v1/projects/{code}/qc/amendments` | `{inspectionId, reason, …fields}` | `201` amendment `Prepared`; bản gốc không đổi | `quality.edit`; tự duyệt bị chặn |
 | POST | `/api/v1/projects/{code}/qc/amendments/{tail}` | `{note}` | `201` amendment `Applied`; giá trị hiệu lực do `qc_data` suy dẫn | `quality.approve`; khác người đề xuất |
 | GET | `/api/v1/projects/{code}/qc/amendments/list` | `inspectionId=` | lịch sử amend của joint | `quality.view` |
@@ -526,6 +526,8 @@ Mã lưu `Dimension` giữ nguyên vì dữ liệu và file Excel đang dùng n�
 | GET | `/api/v1/projects/{code}/ndt-requests/{id}` | — | request + lines | `404` |
 | GET | `/api/v1/projects/{code}/ndt-requests/{id}/export` | — | workbook .xlsx đúng shape import QC để nhà thầu điền | `quality.view`; `404` |
 | POST | `/api/v1/projects/{code}/ndt-requests/{id}/apply` | — | `200` + `{passed, failed, notReady}` | `422` khi báo cáo chưa đầy đủ; cần `quality.edit` + `production.judge` |
+
+Data Control trả reportVersions theo loại báo cáo (ví dụ Summary), mỗi mục gồm reportId và version. Khi sửa ngày/ghi chú của báo cáo đã liên kết, gửi lại đúng phiên bản đã đọc. Nếu báo cáo đổi, API trả 409 report_document và Desktop giữ bản nháp. Gắn số báo cáo sẵn có không sửa ngày/ghi chú của báo cáo đích. Workbook vẫn tạo và ghép báo cáo, nhưng từ chối ghi đè metadata của báo cáo dùng chung hoặc chưa liên kết; lỗi nêu số dòng và không ghi dở cả file.
 
 **Ghi chú:**
 

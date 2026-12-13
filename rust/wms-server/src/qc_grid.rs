@@ -163,6 +163,7 @@ fn project_row(kind: GridKind, joint: &JointFacts, tz: chrono_tz::Tz) -> DataCon
         joint_no: source.joint_no,
         version: source.version,
         values,
+        report_versions: source.report_versions,
     }
 }
 

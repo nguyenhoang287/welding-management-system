@@ -394,8 +394,12 @@ impl WmsApi {
         let Ok(conflict) = serde_json::from_str::<wms_contract::ConflictBody>(conflict_json) else {
             return Ok(false);
         };
-        let Some(body) = wms_sync::rules::restamp_version(&entry.body, conflict.current_version)
-        else {
+        let restamped = if conflict.resource == "report_document" {
+            restamp_report_version(&entry.body, &conflict)
+        } else {
+            wms_sync::rules::restamp_version(&entry.body, conflict.current_version)
+        };
+        let Some(body) = restamped else {
             return Ok(false);
         };
         store
@@ -499,4 +503,25 @@ async fn find_entry(
         .map_err(|e| ApiFailure::Invalid(e.to_string()))?
         .into_iter()
         .find(|entry| entry.id == id))
+}
+
+// Re-applying a draft may override a later revision of the SAME report only.
+// Never change the weld-map version or replay a draft onto a new link.
+pub(crate) fn restamp_report_version(
+    body: &[u8],
+    conflict: &wms_contract::ConflictBody,
+) -> Option<Vec<u8>> {
+    let report = conflict.current.as_ref()?;
+    if report["canReapply"].as_bool() != Some(true) || conflict.current_version <= 0 {
+        return None;
+    }
+    let kind = report["reportKind"].as_str()?;
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    // Batch retries need a whole-batch review. Never silently advance one row.
+    let seen = value.get_mut("reportVersions")?.get_mut(kind)?;
+    if seen["reportId"].as_i64() != Some(conflict.id) {
+        return None;
+    }
+    seen["version"] = serde_json::json!(conflict.current_version);
+    serde_json::to_vec(&value).ok()
 }

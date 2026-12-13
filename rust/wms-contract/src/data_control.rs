@@ -10,6 +10,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Revision of the report document itself, not the joint or its weld map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportVersion {
+    pub report_id: i64,
+    pub version: i32,
+}
+
 /// One joint as the Data Control grid sees it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataControlRowDto {
@@ -25,6 +33,13 @@ pub struct DataControlRowDto {
     /// Keyed by `DATA_CONTROL_COLUMNS[i].key`. Every catalogue key is present;
     /// an empty string is a blank cell, not a missing column.
     pub values: BTreeMap<String, String>,
+    /// Keyed by report kind (for example, Summary); only linked documents.
+    #[serde(
+        rename = "reportVersions",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub report_versions: BTreeMap<String, ReportVersion>,
 }
 
 /// The changed cells of one row. A key absent from `values` was not edited;
@@ -40,6 +55,13 @@ pub struct DataControlPatch {
     /// The version the editor read. A mismatch is a 409, not a silent merge.
     pub version: i32,
     pub values: BTreeMap<String, Option<String>>,
+    /// The report identities and revisions observed by this editor.
+    #[serde(
+        rename = "reportVersions",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub report_versions: BTreeMap<String, ReportVersion>,
 }
 
 /// Many row patches in one request. The server applies them in one transaction

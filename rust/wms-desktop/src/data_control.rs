@@ -102,6 +102,7 @@ mod tests {
 
     fn row(drawing: &str, joint: &str, version: i32, values: &[(&str, &str)]) -> DataControlRowDto {
         DataControlRowDto {
+            report_versions: Default::default(),
             weld_map_id: 1,
             drawing_no: drawing.into(),
             joint_no: joint.into(),
@@ -308,6 +309,7 @@ mod tests {
     #[test]
     fn a_cell_patch_is_a_patch_with_its_own_idempotency_key() {
         let patch = DataControlPatch {
+            report_versions: Default::default(),
             drawing_no: "D/1".into(),
             joint_no: "J-1".into(),
             version: 2,

@@ -756,6 +756,7 @@ mod tests {
 
     fn row(values: &[(&str, &str)]) -> DataControlRowDto {
         DataControlRowDto {
+            report_versions: Default::default(),
             weld_map_id: 1,
             drawing_no: "D-1".into(),
             joint_no: "J-1".into(),

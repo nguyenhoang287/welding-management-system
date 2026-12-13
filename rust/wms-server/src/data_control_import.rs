@@ -196,7 +196,26 @@ pub async fn import_workbook(
                 fields,
                 user,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if !error.status.is_client_error() {
+                    return error;
+                }
+                let message = error.field_errors.as_ref().map_or_else(
+                    || error.message.clone(),
+                    |fields| {
+                        fields
+                            .values()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    },
+                );
+                ApiError::import_failed(
+                    "Data Control file refused; fix the named rows.",
+                    BTreeMap::from([(row.source_row.to_string(), message)]),
+                )
+            })?;
         }
     }
     for chunk in source_rows.chunks(200) {

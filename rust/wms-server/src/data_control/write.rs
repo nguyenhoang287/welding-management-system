@@ -337,18 +337,14 @@ pub(super) async fn apply(
     let mut report_changed = false;
     for (kind, fields) in &reports {
         let original = linked_report(tx, project.id, &drawing_no, &joint_no, kind).await?;
-        if original.is_none()
-            && !fields.contains_key("report_no")
-            && fields
-                .values()
-                .any(|value| value.as_deref().is_some_and(|v| !v.trim().is_empty()))
-        {
-            return Err(ApiError::invalid(
-                report_key(kind, "report_no"),
-                "Enter a report number first.",
-            ));
-        }
-        if !upsert_report(tx, project.id, &drawing_no, &joint_no, kind, fields, user).await? {
+        let location = ReportLocation {
+            project_id: project.id,
+            drawing: &drawing_no,
+            joint: &joint_no,
+            kind,
+        };
+        let policy = ReportWrite::Grid(patch.report_versions.get(kind).copied());
+        if !write_report(tx, location, fields, user, policy).await? {
             continue;
         }
         report_changed = true;
@@ -440,6 +436,12 @@ pub(super) async fn update_weld_map(
     Ok(updated.is_some())
 }
 
+#[derive(Clone, Copy)]
+enum ReportWrite {
+    Grid(Option<wms_contract::data_control::ReportVersion>),
+    Workbook,
+}
+
 pub(crate) async fn upsert_report(
     tx: &mut crate::db::PgConnection,
     project_id: i64,
@@ -449,19 +451,100 @@ pub(crate) async fn upsert_report(
     fields: &BTreeMap<String, Option<String>>,
     user: &CurrentUser,
 ) -> ApiResult<bool> {
-    // Read the current link BEFORE touching it. A patch carrying only a date or a
-    // remark must not silently drop the report document this joint is linked to.
-    let current = linked_report(tx, project_id, drawing, joint, kind).await?;
+    // Workbook edits and desktop edits serialize their writes to the same
+    // link, even if the workbook row has no weld-map cells of its own.
+    let locked = crate::db::query(
+        "SELECT weld_map_drawing_no::text AS drawing_no, joint_no::text AS joint_no FROM weld_map_row
+         WHERE project_id = $1 AND weld_map_drawing_no = $2::citext AND joint_no = $3::citext
+         ORDER BY id DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(project_id)
+    .bind(drawing)
+    .bind(joint)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(locked) = locked else {
+        return Err(ApiError::not_found("Joint not found in the weld map."));
+    };
+    let canonical_drawing: String = locked.get("drawing_no");
+    let canonical_joint: String = locked.get("joint_no");
+    let location = ReportLocation {
+        project_id,
+        drawing: &canonical_drawing,
+        joint: &canonical_joint,
+        kind,
+    };
+    write_report(tx, location, fields, user, ReportWrite::Workbook).await
+}
 
+#[derive(Clone, Copy)]
+struct ReportLocation<'a> {
+    project_id: i64,
+    drawing: &'a str,
+    joint: &'a str,
+    kind: &'a str,
+}
+
+async fn write_report(
+    tx: &mut crate::db::PgConnection,
+    location: ReportLocation<'_>,
+    fields: &BTreeMap<String, Option<String>>,
+    user: &CurrentUser,
+    policy: ReportWrite,
+) -> ApiResult<bool> {
+    let ReportLocation {
+        project_id,
+        drawing,
+        joint,
+        kind,
+    } = location;
+    let original = linked_report(tx, project_id, drawing, joint, kind).await?;
+    let original_id = original.as_ref().and_then(|report| report["id"].as_i64());
     let carried_no = fields.get("report_no");
+    let report_date = match fields.get("report_date").and_then(|value| value.as_deref()) {
+        None => None,
+        Some(text) if text.trim().is_empty() => None,
+        Some(text) => Some(parse_date(text).ok_or_else(|| {
+            ApiError::invalid(report_key(kind, "report_date"), "Use dd/MM/yyyy.")
+        })?),
+    };
+    let notes = fields
+        .get("notes")
+        .cloned()
+        .flatten()
+        .filter(|text| !text.trim().is_empty());
+    let has_date = fields.contains_key("report_date");
+    let has_notes = fields.contains_key("notes");
+    let metadata = has_date || has_notes;
+    let expectation = match policy {
+        ReportWrite::Grid(expected) => expected,
+        ReportWrite::Workbook => None,
+    };
+
+    if metadata && expectation.is_some_and(|seen| Some(seen.report_id) != original_id) {
+        return Err(report_conflict(
+            kind,
+            expectation,
+            original.as_ref(),
+            "This joint now points to another report. Reload before editing the report date or notes.",
+            false,
+        ));
+    }
+
     let report_no = match carried_no {
         Some(Some(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
-        Some(_) => None, // an explicit blank clears the cell
-        None => current
+        Some(_) => None,
+        None => original
             .as_ref()
             .and_then(|doc| doc["report_no"].as_str().map(str::to_owned)),
     };
     let Some(report_no) = report_no else {
+        if report_date.is_some() || notes.is_some() {
+            return Err(ApiError::invalid(
+                report_key(kind, "report_no"),
+                "Enter a report number first.",
+            ));
+        }
         return if carried_no.is_some() {
             remove_report_links(tx, project_id, drawing, joint, kind, None).await
         } else {
@@ -469,56 +552,104 @@ pub(crate) async fn upsert_report(
         };
     };
 
-    let report_date = match fields.get("report_date") {
-        None => None,
-        Some(Some(text)) if text.trim().is_empty() => None,
-        Some(Some(text)) => Some(parse_date(text).ok_or_else(|| {
-            ApiError::invalid(report_key(kind, "report_date"), "Use dd/MM/yyyy.")
-        })?),
-        Some(None) => None,
-    };
-    let notes = fields.get("notes").cloned().flatten();
-    let has_date = fields.contains_key("report_date");
-    let has_notes = fields.contains_key("notes");
-
-    let id = crate::db::query(
+    // Never use an upsert that can update the competing insert. Insert without
+    // overwriting, then lock the winning document and check its own revision.
+    let inserted: Option<i64> = crate::db::query_scalar(
         "INSERT INTO report_document
              (project_id, kind, report_no, report_date, notes, created_by, updated_by)
          VALUES ($1, $2, $3, $4, $5, $6, $6)
-         ON CONFLICT (project_id, kind, report_no)
-         DO UPDATE SET report_date = CASE WHEN $7 THEN EXCLUDED.report_date ELSE report_document.report_date END,
-                       notes = CASE WHEN $8 THEN EXCLUDED.notes ELSE report_document.notes END,
-                       updated_at = now(), updated_by = EXCLUDED.updated_by,
-                       version = report_document.version + 1
-         WHERE ($7 AND report_document.report_date IS DISTINCT FROM EXCLUDED.report_date)
-            OR ($8 AND report_document.notes IS DISTINCT FROM EXCLUDED.notes)
-         RETURNING id",
+         ON CONFLICT (project_id, kind, report_no) DO NOTHING RETURNING id",
     )
     .bind(project_id)
     .bind(kind)
     .bind(&report_no)
     .bind(report_date)
-    .bind(notes)
+    .bind(&notes)
     .bind(user.id)
-    .bind(has_date)
-    .bind(has_notes)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| crate::qc::map_qc_write_error_shared(error, Some(&report_no)))?;
-    // ON CONFLICT can skip an unchanged document. Resolve its id in a new
-    // statement so read-committed also sees a concurrent committed insert.
-    let document_changed = id.is_some();
-    let id: i64 = match id {
-        Some(row) => row.get("id"),
-        None => crate::db::query_scalar(
-            "SELECT id FROM report_document WHERE project_id = $1 AND kind = $2 AND report_no = $3",
+
+    let (id, document_changed) = if let Some(id) = inserted {
+        (id, true)
+    } else {
+        let target = crate::db::query(
+            "SELECT id, version, report_date, notes, updated_at FROM report_document
+             WHERE project_id = $1 AND kind = $2 AND report_no = $3 FOR UPDATE",
         )
         .bind(project_id)
         .bind(kind)
         .bind(&report_no)
         .fetch_one(&mut *tx)
-        .await?,
+        .await?;
+        let id: i64 = target.get("id");
+        let version: i32 = target.get("version");
+        let old_date: Option<NaiveDate> = target.get("report_date");
+        let old_notes: Option<String> = target.get("notes");
+        let changed = (has_date && old_date != report_date) || (has_notes && old_notes != notes);
+        if changed {
+            let same_link = original_id == Some(id);
+            let document = serde_json::json!({
+                "id": id, "version": version, "report_no": report_no,
+                "report_date": old_date, "notes": old_notes,
+                "updated_at": target.get::<DateTime<Utc>, _>("updated_at"),
+            });
+            match policy {
+                ReportWrite::Grid(Some(expected))
+                    if same_link && expected.report_id == id && expected.version == version => {}
+                ReportWrite::Grid(expected) => {
+                    return Err(report_conflict(
+                        kind,
+                        expected,
+                        Some(&document),
+                        if same_link {
+                            "The report changed while you were editing. Review the current report before saving."
+                        } else {
+                            "The destination report already exists. Link its number first, then review the report before editing its date or notes."
+                        },
+                        same_link && expected.is_some_and(|seen| seen.report_id == id),
+                    ));
+                }
+                ReportWrite::Workbook => {
+                    let other_joints: bool = crate::db::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM report_document_joint
+                         WHERE report_id = $1 AND (weld_map_drawing_no <> $2::citext OR joint_no <> $3::citext))",
+                    )
+                    .bind(id)
+                    .bind(drawing)
+                    .bind(joint)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !same_link || other_joints {
+                        return Err(ApiError::invalid(
+                            report_key(kind, "report_no"),
+                            format!(
+                                "Report '{report_no}' already exists. A workbook can link it with its current metadata, but cannot overwrite it from another joint. Edit the linked report in Data Control first."
+                            ),
+                        ));
+                    }
+                }
+            }
+            crate::db::query(
+                "UPDATE report_document
+                 SET report_date = CASE WHEN $4 THEN $2 ELSE report_date END,
+                     notes = CASE WHEN $5 THEN $3 ELSE notes END,
+                     updated_at = clock_timestamp(), updated_by = $6, version = version + 1
+                 WHERE id = $1 AND version = $7",
+            )
+            .bind(id)
+            .bind(report_date)
+            .bind(notes)
+            .bind(has_date)
+            .bind(has_notes)
+            .bind(user.id)
+            .bind(version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        (id, changed)
     };
+
     let added = crate::db::query(
         "INSERT INTO report_document_joint
              (project_id, report_id, weld_map_drawing_no, joint_no, created_by)
@@ -537,6 +668,49 @@ pub(crate) async fn upsert_report(
     Ok(document_changed || added.rows_affected() > 0 || removed)
 }
 
+fn report_conflict(
+    kind: &str,
+    expected: Option<wms_contract::data_control::ReportVersion>,
+    document: Option<&serde_json::Value>,
+    message: &str,
+    can_reapply: bool,
+) -> ApiError {
+    let id = document
+        .and_then(|doc| doc["id"].as_i64())
+        .or(expected.map(|seen| seen.report_id))
+        .unwrap_or_default();
+    let version = document
+        .and_then(|doc| doc["version"].as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or_default();
+    ApiError::conflict(
+        message,
+        ConflictBody {
+            resource: "report_document".into(),
+            id,
+            expected_version: expected.map_or(0, |seen| seen.version),
+            current_version: version,
+            changed_by: None,
+            changed_at: document
+                .and_then(|doc| serde_json::from_value(doc["updated_at"].clone()).ok()),
+            changed_fields: ["report_no", "report_date", "notes"]
+                .into_iter()
+                .filter_map(|field| {
+                    let key = report_key(kind, field);
+                    (report_field(key) == Some((kind, field))).then_some(key)
+                })
+                .map(str::to_owned)
+                .collect(),
+            current: Some(serde_json::json!({
+                "reportKind": kind, "canReapply": can_reapply,
+                "reportNo": document.map(|doc| &doc["report_no"]),
+                "reportDate": document.map(|doc| &doc["report_date"]),
+                "notes": document.map(|doc| &doc["notes"]),
+            })),
+        },
+    )
+}
+
 async fn linked_report(
     tx: &mut crate::db::PgConnection,
     project_id: i64,
@@ -545,7 +719,8 @@ async fn linked_report(
     kind: &str,
 ) -> ApiResult<Option<serde_json::Value>> {
     Ok(crate::db::query_scalar(
-        "SELECT jsonb_build_object('report_no', d.report_no, 'report_date', d.report_date, 'notes', d.notes)
+        "SELECT jsonb_build_object('id', d.id, 'version', d.version, 'report_no', d.report_no,
+                                    'report_date', d.report_date, 'notes', d.notes, 'updated_at', d.updated_at)
          FROM report_document_joint l
          JOIN report_document d ON d.id = l.report_id
          WHERE l.project_id = $1 AND l.weld_map_drawing_no = $2::citext
