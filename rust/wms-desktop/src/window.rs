@@ -24,8 +24,13 @@ use wms_storage::SqliteStore;
 use crate::ui::Route;
 use crate::{ScreenProps, screen};
 
+#[path = "window_refresh.rs"]
+mod refresh;
+pub(crate) use refresh::{RefreshFrame, RemoteRevision};
+
 /// The serial of the window that owns the login and the project gate.
 pub(crate) const MAIN_WINDOW: u64 = 0;
+pub(crate) const REMOTE_FOLLOWER: u64 = u64::MAX;
 
 /// Clipboard feedback is local to this window and never broadcasts a data change.
 #[derive(Clone, Copy)]
@@ -177,10 +182,7 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
     let store = use_signal(|| services.store.clone());
     let user_id = services.user_id;
     let mut notice = use_signal(|| None::<(String, bool)>);
-    // A screen is re-mounted (not just re-rendered) when the data changed
-    // elsewhere: every screen owns its loaders and caches behind its own hooks,
-    // so a fresh instance is the one reload every screen understands without a
-    // new prop on twelve components.
+    // Each window handles data changes without replacing pending editors.
     let mut tick = use_signal(|| 0u32);
     let mut receiver = Some(event_sender().subscribe());
     let host_for_events = host.clone();
@@ -261,13 +263,10 @@ fn SecondaryApp(props: SecondaryProps) -> Element {
             // full-height work surface, everything else is a padded page.
             main {
                 class: if title_route.is_grid_page() { "page page-grid" } else { "page" },
-                // A one-item keyed list: a changed key rebuilds the screen
-                // (and reloads it), which is what a data change elsewhere
-                // asks for.
-                for generation in [tick()] {
-                    div { key: "{title_route:?}-{generation}", style: "display: contents",
-                        {screen(title_route, screen_props.clone())}
-                    }
+                RefreshFrame {
+                    route,
+                    revision: tick,
+                    {screen(title_route, screen_props.clone())}
                 }
             }
         }

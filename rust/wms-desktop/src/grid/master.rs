@@ -6,7 +6,9 @@
 //! column picker, split-pane virtualization, and pagination. Only the column
 //! catalogue, frozen columns, editability predicate, and header actions differ.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -143,6 +145,10 @@ fn grid_key(
     client.cache_key(&path)
 }
 
+fn can_reconcile_remote(active: Option<&ActiveCell>) -> bool {
+    active.is_none_or(|cell| !cell.editing)
+}
+
 #[component]
 pub(crate) fn MasterGrid(
     kind: MasterGridKind,
@@ -176,10 +182,31 @@ pub(crate) fn MasterGrid(
     let mut picker_open = use_signal(|| false);
     let mut reload = use_signal(|| 0u32);
     let mut sheet = SheetState::use_init();
+    // Do not auto-refresh the workbook behind an NDT form. The window's
+    // explicit reload prompt handles that route.
+    let remote_revision = try_use_context::<crate::window::RemoteRevision>()
+        .filter(|_| kind != MasterGridKind::Qc(QcGridKind::Ndt));
+    let mut seen_remote = use_signal(|| remote_revision.map_or(0, |ctx| (ctx.0)()));
+    let mut remote_request = use_signal(|| 0u32);
+    let mut deferred = use_signal(|| false);
+    let started_remote = use_hook(|| Rc::new(Cell::new(0u32)));
+    use_effect(move || {
+        if let Some(remote) = remote_revision {
+            let revision = (remote.0)();
+            let pending = deferred() || revision != seen_remote();
+            if pending && can_reconcile_remote(sheet.active.read().as_ref()) {
+                seen_remote.set(revision);
+                deferred.set(false);
+                remote_request += 1;
+            }
+        }
+    });
 
     let loader_code = project_code.clone();
     use_effect(move || {
         let _tick = reload();
+        let ordinal = remote_request();
+        let from_remote = started_remote.replace(ordinal) != ordinal;
         let _parent_refresh = external_reload.map(|signal| signal());
         let current_page = page();
         let current_page_size = page_size();
@@ -192,6 +219,11 @@ pub(crate) fn MasterGrid(
         let generation = load_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let load_generation = load_generation.clone();
         spawn(async move {
+            if from_remote && !can_reconcile_remote(sheet.active.peek().as_ref()) {
+                deferred.set(true);
+                loading.set(false);
+                return;
+            }
             loading.set(true);
             failure.set(None);
             let query = grid_query(&term, &drawing_no, &chosen_status);
@@ -224,6 +256,11 @@ pub(crate) fn MasterGrid(
             if load_generation.load(Ordering::SeqCst) != generation {
                 return;
             }
+            if from_remote && !can_reconcile_remote(sheet.active.peek().as_ref()) {
+                deferred.set(true);
+                loading.set(false);
+                return;
+            }
             match result {
                 Ok(result) => {
                     if let Ok(bytes) = serde_json::to_vec(&result) {
@@ -238,11 +275,24 @@ pub(crate) fn MasterGrid(
                     if load_generation.load(Ordering::SeqCst) != generation {
                         return;
                     }
+                    // The cache write yielded. An editor may have opened
+                    // meanwhile; do not replace the row beneath its draft.
+                    if from_remote && !can_reconcile_remote(sheet.active.peek().as_ref()) {
+                        deferred.set(true);
+                        loading.set(false);
+                        return;
+                    }
                     total.set(result.total);
                     rows.set(result.items);
                     loaded_key.set(Some(key));
                 }
                 Err(error) if error.is_offline() => {
+                    if from_remote && loaded_key.peek().as_ref() == Some(&key) {
+                        // The connection fell again after the poll. Keep the
+                        // screen; recovery sends another revision.
+                        loading.set(false);
+                        return;
+                    }
                     let cached = local.cache_get(&key).await;
                     if load_generation.load(Ordering::SeqCst) != generation {
                         return;
@@ -520,7 +570,13 @@ pub(crate) fn MasterGrid(
         let Some(cell) = (sheet.active)() else {
             return;
         };
-        if cell.row != blur_row || cell.key != blur_key || !cell.dirty() {
+        if cell.row != blur_row || cell.key != blur_key || !cell.editing {
+            return;
+        }
+        if !cell.dirty() {
+            if let Some(current) = sheet.active.write().as_mut() {
+                current.editing = false;
+            }
             return;
         }
         let all = rows();
@@ -563,6 +619,11 @@ pub(crate) fn MasterGrid(
 
     rsx! {
         div { class: "dc-page",
+            if remote_revision.is_some_and(|context| (context.0)() != seen_remote()) || deferred() {
+                div { class: "banner", role: "status",
+                    span { "New data will load when you finish editing." }
+                }
+            }
             PageHead {
                 title: kind.title().to_string(),
                 sub: Some(kind.subtitle(total(), columns.len())),
@@ -743,5 +804,28 @@ pub(crate) fn MasterGrid(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn remote_rows_wait_for_the_editor_even_before_the_first_keystroke() {
+        let mut cell = ActiveCell {
+            row: "W1/J1".into(),
+            key: "location".into(),
+            draft: "old".into(),
+            original: "old".into(),
+            editing: true,
+        };
+        assert!(!can_reconcile_remote(Some(&cell)));
+        cell.draft = "keep my draft".into();
+        assert!(!can_reconcile_remote(Some(&cell)));
+        assert_eq!(cell.draft, "keep my draft");
+        cell.editing = false;
+        assert!(can_reconcile_remote(Some(&cell)));
+        assert!(can_reconcile_remote(None));
     }
 }

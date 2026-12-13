@@ -21,6 +21,20 @@ pub(crate) use routing::{ScreenProps, screen};
 
 use auth::{ProjectGate, SignIn, ToastMessage, push_toast, remove_toast};
 
+async fn pull_remote_changes(client: &WmsApi, store: &dyn SyncStore, code: &str) -> bool {
+    let mut changed = false;
+    for scope in [Some(code), None] {
+        match client.poll_change_feed(store, scope).await {
+            Ok(updated) => changed |= updated,
+            Err(error) if error.status() != Some(401) => {
+                tracing::debug!(scope, %error, "could not pull remote changes; leaving checkpoint intact");
+            }
+            Err(_) => break,
+        }
+    }
+    changed
+}
+
 #[component]
 pub(crate) fn App() -> Element {
     let username = use_signal(String::new);
@@ -181,59 +195,63 @@ pub(crate) fn App() -> Element {
                             kind: window::WindowEventKind::CloseAll,
                         });
                         window::clear();
+                        continue;
                     }
                     trigger = sync_rx.recv(), if sync_channel_open => {
                         if trigger.is_none() {
                             sync_channel_open = false;
                             continue;
                         }
-                        if !signed_in() || project().is_none() {
-                            continue;
-                        }
-                        let client = api.read().clone();
-                        let up = client.server_is_up().await;
-                        server_offline.set(!up);
-                        if up {
-                            let local = store.read().clone();
-                        if let Err(failure) = client.drain_outbox(local.as_ref()).await
-                            && !matches!(failure.status(), Some(401)) {
-                                server_offline.set(failure.is_offline());
-                            }
-                            if let Ok(rows) = local.pending().await {
-                                let counts = pending_writes::QueueCounts::from_entries(&rows);
-                                pending_count.set(counts.pending);
-                                blocked_count.set(counts.blocked);
-                            }
-                        }
                     }
-                    _ = interval.tick() => {
-                        if !signed_in() || project().is_none() {
-                            continue;
-                        }
-                        let client = api.read().clone();
-                        let up = client.server_is_up().await;
-                        server_offline.set(!up);
-                        if up {
-                            let local = store.read().clone();
-                            if let Err(failure) = client.drain_outbox(local.as_ref()).await
-                                && !matches!(failure.status(), Some(401)) {
-                                    server_offline.set(failure.is_offline());
-                                }
-                            if let Ok(rows) = local.pending().await {
-                                let counts = pending_writes::QueueCounts::from_entries(&rows);
-                                pending_count.set(counts.pending);
-                                blocked_count.set(counts.blocked);
-                            }
-                        }
-                    }
+                    _ = interval.tick() => {}
+                }
+
+                let Some(chosen) = project().filter(|_| signed_in()) else {
+                    continue;
+                };
+                let generation = auth_generation();
+                let client = api.read().clone();
+                let recovered = *server_offline.peek();
+                let up = client.server_is_up().await;
+                if auth_generation() != generation || !signed_in() {
+                    continue;
+                }
+                server_offline.set(!up);
+                if !up {
+                    continue;
+                }
+                let local = store.read().clone();
+                let result = client.drain_outbox(local.as_ref()).await;
+                if auth_generation() != generation || !signed_in() {
+                    continue;
+                }
+                if let Err(failure) = result
+                    && failure.is_offline()
+                {
+                    server_offline.set(true);
+                    continue;
+                }
+                if let Ok(rows) = local.pending().await {
+                    let counts = pending_writes::QueueCounts::from_entries(&rows);
+                    pending_count.set(counts.pending);
+                    blocked_count.set(counts.blocked);
+                }
+                let changed = pull_remote_changes(&client, local.as_ref(), &chosen.code).await;
+                if auth_generation() == generation
+                    && signed_in()
+                    && project().is_some_and(|p| p.id == chosen.id)
+                    && (recovered || changed)
+                {
+                    let _ = window::event_sender().send(window::WindowEvent {
+                        source: window::REMOTE_FOLLOWER,
+                        kind: window::WindowEventKind::Data,
+                    });
                 }
             }
         }
     });
 
-    // A write in another window re-mounts the screen below (see `tick`): every
-    // screen owns its loaders behind its own hooks, so a fresh instance is the
-    // one reload that needs no new prop on twelve components.
+    // Window-local revision; each screen decides when it is safe to apply.
     let mut tick = use_signal(|| 0u32);
     let mut event_rx = Some(window::event_sender().subscribe());
     use_future(move || {
@@ -635,12 +653,10 @@ pub(crate) fn App() -> Element {
                 on_navigate: move |next| route.set(next),
                 on_sign_out: move |_| sign_out.call(()),
 
-                // A one-item keyed list, not a keyed element: Dioxus matches
-                // keys between list items, and a changed key is what makes it
-                // build the screen again (and reload) instead of patching it.
-                for generation in [tick()] {
-                    div { key: "{route():?}-{generation}", style: "display: contents",
-                        {screen(route(), ScreenProps {
+                window::RefreshFrame {
+                    route,
+                    revision: tick,
+                    {screen(route(), ScreenProps {
                             project_code: chosen.code.clone(),
                             api,
                             store,
@@ -654,7 +670,6 @@ pub(crate) fn App() -> Element {
                             on_open_ndt: EventHandler::new(move |_| route.set(Route::NdtRequests)),
                             on_pop_out: Some(EventHandler::new(move |_| window::open_window(route()))),
                         })}
-                    }
                 }
 
                 if !toast().is_empty() {

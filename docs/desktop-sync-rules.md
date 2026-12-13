@@ -30,13 +30,23 @@ PostgreSQL giữ dữ liệu nghiệp vụ. SQLite lưu lệnh chờ và các b�
 ## Change feed
 
 [Server](../rust/wms-server/src/changes.rs) cung cấp `GET /api/v1/changes` và `GET /api/v1/projects/{code}/changes`.
-Feed báo khóa và trạng thái xóa để client bỏ cache rồi đọc lại. Vòng 20 giây của desktop hiện kiểm tra kết nối và gửi outbox, không tự tải mọi thay đổi của người khác.
+Feed báo khóa và trạng thái xóa, không trả dữ liệu để ghi đè bản nháp. Vòng nền 20 giây kéo feed theo công ty và dự án đang mở. Checkpoint SQLite tách theo server, tài khoản và phạm vi; không thay đổi outbox.
+
+- Data Control, Fit-up, Visual và Weld Summary làm mới lưới tại chỗ, giữ bộ lọc và hoãn trong lúc nhập ô. Dashboard tự tải lại. Các màn còn lại chỉ đưa lời nhắc làm mới, không tự đóng biểu mẫu.
+- Lỗi đường truyền không tiến checkpoint. Khi kết nối lại, đọc tiếp các trang và vô hiệu hóa đúng bộ đệm. Giữ vùng chồng lấp hai phút và loại trùng thông báo đã thấy để không bỏ lỡ giao dịch commit muộn.
 
 - Giữ thứ tự trong [catalogue](../rust/wms-server/src/changes/catalogue.rs) vì vị trí bảng thuộc cursor. Thêm nguồn mới ở cuối, khai đúng quyền và cờ append-only. Giữ điều kiện org ở project và membership. Sau khi qua quyền dự án, bỏ qua entity thiếu quyền xem.
-- [Cursor](../rust/wms-sync/src/change_cursor.rs) là base64url không padding của `v1|ticks|tableOrder|id`. Một tick bằng 100 ns từ 0001-01-01 UTC. Trong một lượt, theo `nextCursor` đến khi hết trang. Chỉ lưu mốc sau khi xử lý đủ.
+- [Cursor](../rust/wms-sync/src/change_cursor.rs) là base64url không padding của `v1|ticks|tableOrder|id`. Một tick bằng 100 ns từ 0001-01-01 UTC. Trong một lượt, theo `nextCursor` đến khi hết trang. Nếu phải dừng do giới hạn mỗi lần poll, chỉ lưu cursor của trang đã xử lý; lưu mốc server khi đã đọc xong.
 - Lùi `since` hai phút khi bắt đầu lượt sau vì PostgreSQL đóng dấu thời gian ở đầu transaction. Không ghi đè cursor đã lưu bằng mốc lùi, không dùng giá trị `updated_at` lớn nhất làm cursor.
 
 ## Kiểm tra từ gốc repo
+
+Chạy diễn tập hai hồ sơ SQLite trên WMS Server và PostgreSQL khởi tạo mới, không dùng dữ liệu thật:
+
+```powershell
+pwsh -NoProfile -File rust/scripts/verify-desktop-sync.ps1
+```
+Thêm -RegisterContracts để kiểm ghi vật tư và bản vẽ, hoặc -WorkspaceChecks để kiểm cả workspace trên chính cụm PostgreSQL giả.
 
 ```powershell
 cargo test --manifest-path rust/Cargo.toml -p wms-sync -p wms-api -p wms-storage

@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 use wms_contract::{ApiError, ErrorEnvelope, SessionTokens, SignInRequest};
 
+mod changes;
 mod endpoints;
 mod files;
 mod outbox;
@@ -136,6 +137,7 @@ pub struct WmsApi {
     session_observer: std::sync::Arc<RwLock<Option<SessionObserver>>>,
     pub(crate) unauthorized_observer: std::sync::Arc<RwLock<Option<UnauthorizedObserver>>>,
     refresh_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) feed_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) drain_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -151,6 +153,7 @@ impl WmsApi {
             session_observer: std::sync::Arc::new(RwLock::new(None)),
             unauthorized_observer: std::sync::Arc::new(RwLock::new(None)),
             refresh_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            feed_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             drain_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
