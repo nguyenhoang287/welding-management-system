@@ -163,6 +163,11 @@ fail nếu probe database bị skip, kiểm tra mọi route đang mount đều t
 đóng gói `dist/rust/` thành artifact Windows. Một job riêng chạy `cargo-deny`
 cho advisory, license và source.
 
+Gói Rust trên Windows được tạo và đối chiếu SHA-256 trước khi thay thư mục hay
+ZIP hiện có. Nếu bước công bố lỗi, script khôi phục các tệp cũ. Dùng
+-OutputDirectory để đóng Debug vào thư mục riêng. Luồng kiểm thử dùng một cổng
+loopback tạm và không dừng WMS đang chạy.
+
 ## Tài liệu
 
 | Chủ đề | File |

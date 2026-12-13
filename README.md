@@ -171,6 +171,12 @@ database probe skips, checks that every mounted route answers, and packages
 `dist/rust/` as a Windows artifact. A separate job runs `cargo-deny` for
 advisories, licences and sources.
 
+Windows Rust packages are staged and hash-checked before replacing the current
+directory or ZIP. Failed publication attempts roll back to the prior artifacts.
+Use -OutputDirectory for a separate Debug directory; the packager refuses to
+replace an installed package of another declared profile. The smoke gate uses
+a temporary loopback port and does not stop an existing WMS process.
+
 ## Documentation
 
 | Topic | File |

@@ -1,6 +1,6 @@
 #!/usr/bin/env pwsh
 # Rust deliverables stay separate from the .NET rollback package. This script only
-# writes dist\rust\; it never replaces or deletes dist\desktop or dist\server.
+# defaults to dist\rust\; it never replaces or deletes dist\desktop or dist\server.
 #
 # Resource checklist per package (why each folder is copied or deliberately not):
 #   desktop : the UI is compiled in (include_str! CSS) and the dioxus window
@@ -14,7 +14,9 @@
 param(
     [ValidateSet('desktop', 'server', 'manager', 'all')]
     [string]$Package = 'all',
+    [ValidateSet('debug', 'release')]
     [string]$Configuration = 'release',
+    [string]$OutputDirectory,
     # Copying stale binaries after a source change is how a "release" ends up older
     # than the gate that passed. The package rebuilds unless -SkipBuild is explicit.
     [switch]$SkipBuild
@@ -26,8 +28,23 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # a 4-6 GB build does not land in it; a hardcoded rust\target would then find
 # no binary and fail with "Missing ...". The default stays rust\target.
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'rust\target' }
+$Configuration = $Configuration.ToLowerInvariant()
 $target = Join-Path $targetRoot $Configuration
-$out = Join-Path $root 'dist\rust'
+$out = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root 'dist\rust' }
+if ([IO.Path]::GetPathRoot($out) -eq $out) { throw 'A package output directory must not be a drive root.' }
+$out = $out.TrimEnd('\', '/')
+foreach ($legacy in @((Join-Path $root 'dist\desktop'), (Join-Path $root 'dist\server'))) {
+    if ([string]::Equals($out, $legacy, [StringComparison]::OrdinalIgnoreCase) -or
+        $out.StartsWith(($legacy + '\'), [StringComparison]::OrdinalIgnoreCase) -or
+        $legacy.StartsWith(($out + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Rust package output cannot replace a legacy release.'
+    }
+}
+for ($part = $out; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+    if ((Test-Path -LiteralPath $part) -and ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The package output directory and its parents cannot be symbolic links or junctions.'
+    }
+}
 $packages = if ($Package -eq 'all') { @('desktop', 'server', 'manager') } else { @($Package) }
 $binaries = @{
     desktop = 'wms-desktop.exe'
@@ -35,25 +52,100 @@ $binaries = @{
     manager = 'wms-manager.exe'
 }
 
+
+function Assert-DirectChild([string]$Base, [string]$Child) {
+    $parent = [IO.Path]::GetFullPath($Base).TrimEnd('\', '/')
+    $full = [IO.Path]::GetFullPath($Child)
+    if (-not [string]::Equals([IO.Path]::GetDirectoryName($full), $parent, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing a package path outside $Base."
+    }
+    if (Test-Path -LiteralPath $full) {
+        $item = Get-Item -LiteralPath $full -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing a package path that is a link: $full"
+        }
+    }
+}
+
+function Test-Executable([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        if ($stream.Length -lt 128 -or $reader.ReadUInt16() -ne 0x5a4d) { throw "Not a Windows executable: $Path" }
+        $stream.Position = 0x3c
+        $offset = $reader.ReadInt32()
+        if ($offset -lt 64 -or $offset -gt ($stream.Length - 4)) { throw "Invalid executable header: $Path" }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid executable signature: $Path" }
+    } finally { $stream.Dispose() }
+}
+
+function Assert-ZipMatches([string]$Directory, [string]$Archive) {
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+    }
+    $base = $Directory.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $archiveFile = [IO.Compression.ZipFile]::OpenRead($Archive)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $expected = @(Get-ChildItem -LiteralPath $Directory -Recurse -File)
+        if ($archiveFile.Entries.Count -ne $expected.Count) { throw 'Unexpected number of files in the archive.' }
+        foreach ($file in $expected) {
+            $relative = $file.FullName.Substring($base.Length).Replace('\', '/')
+            $entry = $archiveFile.GetEntry($relative)
+            if (-not $entry -or $entry.Length -ne $file.Length) { throw "Missing or truncated archive entry: $relative" }
+            $read = $entry.Open()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash($read)).Replace('-', '') }
+            finally { $read.Dispose() }
+            if ($hash -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) {
+                throw "Archive contents do not match the staged file: $relative"
+            }
+        }
+    } finally {
+        $sha.Dispose()
+        $archiveFile.Dispose()
+    }
+}
+
+function Move-PackageItem([string]$From, [string]$To, [bool]$Directory) {
+    if ($Directory) { [IO.Directory]::Move($From, $To) }
+    else { [IO.File]::Move($From, $To) }
+}
+
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-foreach ($name in $packages) {
-    $destination = Join-Path $out $name
-    $source = Join-Path $target $binaries[$name]
+$stage = Join-Path $out (".wms-staging-" + [guid]::NewGuid().ToString('N'))
+Assert-DirectChild $out $stage
+$lockFile = Join-Path $out '.wms-package.lock'
+Assert-DirectChild $out $lockFile
+try {
+    $packageLock = [IO.File]::Open($lockFile, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+} catch {
+    throw "Could not acquire the package lock in $out; another packager may be running: $_"
+}
+$promotions = [Collections.Generic.List[object]]::new()
+$preserveStage = $false
+try {
+    $null = New-Item -ItemType Directory -Path $stage
     if (-not $SkipBuild) {
-        $buildArgs = @('build', '--manifest-path', (Join-Path $root 'rust\Cargo.toml'), '-p', "wms-$name")
+        $buildArgs = @('build', '--locked', '-j', '2', '--manifest-path', (Join-Path $root 'rust\Cargo.toml'))
+        foreach ($name in $packages) { $buildArgs += @('-p', "wms-$name") }
         if ($Configuration -eq 'release') { $buildArgs += '--release' }
         & cargo @buildArgs
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed for wms-$name" }
+        if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed; existing release packages were not changed.' }
     }
-    if (-not (Test-Path $source)) {
-        throw "Missing $source. Run cargo build --$Configuration -p wms-$name first."
-    }
-
-    # Only this Rust package folder is refreshed; an existing release of another
-    # architecture or profile must not be silently overwritten.
-    if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
-    New-Item -ItemType Directory -Path $destination | Out-Null
-    Copy-Item $source -Destination $destination
+    foreach ($name in $packages) {
+        $destination = Join-Path $stage $name
+        $source = Join-Path $target $binaries[$name]
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            throw "Missing built binary: $source"
+        }
+        Test-Executable $source
+        New-Item -ItemType Directory -Path $destination | Out-Null
+        Copy-Item -LiteralPath $source -Destination $destination
+        $copy = Join-Path $destination $binaries[$name]
+        if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+            throw "Copied executable does not match the build: $copy"
+        }
 
     if ($name -eq 'server') {
         # The launcher delegates URL conversion to this file; packaging only the
@@ -154,8 +246,7 @@ Write-Output "Rust server ready at $Bind (PID $($process.Id))."
 # exists.
 param(
     # PostgreSQL admin backend shared with WMS.Admin. Falls back to
-    # WMS_MANAGER_DATABASE_URL. When neither is set, the manager keeps its
-    # explicit SQLite rollback backend - a supported mode, not an error.
+    # WMS_MANAGER_DATABASE_URL. A PostgreSQL URL is required.
     [string]$PostgresUrl = '',
     # Manager state directory (logs, backups). Sessions live in Windows
     # Credential Manager, never in a file here. Empty means the manager
@@ -197,9 +288,82 @@ Write-Output "WMS manager started (PID $($process.Id))."
         Write-Host "manager binary check: $version"
     }
 
-    $zip = Join-Path $out "wms-$name-$Configuration.zip"
-    if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path (Join-Path $destination '*') -DestinationPath $zip
-    $size = [math]::Round((Get-Item $zip).Length / 1MB, 2)
-    Write-Host "$name -> $destination ($size MiB zip)"
+
+        $publicFolder = Join-Path $out $name
+        Assert-DirectChild $out $publicFolder
+        $publicMetadata = Join-Path $publicFolder 'package-info.json'
+        Assert-DirectChild $publicFolder $publicMetadata
+        if (Test-Path -LiteralPath $publicMetadata -PathType Leaf) {
+            $previous = Get-Content -Raw -LiteralPath $publicMetadata | ConvertFrom-Json
+            if ($previous.profile -ne $Configuration) {
+                throw "The existing $name package uses profile $($previous.profile). Specify a separate -OutputDirectory."
+            }
+        }
+        [ordered]@{
+            package = $name
+            profile = $Configuration
+            executable = $binaries[$name]
+            sha256 = (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination 'package-info.json') -Encoding UTF8
+        $zipName = "wms-$name-$Configuration.zip"
+        $zip = Join-Path $stage $zipName
+        Compress-Archive -Path (Join-Path $destination '*') -DestinationPath $zip
+        Assert-ZipMatches $destination $zip
+        foreach ($entry in @(@{Name=$name; Directory=$true}, @{Name=$zipName; Directory=$false})) {
+            $final = Join-Path $out $entry.Name
+            $incoming = Join-Path $stage $entry.Name
+            $saved = Join-Path $stage ("previous-" + $entry.Name)
+            Assert-DirectChild $out $final
+            Assert-DirectChild $stage $incoming
+            Assert-DirectChild $stage $saved
+            if ((Test-Path -LiteralPath $final) -and ((Test-Path -LiteralPath $final -PathType Container) -ne $entry.Directory)) {
+                throw "Unexpected existing package item type: $final"
+            }
+            $promotions.Add([pscustomobject]@{
+                Final=$final; Incoming=$incoming; Previous=$saved
+                Directory=$entry.Directory; Saved=$false; Published=$false
+            })
+        }
+    }
+
+    # All selected packages have been built, staged, zipped and checked.
+    # Keep the previous release until both the directory and archive promote.
+    try {
+        foreach ($item in $promotions) {
+            if (Test-Path -LiteralPath $item.Final) {
+                Move-PackageItem $item.Final $item.Previous $item.Directory
+                $item.Saved = $true
+            }
+            Move-PackageItem $item.Incoming $item.Final $item.Directory
+            $item.Published = $true
+        }
+    } catch {
+        $original = $_
+        for ($i = $promotions.Count - 1; $i -ge 0; $i--) {
+            $item = $promotions[$i]
+            try {
+                if ($item.Published) { Move-PackageItem $item.Final $item.Incoming $item.Directory }
+                if ($item.Saved) { Move-PackageItem $item.Previous $item.Final $item.Directory }
+            } catch {
+                $preserveStage = $true
+                Write-Warning "Could not automatically restore $($item.Final). Keep $stage for recovery: $_"
+            }
+        }
+        throw $original
+    }
+    foreach ($name in $packages) {
+        $destination = Join-Path $out $name
+        $zip = Join-Path $out "wms-$name-$Configuration.zip"
+        $size = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
+        Write-Host "$name -> $destination ($size MiB zip)"
+    }
+} finally {
+    try {
+        if (-not $preserveStage -and (Test-Path -LiteralPath $stage)) {
+            Assert-DirectChild $out $stage
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    } finally {
+        $packageLock.Dispose()
+    }
 }
